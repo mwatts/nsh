@@ -28,10 +28,14 @@ const DEBOUNCE: Duration = Duration::from_millis(30);
 pub(crate) struct DevSession {
     entry: PathBuf,
     src_dir: PathBuf,
+    /// Directories `nsh.json`'s `"watch"` skips: events inside them are
+    /// not the app's.
+    watch_ignored: Vec<PathBuf>,
     release: bool,
+    /// The platform ID shared with the host for this run.
+    app_id: Option<String>,
     server: DevServer,
     /// Whether other machines may connect.
-    network: bool,
     devices: Arc<Devices>,
     /// The modules of the last good development build: updates are
     /// computed against it.
@@ -43,6 +47,9 @@ pub(crate) struct DevSession {
     /// A Rust app (`nsh.json` `"root"`): nothing to bundle, the hosts run
     /// its root; the session serves its assets, its web page and its logs.
     rust_root: bool,
+    /// The token `nsh test --attach` drives the session's hosts with, kept
+    /// where that command finds it while the session runs.
+    _attach: Option<crate::dev_port::AttachFile>,
 }
 
 /// Where a dev server listens.
@@ -50,8 +57,18 @@ pub(crate) struct DevSession {
 pub(crate) struct Listen {
     /// Its port, zero for one the OS allocates.
     pub(crate) port: u16,
-    /// Whether other machines may connect, or only this one.
-    pub(crate) network: bool,
+    pub(crate) host: Ipv4Addr,
+}
+
+impl Listen {
+    pub(crate) fn new(port: u16, network: bool) -> Self {
+        let host = if network {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        Self { port, host }
+    }
 }
 
 impl DevSession {
@@ -63,6 +80,7 @@ impl DevSession {
         listen: Listen,
         release: bool,
         limits: Option<nsh_core::js::HostLimits>,
+        app_id: Option<&str>,
     ) -> anyhow::Result<DevSession> {
         let entry = dunce::canonicalize(entry)
             .with_context(|| format!("entry not found: {}", entry.display()))?;
@@ -71,10 +89,32 @@ impl DevSession {
             .context("entry has no directory")?
             .to_path_buf();
         let devices = Arc::<Devices>::default();
-        let server = start_server(listen, &src_dir, devices.clone())?;
+        // The app's directory: its `nsh.json`'s, which may be above the
+        // entry (`"entry"`); its assets are named from it.
+        let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
+        // What its `"watch"` leaves out of the watcher.
+        let watch_ignored = crate::package::read_config(&entry)
+            .ok()
+            .map(|config| ignored_dirs(&config.watch.ignore, &app_dir))
+            .unwrap_or_default();
+        let server = start_server(listen, &app_dir, devices.clone())?;
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
-        server.install_commands(install_commands(&src_dir));
+        server.install_commands(install_commands(&app_dir));
         server.set_limits(limits.map(|l| l.to_string()));
+        // `nsh test --attach` drives the hosts that take its steps, from this
+        // machine, with the token only this user reads.
+        let attach = match crate::dev_port::AttachFile::new(server.local_addr().port()) {
+            Ok(attach) => {
+                server.set_attach_token(Some(attach.token().to_owned()));
+                Some(attach)
+            }
+            Err(err) => {
+                ui::warn(format!(
+                    "nsh test --attach cannot drive this session: {err:#}"
+                ));
+                None
+            }
+        };
         // Browsers too, when there is a web runtime to serve (`nsh run
         // --target web` builds it in a checkout).
         let rust_root = crate::rust_app::is_root(&entry);
@@ -86,14 +126,16 @@ impl DevSession {
         let session = DevSession {
             entry,
             src_dir,
+            watch_ignored,
             release,
+            app_id: app_id.map(str::to_owned),
             server,
-            network: listen.network,
             devices,
             hot: Default::default(),
             watch_files: Default::default(),
             builds: Cell::new(0),
             rust_root,
+            _attach: attach,
         };
         session.rebuild();
         // A Rust app's hosts that connect (the terminal's) run the root
@@ -111,20 +153,36 @@ impl DevSession {
 
     /// WebSocket URL for hosts on this machine.
     pub(crate) fn local_url(&self) -> String {
-        format!(
-            "ws://127.0.0.1:{}{WS_PATH}",
-            self.server.local_addr().port()
-        )
+        format!("ws://{}{WS_PATH}", self.local_endpoint())
+    }
+
+    /// WebSocket URL for a host reaching the server through `127.0.0.1`
+    /// (such as an Android device over `adb reverse`).
+    pub(crate) fn loopback_url(&self) -> String {
+        format!("ws://{}:{}{WS_PATH}", Ipv4Addr::LOCALHOST, self.port())
     }
 
     /// The web host's page for browsers on this machine.
     pub(crate) fn web_url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.server.local_addr().port())
+        format!("http://{}/", self.local_endpoint())
+    }
+
+    fn local_endpoint(&self) -> SocketAddr {
+        let addr = self.server.local_addr();
+        if addr.ip().is_unspecified() {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()))
+        } else {
+            addr
+        }
     }
 
     /// This machine's addresses other machines reach the server on.
     fn network_ips(&self) -> Vec<Ipv4Addr> {
-        if self.network { lan_ips() } else { Vec::new() }
+        match self.server.local_addr().ip() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => lan_ips(),
+            std::net::IpAddr::V4(ip) if !ip.is_loopback() => vec![ip],
+            _ => Vec::new(),
+        }
     }
 
     /// Prints where hosts can connect.
@@ -187,6 +245,10 @@ impl DevSession {
             if ui::stop_requested() || stop()? {
                 return Ok(());
             }
+            // The developer reloaded a host that offered the new build.
+            if self.devices.reload.swap(false, Ordering::Relaxed) {
+                return Err(crate::rust_app::Restart.into());
+            }
             let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) else {
                 continue;
             };
@@ -196,24 +258,62 @@ impl DevSession {
                 continue;
             }
             if let Some(app) = &rust
-                && event.paths.iter().any(|p| app.is_rust(p))
+                && event
+                    .paths
+                    .iter()
+                    .any(|p| app.is_rust(p) && !app.in_watch_ignore(p))
             {
-                return Err(crate::rust_app::Restart.into());
+                if self.rust_changed(app) == RustChange::Restart {
+                    return Err(crate::rust_app::Restart.into());
+                }
+                continue;
             }
-            if !is_source(&event) {
+            if !is_source(&event, &self.src_dir, &self.watch_ignored) {
                 continue;
             }
             // A Rust change saved with this one (a checkout, a formatter)
             // starts the session again, which builds the TSX too: built
             // now, it would check its imports against the old UI sets.
             let deadline = Instant::now() + DEBOUNCE;
-            let is_rust = |p: &Path| rust.as_ref().is_some_and(|app| app.is_rust(p));
-            if rust_changed_until(&rx, deadline, is_rust) {
-                return Err(crate::rust_app::Restart.into());
+            let is_rust = |p: &Path| {
+                rust.as_ref()
+                    .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
+            };
+            if rust_changed_until(&rx, deadline, is_rust)
+                && let Some(app) = &rust
+            {
+                if self.rust_changed(app) == RustChange::Restart {
+                    return Err(crate::rust_app::Restart.into());
+                }
+                continue;
             }
             self.rebuild();
             self.watch_imports(&mut watcher, &mut imported_dirs)?;
         }
+    }
+
+    /// The app's Rust code changed. Without a host that asks before
+    /// reloading, the session starts again now. Otherwise its hosts are
+    /// built anew while the running ones stay up, and the hosts offer the
+    /// developer to reload ([`DevServer::restart_ready`]); a build that
+    /// fails is reported to them, and the app keeps running.
+    fn rust_changed(&self, app: &crate::rust_app::RustApp) -> RustChange {
+        rust_change(
+            self.server.prompting_clients(),
+            || {
+                ui::note("the app's Rust code changed: building it while the app runs");
+                self.server.building();
+                app.prebuild()
+            },
+            || {
+                ui::done("built the app's Rust code: reload in the app to run it");
+                self.server.restart_ready();
+            },
+            |error| {
+                ui::report(&error);
+                self.server.publish_error(format!("{error:#}"));
+            },
+        )
     }
 
     /// Watch the directories of shared imports, so atomic saves and new
@@ -260,9 +360,15 @@ impl DevSession {
             return;
         }
         self.server.building();
+        let id = || {
+            self.app_id
+                .clone()
+                .or_else(|| crate::package::app_id(&self.entry).ok())
+        };
         if self.release {
-            match build::compile(&self.entry, true) {
+            match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
                 Ok(built) => {
+                    self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
                     self.watch_files.replace(built.watch_files.clone());
                     self.serve_assets(&built);
                     let capabilities = built.capabilities_json();
@@ -273,8 +379,10 @@ impl DevSession {
                         built.source_map,
                         nsh_dev::AppInfo {
                             capabilities,
-                            id: crate::package::app_id(&self.entry).ok(),
+                            url_schemes: built.url_schemes,
+                            id: id(),
                             window: crate::package::window_json(&self.entry),
+                            application: crate::package::application_json(&self.entry),
                         },
                         None,
                         built.ui_sets,
@@ -287,6 +395,9 @@ impl DevSession {
         }
         match build::compile_hot(&self.entry) {
             Ok((built, hot)) => {
+                // The compiled `<WebView>` passes the tag `webview` to
+                // `element` (`nsh_bundler::NativeUse::web_view`).
+                self.note_web_view(built.code.contains("webview"));
                 self.watch_files.replace(built.watch_files.clone());
                 self.serve_assets(&built);
                 let summary = self.summary(&built);
@@ -312,8 +423,10 @@ impl DevSession {
                     built.source_map,
                     nsh_dev::AppInfo {
                         capabilities,
-                        id: crate::package::app_id(&self.entry).ok(),
+                        url_schemes: built.url_schemes,
+                        id: id(),
                         window: crate::package::window_json(&self.entry),
+                        application: crate::package::application_json(&self.entry),
                     },
                     patch,
                     built.ui_sets,
@@ -323,6 +436,17 @@ impl DevSession {
             }
             Err(err) => self.failed(err),
         }
+    }
+
+    /// Tells a Rust app's Linux development host whether the app may make
+    /// a web view: by its bundle (`bundle`), or as `nsh.json` keeps
+    /// `webview` ([`crate::rust_app::set_dev_bundle_web_view`]).
+    fn note_web_view(&self, bundle: bool) {
+        let kept = || {
+            crate::package::read_config(&self.entry)
+                .is_ok_and(|c| c.features.iter().any(|f| f == "webview"))
+        };
+        crate::rust_app::set_dev_bundle_web_view(bundle || kept());
     }
 
     /// What the line of a good build says after its path.
@@ -371,6 +495,9 @@ struct Devices {
     connected: Mutex<Vec<String>>,
     /// The session ends.
     closing: AtomicBool,
+    /// A host asked to start the session again with the app's Rust code
+    /// built anew ([`ClientEvent::Reload`]).
+    reload: AtomicBool,
 }
 
 impl Devices {
@@ -420,6 +547,11 @@ impl Devices {
                     several,
                 };
                 logger::device(&device, log.level, &log.target, &log.message);
+            }
+            ClientEvent::Reload { device } => {
+                let label = short_name(&self.connected(), &device);
+                ui::event(format!("{label} reloads the app"));
+                self.reload.store(true, Ordering::Relaxed);
             }
             // Only a test session's traced app sends its batches.
             ClientEvent::Trace { .. } => {}
@@ -473,18 +605,11 @@ fn start_server(
     assets_root: &Path,
     devices: Arc<Devices>,
 ) -> anyhow::Result<DevServer> {
-    let Listen { port, network } = listen;
+    let Listen { port, host } = listen;
     if ui::stop_requested() {
         anyhow::bail!("development session is stopping");
     }
-    let addr = SocketAddr::from((
-        if network {
-            [0, 0, 0, 0]
-        } else {
-            [127, 0, 0, 1]
-        },
-        port,
-    ));
+    let addr = SocketAddr::from((host, port));
     DevServer::start(
         addr,
         nsh_js::BYTECODE_VERSION,
@@ -507,6 +632,34 @@ fn start_server(
 /// arriving until `deadline` changes the app's Rust code (`is_rust`; the
 /// first that does ends the wait). Reads change nothing, as in the watch
 /// loop.
+/// What a change to the app's Rust code does to a development session.
+#[derive(Debug, PartialEq, Eq)]
+enum RustChange {
+    /// It starts again now.
+    Restart,
+    /// It keeps running until a host reloads ([`ClientEvent::Reload`]).
+    Wait,
+}
+
+/// A change to the app's Rust code with `prompting` hosts that ask before
+/// reloading: none starts the session again; else `prebuild` builds what
+/// the next one runs, then `ready` offers it or `failed` reports its error.
+fn rust_change(
+    prompting: usize,
+    prebuild: impl FnOnce() -> anyhow::Result<()>,
+    ready: impl FnOnce(),
+    failed: impl FnOnce(anyhow::Error),
+) -> RustChange {
+    if prompting == 0 {
+        return RustChange::Restart;
+    }
+    match prebuild() {
+        Ok(()) => ready(),
+        Err(error) => failed(error),
+    }
+    RustChange::Wait
+}
+
 fn rust_changed_until(
     rx: &mpsc::Receiver<notify::Event>,
     deadline: Instant,
@@ -522,15 +675,54 @@ fn rust_changed_until(
     false
 }
 
-fn is_source(event: &notify::Event) -> bool {
+fn is_source(event: &notify::Event, root: &Path, ignored: &[PathBuf]) -> bool {
     event.paths.iter().any(|p| {
         !p.components()
             .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
+            && !in_nested_checkout(root, p)
+            && !ignored.iter().any(|dir| p.starts_with(dir))
             && matches!(
                 p.extension().and_then(|e| e.to_str()),
                 Some("ts" | "tsx" | "js" | "jsx" | "json")
             )
     })
+}
+
+/// The absolute directories `ignore` names (`nsh.json`'s `"watch.ignore"`):
+/// entries are relative to `dir`, absolute ones as they are.
+pub(crate) fn ignored_dirs(ignore: &[String], dir: &Path) -> Vec<PathBuf> {
+    ignore
+        .iter()
+        .map(|entry| {
+            let path = Path::new(entry);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                dir.join(path)
+            }
+        })
+        .collect()
+}
+
+/// Whether `path` is in another Git checkout kept below `root` (a
+/// `git worktree` or a clone in `.worktrees/`): a directory between them
+/// holds its own `.git`. Its edits are not the app's.
+pub(crate) fn in_nested_checkout(root: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut dir = root.to_path_buf();
+    let mut parts = rest.components().peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        dir.push(part);
+        if dir.join(".git").exists() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Private IPv4 addresses of physical network interfaces (`en*`; on Linux
@@ -641,26 +833,46 @@ fn lan_ips() -> Vec<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::Listen;
 
     fn on_network(port: u16) -> Listen {
-        Listen {
-            port,
-            network: true,
-        }
+        Listen::new(port, true)
     }
 
     #[test]
     fn only_a_network_listen_is_open_to_other_machines() {
         let dir = std::env::temp_dir();
-        let local = Listen {
-            port: 0,
-            network: false,
-        };
+        let local = Listen::new(0, false);
         let server = super::start_server(local, &dir, Default::default()).unwrap();
         assert!(server.local_addr().ip().is_loopback());
         let server = super::start_server(on_network(0), &dir, Default::default()).unwrap();
         assert!(server.local_addr().ip().is_unspecified());
+    }
+
+    #[test]
+    fn explicit_host_is_the_bound_address() {
+        let listen = Listen {
+            port: 0,
+            host: Ipv4Addr::LOCALHOST,
+        };
+        let server =
+            super::start_server(listen, &std::env::temp_dir(), Default::default()).unwrap();
+        assert_eq!(server.local_addr().ip(), listen.host);
+    }
+
+    #[test]
+    fn loopback_url_targets_127_0_0_1_even_when_bound_to_all_interfaces() {
+        let dir = std::env::temp_dir().join(format!("nsh-loopback-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "export default function App() { return null; }\n").unwrap();
+        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
+        let expected = format!("ws://127.0.0.1:{}{}", session.port(), super::WS_PATH);
+        assert_eq!(session.loopback_url(), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -743,5 +955,121 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + super::DEBOUNCE;
         assert!(!super::rust_changed_until(&rx, deadline, is_rust));
+    }
+
+    #[test]
+    fn edits_in_a_checkout_kept_in_the_app_do_not_rebuild_it() {
+        use notify::{
+            Event, EventKind,
+            event::{DataChange, ModifyKind},
+        };
+
+        let dir = std::env::temp_dir().join(format!("nsh-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join(".worktrees/feature");
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+        std::fs::write(nested.join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let saved = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+        assert!(super::is_source(
+            &saved(dir.join("App.tsx")),
+            &dir,
+            &no_ignored
+        ));
+        assert!(super::is_source(
+            &saved(dir.join("src/view.tsx")),
+            &dir,
+            &no_ignored
+        ));
+        assert!(!super::is_source(
+            &saved(nested.join("App.tsx")),
+            &dir,
+            &no_ignored
+        ));
+        assert!(!super::is_source(
+            &saved(nested.join("src/view.tsx")),
+            &dir,
+            &no_ignored
+        ));
+        // The app's own `.git` is not a checkout below it.
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert!(super::is_source(
+            &saved(dir.join("App.tsx")),
+            &dir,
+            &no_ignored
+        ));
+        // What `watch.ignore` names is skipped, however it is spelled.
+        let ignored = super::ignored_dirs(
+            &[
+                "vendor".into(),
+                "third/jpeg".into(),
+                nested.to_string_lossy().into(),
+            ],
+            &dir,
+        );
+        assert_eq!(
+            ignored,
+            vec![
+                dir.join("vendor"),
+                dir.join("third/jpeg"),
+                dir.join(".worktrees/feature")
+            ]
+        );
+        assert!(!super::is_source(
+            &saved(dir.join("vendor/lib.ts")),
+            &dir,
+            &ignored
+        ));
+        assert!(!super::is_source(
+            &saved(dir.join("third/jpeg/turbo.ts")),
+            &dir,
+            &ignored
+        ));
+        assert!(super::is_source(
+            &saved(dir.join("third/png.ts")),
+            &dir,
+            &ignored
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rust_change_waits_for_a_reload_when_a_host_asks() {
+        use super::{Devices, RustChange, rust_change};
+        // No host asks: the session starts again at once, building nothing.
+        assert_eq!(
+            rust_change(0, || panic!("no prebuild"), || panic!(), |_| panic!()),
+            RustChange::Restart
+        );
+        // A host asks: the build runs while the app does, and the session
+        // goes on until the host reloads.
+        let mut offered = false;
+        assert_eq!(
+            rust_change(1, || Ok(()), || offered = true, |_| panic!()),
+            RustChange::Wait
+        );
+        assert!(offered);
+        // A build that fails is reported, and the session goes on too.
+        let mut reported = None;
+        assert_eq!(
+            rust_change(
+                1,
+                || Err(anyhow::anyhow!("error[E0308]")),
+                || panic!(),
+                |e| reported = Some(e.to_string())
+            ),
+            RustChange::Wait
+        );
+        assert_eq!(reported.as_deref(), Some("error[E0308]"));
+        // The host's reload is what ends it.
+        let devices = Devices::default();
+        assert!(!devices.reload.load(std::sync::atomic::Ordering::Relaxed));
+        devices.on_event(nsh_dev::ClientEvent::Reload {
+            device: "macOS".into(),
+        });
+        assert!(devices.reload.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

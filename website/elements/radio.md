@@ -13,6 +13,40 @@ screen readers. A `RadioGroup` around them is the set, which screen readers anno
 app's: a radio has no circle, dot, colors, sizes or label of its own. Its children are the app's indicator and label,
 and `checked:` classes on the radio, or `group-checked:` classes on what is inside it, follow its state.
 
+```tsx tabs
+import { mount, signal, Text, View } from "nsh";
+import { Radio, RadioGroup } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  const plan = signal("basic");
+  const option = (value: string, label: string) => (
+    <Radio
+      checked={plan() === value}
+      onChange={() => plan.set(value)}
+      class="group flex-row items-center gap-2"
+    >
+      <View class="size-5 items-center justify-center rounded-full border-2 border-border group-checked:border-primary">
+        <View class="size-2.5 rounded-full group-checked:bg-primary" />
+      </View>
+      <Text>{label}</Text>
+    </Radio>
+  );
+  return (
+    <RadioGroup accessibilityLabel="Plan" class="gap-3">
+      {option("basic", "Basic")}
+      {option("pro", "Pro")}
+    </RadioGroup>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{radio, radio_group, theme};
 use nsh_core::prelude::*;
@@ -52,35 +86,6 @@ fn plans() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { mount, signal, Text, View } from "nsh";
-import { Radio, RadioGroup } from "nsh/base";
-
-function App() {
-  const plan = signal("basic");
-  const option = (value: string, label: string) => (
-    <Radio
-      checked={plan() === value}
-      onChange={() => plan.set(value)}
-      class="group flex-row items-center gap-2"
-    >
-      <View class="size-5 items-center justify-center rounded-full border-2 border-border group-checked:border-primary">
-        <View class="size-2.5 rounded-full group-checked:bg-primary" />
-      </View>
-      <Text>{label}</Text>
-    </Radio>
-  );
-  return (
-    <RadioGroup accessibilityLabel="Plan" class="gap-3">
-      {option("basic", "Basic")}
-      {option("pro", "Pro")}
-    </RadioGroup>
-  );
-}
-
-mount(App);
-```
-
 `Radio` and `RadioGroup` come from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. The value is
 the app's: the group holds none. Each radio is told whether it is checked; a press on an unchecked radio reports
 `onChange({ checked: true })`, the app sets its value, and every radio shows the `checked` the app passes back. In Rust, `radio()`
@@ -106,7 +111,9 @@ typed style methods and `.child(..)` for their content.
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
+| `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | none | The direction the radios run, which picks the arrow keys that move between them: `"horizontal"` Left and Right, `"vertical"` Up and Down; the other pair is left to the page. Without one both pairs move and screen readers hear no orientation. It does not lay the group out: `class` does (`flex-row` for a row). |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | The name of the set ("Plan", "Sort by"), which screen readers say as they enter it. |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes the set (its error or help line), read after each radio's name as it is focused. As a view's `accessibilityDescribedBy`. |
 | `children` | `.child(..)` | `JSX.Element` | none | The radios of the set, and whatever the app lays out between them. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The group's layout and look: a column by default, `flex-row` for a row. |
 
@@ -174,7 +181,8 @@ sides named (`{ top: 8, bottom: 8 }`), as a [view's `hitSlop`](./index.md#presse
   indicator and label are parts of it; its label is the text of its children, or `accessibilityLabel`.
 - A `RadioGroup` has the role `"radiogroup"`: screen readers hear the radios inside it as one set, each still an
   element of its own. Its `accessibilityLabel` names the set; give one wherever no text next to the group says what is
-  chosen.
+  chosen. Its `axis`, when the app gives one, is the orientation screen readers hear. Its `accessibilityDescribedBy`
+  (an error or help line) is read on each radio, since the radios take the focus and the set does not.
 - `disabled` is announced as the platform announces it (VoiceOver, TalkBack, UI Automation, the browser's accessibility
   tree).
 - On macOS and the web a `RadioGroup` is one stop of the keyboard focus, and the arrow keys move between its radios
@@ -190,11 +198,13 @@ On macOS and the web, where Tab reaches the views that take presses, a `RadioGro
 | Key | What it does |
 |---|---|
 | Tab, Shift+Tab | Enters the group at the checked radio (the first radio that is not disabled while none is), and leaves it in one step. |
-| Down, Right | Moves the focus to the next radio, from the last to the first, and checks it. |
-| Up, Left | Moves the focus to the previous radio, from the first to the last, and checks it. |
+| The axis's next key | With `axis="horizontal"`, Right; with `axis="vertical"`, Down. Without an `axis`, both Right and Down. Moves the focus to the next radio, from the last to the first, and checks it. |
+| The axis's previous key | With `axis="horizontal"`, Left; with `axis="vertical"`, Up. Without an `axis`, both Left and Up. Moves the focus to the previous radio, from the first to the last, and checks it. |
 | Space | Checks the focused radio. |
 
 The arrow keys skip disabled radios; the radio they move to asks to be checked with `onChange`, and the app checks it.
+Without an `axis`, both pairs of arrow keys move and the group reports no orientation, as before; with one, only its
+pair moves, the other pair is left to the page, and screen readers hear that orientation.
 In a right-to-left layout Left and Right trade places: Left moves to the next radio and Right to the previous; Up and
 Down keep theirs. `focus-visible:` styles show where the focus is. A `Radio` outside a `RadioGroup` is a stop of its own, which Tab reaches
 and Space and Return check.

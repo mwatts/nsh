@@ -20,9 +20,17 @@ pub struct FileDropEvent {
     /// (TS: `mimeTypes`): `""` when the name says none (a directory, no
     /// extension), as the DOM's `File.type`.
     pub mime_types: Vec<String>,
-    /// Where the files were let go, in the window's coordinates (TS:
-    /// `pagePosition`), on backends that know it (Linux).
+    /// Where the files were let go, in the window's coordinates, as a
+    /// mouse event's `page_position` (TS: `pagePosition`): on AppKit, GTK,
+    /// Win32, iOS, Android and the Web; `None` on the GPUI backend.
     pub page_position: Option<Point<Points>>,
+    /// The dropped regular files with their contents, on backends that hand
+    /// over contents instead of paths (the Web, and on macOS files a drag
+    /// only promises, such as an image out of a browser's page; `uris` is
+    /// empty then):
+    /// in the drop's order, directories left out, so not by index of
+    /// `uris`. Each keeps its bytes after the listener returns.
+    pub files: Vec<crate::picker::PickedFile>,
 }
 
 /// Local files or directories a drag offers to an element while it enters
@@ -69,12 +77,15 @@ impl Default for ScrollEvent {
     }
 }
 
-/// A drag (`on_pan_start` / `on_pan_end`): translation since it started and
-/// velocity, in points (per second).
+/// A drag (`on_pan_start` / `on_pan_end`): where it started, translation
+/// since then and velocity, in points (per second).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PanEvent {
     /// The system cancelled the drag rather than releasing it.
     pub cancelled: bool,
+    /// Where the finger (or the pointer) went down, in the surface's points
+    /// as a touch's `page`: the same at the start and at the end.
+    pub origin: Point<Points>,
     /// The translation.
     pub translation: Point<Points>,
     /// Horizontal velocity.
@@ -144,6 +155,37 @@ pub struct TextSelectionEvent {
     /// [`crate::overlay::OverlayAnchor::Bounds`] places an overlay against
     /// it.
     pub page_bounds: Option<Bounds<Points>>,
+    /// Where the selection started (the press, or the end a key extends
+    /// it from), when that is in a list item, as of the event: the
+    /// innermost item of a TSX `List`, else of a Rust component's list.
+    /// `None` outside list items, and in a row its TSX `List` has no key
+    /// for (its `keyExtractor` threw or gave neither a string nor a
+    /// number).
+    pub anchor: Option<TextSelectionEndpoint>,
+    /// Where the selection goes (the end a drag or a key moves), when that
+    /// is in a list item, as of the event. Before [`Self::anchor`] in the
+    /// list when the user selected backward.
+    pub focus: Option<TextSelectionEndpoint>,
+    /// True while a pointer or selection-handle drag is still extending the
+    /// selection; flips to `false` once the drag ends so overlays anchored at
+    /// [`Self::page_bounds`] can appear without flickering mid-drag.
+    pub dragging: bool,
+}
+
+/// One end of a selection across a list's items
+/// ([`TextSelectionEvent::anchor`], [`TextSelectionEvent::focus`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TextSelectionEndpoint {
+    /// The item's key, as the list names it: a TSX `List`'s
+    /// `keyExtractor`, else the item's `key` or `id`, else its index. A
+    /// Rust component's list (`list`) in a TSX `List`'s item leaves
+    /// the key to that item; with no TSX list around, its row goes by its
+    /// index. The index is written in decimal.
+    pub key: String,
+    /// Where the end is in the item's text, as a copy of the whole item
+    /// gives it, in UTF-16 code units.
+    pub offset: u32,
 }
 
 /// Where an input's caret is (`on_caret_move`): what opens at it (an `@`
@@ -186,6 +228,14 @@ pub struct WebNavigation {
     pub can_go_back: bool,
     /// `go_forward` would do something.
     pub can_go_forward: bool,
+}
+
+/// A device refused a shader fill's pipeline ([`super::ShaderView::on_error`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShaderErrorEvent {
+    /// The refusal message, without driver diagnostics.
+    pub message: String,
 }
 
 /// A video loaded (`on_load`): its length in seconds and size in pixels.
@@ -373,7 +423,8 @@ pub enum HintReason {
     Pointer,
     /// The keyboard focus came to its anchor, or left it.
     Focus,
-    /// Escape was pressed while it was shown.
+    /// Escape was pressed while it was shown. The core no longer asks
+    /// with it: a hint binds no key.
     Escape,
     /// It left the view.
     View,
@@ -522,6 +573,7 @@ pub(crate) fn key_press(p: &EventPayload) -> Option<Cow<'_, KeyPress>> {
             alt: flag(p, "altKey"),
             shift: flag(p, "shiftKey"),
             cmd: flag(p, "metaKey"),
+            alt_graph: flag(p, "altGraphKey"),
         },
     }))
 }
@@ -535,6 +587,12 @@ pub(crate) fn message(p: &EventPayload) -> Option<Cow<'_, str>> {
         EventPayload::Error { message } => Some(Cow::Borrowed(message)),
         _ => string(p, "message").map(Cow::Borrowed),
     }
+}
+
+pub(crate) fn shader_error(p: &EventPayload) -> Option<Cow<'_, ShaderErrorEvent>> {
+    Some(Cow::Owned(ShaderErrorEvent {
+        message: message(p)?.into_owned(),
+    }))
 }
 
 pub(crate) fn data(p: &EventPayload) -> Option<Cow<'_, str>> {
@@ -594,13 +652,6 @@ fn rect_field(p: &EventPayload, x: &str, y: &str, w: &str, h: &str) -> Option<Bo
     })
 }
 
-pub(crate) fn text_layout(p: &EventPayload) -> Option<Cow<'_, [crate::TextLine]>> {
-    match p {
-        EventPayload::TextLayout(lines) => Some(Cow::Borrowed(lines)),
-        _ => None,
-    }
-}
-
 /// The selection of a selectable view (`text`, `start`).
 pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEvent>> {
     let start = match field(p, "start") {
@@ -611,11 +662,24 @@ pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEve
         Some(PayloadValue::Bounds(b)) => Some(*b),
         _ => None,
     };
+    let endpoint = |(key, offset): (&str, &str)| {
+        Some(TextSelectionEndpoint {
+            key: string(p, key)?.to_owned(),
+            offset: match field(p, offset) {
+                Some(PayloadValue::Number(n)) if *n >= 0.0 => *n as u32,
+                _ => return None,
+            },
+        })
+    };
+    let [anchor, focus] = crate::selection::ITEM_FIELDS;
     Some(Cow::Owned(TextSelectionEvent {
         text: string(p, "text").unwrap_or_default().to_owned(),
         start,
         bounds: optional_bounds("bounds"),
         page_bounds: optional_bounds("pageBounds"),
+        anchor: endpoint(anchor),
+        focus: endpoint(focus),
+        dragging: matches!(field(p, "dragging"), Some(PayloadValue::Bool(true))),
     }))
 }
 
@@ -686,6 +750,7 @@ pub(crate) fn offset(p: &EventPayload) -> Option<Cow<'_, Point<Points>>> {
 pub(crate) fn pan(p: &EventPayload) -> Option<Cow<'_, PanEvent>> {
     match *p {
         EventPayload::Pan {
+            origin,
             translation,
             velocity_x,
             velocity_y,
@@ -693,6 +758,7 @@ pub(crate) fn pan(p: &EventPayload) -> Option<Cow<'_, PanEvent>> {
             value_y,
         }
         | EventPayload::PanCancelled {
+            origin,
             translation,
             velocity_x,
             velocity_y,
@@ -700,6 +766,7 @@ pub(crate) fn pan(p: &EventPayload) -> Option<Cow<'_, PanEvent>> {
             value_y,
         } => Some(Cow::Owned(PanEvent {
             cancelled: matches!(p, EventPayload::PanCancelled { .. }),
+            origin,
             translation,
             velocity_x,
             velocity_y,
@@ -835,6 +902,7 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             uris: uris.clone(),
             mime_types: mime_types(uris),
             page_position: None,
+            files: Vec::new(),
         })),
         EventPayload::FileDropAt {
             uris,
@@ -843,6 +911,13 @@ pub(crate) fn file_drop(p: &EventPayload) -> Option<Cow<'_, FileDropEvent>> {
             uris: uris.clone(),
             mime_types: mime_types(uris),
             page_position: Some(*page_position),
+            files: Vec::new(),
+        })),
+        EventPayload::FileContents(c) => Some(Cow::Owned(FileDropEvent {
+            uris: Vec::new(),
+            mime_types: c.mime_types.clone(),
+            page_position: c.page_position,
+            files: c.files.clone(),
         })),
         _ => None,
     }
@@ -856,6 +931,10 @@ pub(crate) fn file_drag(p: &EventPayload) -> Option<Cow<'_, FileDragEvent>> {
                 mime_types: mime_types(uris),
             }))
         }
+        EventPayload::FileContents(c) => Some(Cow::Owned(FileDragEvent {
+            uris: Vec::new(),
+            mime_types: c.mime_types.clone(),
+        })),
         _ => None,
     }
 }
@@ -866,6 +945,7 @@ mod tests {
     fn a_cancelled_pan_preserves_its_final_values() {
         use crate::{EventPayload, Points, geometry::point};
         let payload = EventPayload::PanCancelled {
+            origin: point(Points(12.0), Points(30.0)),
             translation: point(Points(4.0), Points(150.0)),
             velocity_x: 0.0,
             velocity_y: 900.0,
@@ -874,6 +954,7 @@ mod tests {
         };
         let event = super::pan(&payload).unwrap();
         assert!(event.cancelled);
+        assert_eq!(event.origin, point(Points(12.0), Points(30.0)));
         assert_eq!(event.translation, point(Points(4.0), Points(150.0)));
         assert_eq!(event.value_y, Some(150.0));
         assert_eq!(event.velocity_y, 900.0);
@@ -973,6 +1054,26 @@ mod tests {
     }
 
     #[test]
+    fn dropped_contents_arrive_without_uris() {
+        use crate::{
+            EventPayload, FileContents, ImageData, Points, geometry::point, picker::PickedFile,
+        };
+        let file = PickedFile::new("a.txt", "text/plain", ImageData::new(b"hi".to_vec()));
+        let payload = EventPayload::FileContents(Box::new(FileContents::new(
+            vec![file.clone()],
+            vec!["text/plain".into()],
+            Some(point(Points(1.0), Points(2.0))),
+        )));
+        let drop = super::file_drop(&payload).unwrap();
+        assert!(drop.uris.is_empty());
+        assert_eq!(drop.files, vec![file]);
+        assert_eq!(drop.page_position, Some(point(Points(1.0), Points(2.0))));
+        let drag = super::file_drag(&payload).unwrap();
+        assert!(drag.uris.is_empty());
+        assert_eq!(drag.mime_types, ["text/plain"]);
+    }
+
+    #[test]
     fn composition_reads_its_state_and_text() {
         use crate::{EventPayload, PayloadValue};
         let composing = EventPayload::Map(vec![
@@ -990,5 +1091,29 @@ mod tests {
             super::composition(&ended).unwrap().into_owned(),
             super::Composition::default()
         );
+    }
+
+    #[test]
+    fn selected_text_reads_dragging_state() {
+        use crate::{EventPayload, PayloadValue};
+        let active = EventPayload::Map(vec![
+            ("text", PayloadValue::Str("hello".into())),
+            ("start", PayloadValue::Number(2.0)),
+            ("dragging", PayloadValue::Bool(true)),
+        ]);
+        let ev = super::selected_text(&active).unwrap();
+        assert_eq!(ev.text, "hello");
+        assert_eq!(ev.start, Some(2));
+        assert!(ev.dragging);
+
+        let settled = EventPayload::Map(vec![
+            ("text", PayloadValue::Str("hello".into())),
+            ("start", PayloadValue::Number(2.0)),
+            ("dragging", PayloadValue::Bool(false)),
+        ]);
+        assert!(!super::selected_text(&settled).unwrap().dragging);
+
+        let omitted = EventPayload::Map(vec![("text", PayloadValue::Str("hello".into()))]);
+        assert!(!super::selected_text(&omitted).unwrap().dragging);
     }
 }

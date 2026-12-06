@@ -6,7 +6,7 @@ use crate::{
     geometry::{Bounds, DevicePixels, Percentage, Point, Points, Size},
     js::host::HostProps,
     overlay::{Align, OverlayAnchor, Placement, TooltipContent},
-    props::{AccessibilityProp, EdgeInsets, LayoutAnimation, PointerEvents},
+    props::{AccessibilityProp, EdgeInsets, LayoutAnimation, PanEdge, PointerEvents},
     style::{Color, Style, StylePatch},
 };
 
@@ -81,6 +81,10 @@ pub enum Tag {
     /// TS: `ScreenTransition` of `nsh`), as a transition does for its
     /// children. It takes no space and has no children.
     ScreenTransition,
+    /// A view whose box a renderer of the app's own draws with the GPU,
+    /// under its children (`<gpuview>`, TS: `gpuView` of `nsh`;
+    /// [`crate::gpu`]).
+    GpuView,
 }
 
 impl Tag {
@@ -110,6 +114,7 @@ impl Tag {
             "shadertransition" => Tag::ShaderTransition,
             "screeneffect" => Tag::ScreenEffect,
             "screentransition" => Tag::ScreenTransition,
+            "gpuview" => Tag::GpuView,
             _ => return None,
         })
     }
@@ -188,7 +193,7 @@ events! {
     LoadMore = "onLoadMore": "A list was scrolled close to its end.",
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
     Load = "onLoad": "An image loaded (payload: [`EventPayload::Image`]).",
-    Error = "onError": "An image failed to load (payload: [`EventPayload::Error`]).",
+    Error = "onError": "A source failed to load or a shader fill's pipeline was refused.",
     ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::Text`]).",
     SubmitEditing = "onSubmitEditing" as "onSubmit": "The return key was pressed in an input (payload: [`EventPayload::Text`]).",
     Focus = "onFocus": "An input, or a view that takes presses, took the keyboard focus.",
@@ -220,8 +225,8 @@ events! {
     MomentumEnd = "onMomentumEnd": "A scroll view stopped gliding (payload: [`EventPayload::Scroll`]).",
     Dialog = "onDialog": "An alert or action sheet closed (root only; payload: `id`, `index`, -1 when dismissed, and `value`, the text of its text field when it has one).",
     Touch = "onTouch": "Touches on the view or inside it, for the JS touch and responder handlers (payload: [`EventPayload::Touch`]).",
-    SelectionChange = "onSelectionChange": "The selection (or caret) of an input moved (payload: `start`, `end` in UTF-16 units, as [`EventPayload::Selection`] where the backend also knows where the caret is, else a map), or the selection of a selectable view changed (payload: `text`, the selected text as a copy gives it, empty once nothing is selected; `start`, where it starts in the view's whole text; `bounds`, the box around it in the view, to which the core adds `pageBounds`).",
-    KeyPress = "onKeyPress": "A key was pressed in an input (payload: `key`: the character, `Backspace` or `Enter`).",
+    SelectionChange = "onSelectionChange": "The selection (or caret) of an input moved (payload: `start`, `end` in UTF-16 units, as [`EventPayload::Selection`] when caret geometry is available), or the selection of a selectable view changed (payload: `text`, the selected text as a copy gives it, empty once nothing is selected; `start`, where it starts in the view's whole text; `bounds`, the box around it in the view, to which the core adds `pageBounds`; `anchorNode` / `anchorNodeOffset` and `focusNode` / `focusNodeOffset`, the text node of each end and the offset in it, which the core and the runtime turn into `anchor` and `focus`, the list item each end is in).",
+    KeyPress = "onKeyPress": "A key was pressed in an input (payload: `key`: the character, `Backspace` or `Enter`; on iOS also `start` and `end`, the range of the input's text, in UTF-16 units, the edit replaces).",
     LoadEnd = "onLoadEnd": "An image finished loading, or failed.",
     ImageInfo = "onImageInfo": "An `Image.getSize` / `Image.prefetch` request finished (root only; payload: `id`, `width` and `height` in pixels, or `error`).",
     TextLayout = "onTextLayout": "A text block was laid out (payload: [`EventPayload::TextLayout`]).",
@@ -233,14 +238,14 @@ events! {
     Menu = "onMenu": "A menu item was chosen: the application menu's or a context menu's (root only; desktops; payload: `id`), or a context menu closed (`closed`: true, after its item).",
     MouseEnter = "onMouseEnter": "The mouse came over the view or a view inside it (never on touches; payload: [`EventPayload::Mouse`]).",
     MouseLeave = "onMouseLeave": "The mouse left the view and the views inside it, or the window (payload: [`EventPayload::Mouse`], where it was last).",
-    FileDragEnter = "onFileDragEnter": "A local file drag entered an eligible desktop drop destination (payload: [`EventPayload::FileDrop`]).",
-    FileDragLeave = "onFileDragLeave": "A local file drag left its desktop drop destination.",
-    FileDrop = "onFileDrop": "Local files were dropped (payload: [`EventPayload::FileDrop`]).",
+    FileDragEnter = "onFileDragEnter": "A local file drag entered an eligible drop destination, on desktops, iOS and Android (payload: [`EventPayload::FileDrop`]).",
+    FileDragLeave = "onFileDragLeave": "A local file drag left its drop destination, on desktops, iOS and Android.",
+    FileDrop = "onFileDrop": "Local files were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point).",
     MouseMove = "onMouseMove": "The mouse moved over the view or a view inside it, with or without a button down, or a modifier key changed while it rests there with none down (payload: [`EventPayload::Mouse`]; at most one per frame).",
     ContextMenu = "onContextMenu": "The secondary button was pressed over the view (payload: [`EventPayload::ContextMenu`]): the nearest listener around the view under the pointer hears it, unless a text input or selectable text is nearer.",
-    CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChangeText` of the committed text).",
-    PressOutside = "onPressOutside": "A press went down outside an overlay, its anchor and the overlays inside it (payload: `pageX`, `pageY`; raised by the core).",
-    Cancel = "onCancel": "Escape or the Android back button was pressed while the overlay was the top one listening to it (raised by the core).",
+    CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChange` of the committed text).",
+    PressOutside = "onPressOutside": "A press went down outside an overlay, its anchor and the overlays inside it (payload: `pagePosition`, in the root view; raised by the core).",
+    Cancel = "onCancel": "Escape or the Android back button was pressed while the overlay was the top one listening to it (raised by the core). A dialog shown above the overlay's root view takes the key first: the overlay hears it once no dialog is above.",
     Position = "onPosition": "The core placed an overlay (payload: `placement`, the side it went on, `x`, `y`, `width`, `height` in the root view, `availableWidth`, `availableHeight`: the room on that side).",
     Host = "onHost": "The embedding host answered a [`Command::HostCall`] or sent an event to `host`'s listeners (`nsh`) (root only; payload: [`EventPayload::Json`], `{ type: \"reply\", id, ok, value?, error? }` or `{ type: \"event\", event, payload }`).",
     Pick = "onPick": "A picker closed (root only; payload: [`EventPayload::Picked`], no files when cancelled).",
@@ -248,9 +253,9 @@ events! {
     OpenUrl = "onOpenUrl": "A [`Command::OpenUrl`] request finished (root only; payload: `id`, `opened`: whether the platform opened the URL).",
     CaretMove = "onCaretMove": "An input's caret moved: with its selection, or as its text scrolled or wrapped again (payload: `bounds`, the caret in the input; the core adds `pageBounds`, in the root view).",
     Paste = "onPaste": "The user pasted into an input (payload: [`EventPayload::Paste`]: the text, files with their bytes such as a screenshot, local files' URLs), before the `onChangeText` of the text it inserts.",
+    ClipboardWrite = "onClipboardWrite": "A [`Command::SetClipboard`] or [`Command::SetClipboardItem`] finished, in the order of the writes (root only, platforms with [`crate::platform::Environment::clipboard_write_result`]; payload: `written`: whether the system clipboard took it).",
     ScreenColor = "onScreenColor": "A [`Command::PickScreenColor`] request finished (root only; payload: `id`, `color`: the color picked, packed `0xRRGGBBAA`, absent when cancelled).",
     FileRequest = "onFileRequest": "A [`Command::FileRequest`] finished (root only; payload: [`EventPayload::FileRequest`]).",
-    Speech = "onSpeech": "A speech recognition session reported (root only; payload: [`EventPayload::Speech`]).",
     Download = "onDownload": "A web view's download started, finished, failed or was cancelled (payload: `state`, `id`, `url`, `filename`, `path`, `source`; `bytes` once finished, `code` and `message` when it failed, `reason` when it was cancelled).",
     Notification = "onNotification": "The platform answered a [`Command::Notification`], or the user pressed a notification (root only; payload: the fields of [`crate::notifications::NotificationEvent`]).",
     UrlScheme = "onUrlScheme": "The system handed the app a URL that opens it (root only; payload: `url`, [`crate::url_scheme::URL`]); the core keeps those of the schemes the app claims ([`crate::url_scheme`]).",
@@ -265,15 +270,19 @@ events! {
     MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
     CanvasImage = "onCanvasImage": "A [`Command::RenderCanvas`] request finished (root only; payload: [`EventPayload::CanvasImage`]).",
     KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition.",
-    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition. It bubbles to enabled ancestors as `onKeyDown` does.",
+    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition. It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released.",
     WebViewReply = "onWebViewReply" as "": "A [`Command::WebViewRequest`] was carried out (the web view it was sent to; payload: [`EventPayload::Json`], `{ id, ok, value }` or `{ id, ok, error }`; the core answers the request's typed result and it reaches no listener).",
     DownloadPending = "onDownloadPending" as "": "A web view's page asked to download a file and waits for the app's destination (payload: [`EventPayload::Json`]; handed to Rust's `WebView::on_download_pending`, not to a JS listener).",
     DownloadOffer = "onDownloadOffer" as "": "A platform holds a download for the core (payload: [`EventPayload::Json`], [`crate::webview::DownloadOffer`]; never reaches a listener).",
     DownloadProgress = "onDownloadProgress" as "": "A held download received bytes (payload: [`EventPayload::Json`], [`crate::webview::DownloadProgress`]; never reaches a listener).",
     DownloadEnd = "onDownloadEnd" as "": "A platform's download ended (payload: [`EventPayload::Json`], [`crate::webview::DownloadEnd`]; never reaches a listener).",
-    Share = "onShare": "A [`Command::Share`] request finished (root only; payload: `id`, then `action` (`\"shared\"` with the `target` where the platform names it, or `\"dismissed\"`), or `error` with its `code`; [`crate::share`]).",
     DetentChange = "onDetentChange": "The user moved an iOS sheet dialog to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader; payload: [`EventPayload::Json`], `{ detent }`, [`SheetDetent::change_payload`]).",
-    AuthSession = "onAuthSession" as "": "A [`Command::AuthSession`] request finished (root only; payload: `id`, then the callback `url`, `action` `\"cancelled\"`, or `error` with its `code`; [`crate::auth_session`]; never reaches a listener).",
+    FocusIn = "onFocusIn": "The keyboard focus came into the view: onto it or a view inside it, from outside (it entered `focus-within`; raised by the core). Moving between views inside it is no new coming in.",
+    FocusOut = "onFocusOut": "The keyboard focus left the view: from it or a view inside it to one outside, or to none (it left `focus-within`; raised by the core).",
+    TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go (iOS).",
+    OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
+    BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
+    FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -423,9 +432,66 @@ pub struct TouchPoint {
     /// The pen's tilt toward the bottom of the surface, in degrees from
     /// -90 to 90 (the DOM's `tiltY`).
     pub tilt_y: f32,
+    /// The samples the platform merged into this event, oldest first, as
+    /// the DOM's `getCoalescedEvents()` without the last one: a pen moves
+    /// at 120-240 Hz, and when a frame is slow the system hands over only
+    /// its latest position (this point), with the ones before it here.
+    /// Empty when nothing was merged, and for points that did not move.
+    pub coalesced: Vec<CoalescedSample>,
+    /// The pen is used with its eraser end (or the platform's eraser
+    /// mode), as the DOM's eraser button (`buttons & 32`); `pointer_type`
+    /// stays [`PointerType::Pen`].
+    pub eraser: bool,
+    /// The pen's barrel (side) button is held, as the DOM's `buttons & 2`
+    /// for a pen.
+    pub barrel: bool,
+}
+
+/// A pointer sample merged into a [`TouchPoint`] (its
+/// [`coalesced`](TouchPoint::coalesced) list), in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoalescedSample {
+    /// Position in the surface.
+    pub page: Point<Points>,
+    /// Position in the point's `target`.
+    pub location: Point<Points>,
+    /// How hard the pointer pressed, as [`TouchPoint::pressure`].
+    pub pressure: f32,
+    /// The pen's tilt, as [`TouchPoint::tilt_x`].
+    pub tilt_x: f32,
+    /// The pen's tilt, as [`TouchPoint::tilt_y`].
+    pub tilt_y: f32,
+    /// When the device took the sample, in the clock of
+    /// [`TouchEvent::timestamp`].
+    pub timestamp: f64,
 }
 
 impl TouchPoint {
+    /// Appends a merged sample at `page` (surface points) to
+    /// [`coalesced`](Self::coalesced), its `location` placed as this
+    /// point's (the target's offset from the surface is the same).
+    pub fn push_coalesced(
+        &mut self,
+        page: Point<Points>,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        timestamp: f64,
+    ) {
+        let location = Point {
+            x: Points(page.x.0 + self.location.x.0 - self.page.x.0),
+            y: Points(page.y.0 + self.location.y.0 - self.page.y.0),
+        };
+        self.coalesced.push(CoalescedSample {
+            page,
+            location,
+            pressure,
+            tilt_x,
+            tilt_y,
+            timestamp,
+        });
+    }
+
     /// The pressure of a pointer without pressure sensing in a `phase`
     /// event, `changed` telling whether the point is the one the event is
     /// about: 0.5 while down, 0 once lifted (the DOM's default).
@@ -610,6 +676,119 @@ impl PinchPhase {
             "start" => PinchPhase::Start,
             "move" => PinchPhase::Move,
             "end" => PinchPhase::End,
+            _ => return None,
+        })
+    }
+}
+
+/// A step of the system's back gesture that the app follows
+/// ([`crate::element::on_back_progress`]; TS: `BackHandler.on("progress",
+/// l)`), as AndroidX's `BackEventCompat`: Android 14 and later (predictive
+/// back) report it while the finger moves ([`EventKind::BackProgress`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct BackProgressEvent {
+    /// Where it is in the gesture.
+    pub phase: BackPhase,
+    /// How far the gesture went, from 0 to 1 (all the way), as the system
+    /// reports it.
+    pub progress: Percentage,
+    /// The screen edge the swipe started at ([`PanEdge::Left`] or
+    /// [`PanEdge::Right`]); none when the system names no edge.
+    pub edge: Option<PanEdge>,
+}
+
+impl BackProgressEvent {
+    /// A step in `phase` at `progress` (0 to 1) of a swipe from `edge`.
+    pub fn new(phase: BackPhase, progress: Percentage, edge: Option<PanEdge>) -> Self {
+        Self {
+            phase,
+            progress,
+            edge,
+        }
+    }
+
+    /// The payload of [`EventKind::BackProgress`] (`{ phase, progress,
+    /// edge? }`, the object JS listeners get).
+    pub fn payload(&self) -> EventPayload {
+        let mut fields = vec![
+            ("phase", PayloadValue::Str(self.phase.name().into())),
+            ("progress", PayloadValue::Number(f64::from(self.progress.0))),
+        ];
+        let edge = match self.edge {
+            Some(PanEdge::Left) => Some("left"),
+            Some(PanEdge::Right) => Some("right"),
+            _ => None,
+        };
+        if let Some(edge) = edge {
+            fields.push(("edge", PayloadValue::Str(edge.into())));
+        }
+        EventPayload::Map(fields)
+    }
+
+    /// The step a [`Self::payload`] carries.
+    pub(crate) fn from_payload(payload: &EventPayload) -> Option<Self> {
+        let EventPayload::Map(fields) = payload else {
+            return None;
+        };
+        let mut event = Self::default();
+        let mut phase = None;
+        for (key, value) in fields {
+            match (*key, value) {
+                ("phase", PayloadValue::Str(name)) => phase = BackPhase::from_name(name),
+                ("progress", PayloadValue::Number(n)) => event.progress = Percentage(*n as f32),
+                ("edge", PayloadValue::Str(edge)) => {
+                    event.edge = match edge.as_str() {
+                        "left" => Some(PanEdge::Left),
+                        "right" => Some(PanEdge::Right),
+                        _ => None,
+                    }
+                }
+                _ => {}
+            }
+        }
+        event.phase = phase?;
+        Some(event)
+    }
+}
+
+/// Where the back gesture is ([`BackProgressEvent::phase`]; TS: `"start"`,
+/// `"move"`, `"end"`, `"cancel"`), as AndroidX's `OnBackPressedCallback`'s
+/// started, progressed, pressed and cancelled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackPhase {
+    /// The finger started the gesture.
+    Start,
+    /// The finger moved.
+    #[default]
+    Move,
+    /// The finger let go and the gesture goes back: the back press
+    /// follows.
+    End,
+    /// The finger let go without going back, or the system cancelled the
+    /// gesture.
+    Cancel,
+}
+
+impl BackPhase {
+    /// Its TS name.
+    pub fn name(self) -> &'static str {
+        match self {
+            BackPhase::Start => "start",
+            BackPhase::Move => "move",
+            BackPhase::End => "end",
+            BackPhase::Cancel => "cancel",
+        }
+    }
+
+    /// The phase named `name` (its TS name).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "start" => BackPhase::Start,
+            "move" => BackPhase::Move,
+            "end" => BackPhase::End,
+            "cancel" => BackPhase::Cancel,
             _ => return None,
         })
     }
@@ -906,9 +1085,36 @@ pub struct PasteEvent {
     /// Files with their bytes: images (a screenshot, an image copied from a
     /// page or an app), in the platform's order.
     pub files: Vec<PastedFile>,
+    /// Files larger than the input's `pasteMaxSize`, whose bytes were not
+    /// read: each with its name, type and size ([`PastedFile::len`]) only,
+    /// in the platform's order.
+    pub too_large: Vec<PastedFile>,
     /// Absolute `file:` URLs of local files copied in a file manager, in the
     /// platform's order (as [`EventPayload::FileDrop`]'s).
     pub uris: Vec<String>,
+}
+
+/// Text dropped on a view ([`EventKind::TextDrop`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct TextDrop {
+    /// The plain text, empty when the drag held none.
+    pub text: String,
+    /// The same content as HTML, empty when the drag held none.
+    pub html: String,
+    /// The drop point in the window's coordinates.
+    pub page_position: Point<Points>,
+}
+
+impl TextDrop {
+    /// A drop of `text` (and `html`) at `page_position`.
+    pub fn new(text: String, html: String, page_position: Point<Points>) -> Self {
+        TextDrop {
+            text,
+            html,
+            page_position,
+        }
+    }
 }
 
 impl EventPayload {
@@ -948,11 +1154,29 @@ impl PasteEvent {
         self.text.is_empty()
             && self.html.is_empty()
             && self.files.is_empty()
+            && self.too_large.is_empty()
             && self.uris.is_empty()
+    }
+
+    /// Moves the files larger than `max_size` bytes to
+    /// [`Self::too_large`], without their bytes.
+    pub(crate) fn limit_files(&mut self, max_size: u64) {
+        if self.files.iter().all(|file| file.len <= max_size) {
+            return;
+        }
+        let (read, over): (Vec<_>, Vec<_>) = std::mem::take(&mut self.files)
+            .into_iter()
+            .partition(|file| file.len <= max_size);
+        self.files = read;
+        self.too_large.extend(
+            over.into_iter()
+                .map(|file| PastedFile::too_large(file.name, file.mime, file.len)),
+        );
     }
 }
 
 /// A file pasted with its bytes ([`PasteEvent::files`]): JS gets a `File`.
+/// One too large to read ([`PasteEvent::too_large`]) has no bytes.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct PastedFile {
@@ -962,6 +1186,9 @@ pub struct PastedFile {
     pub mime: String,
     /// Its bytes.
     pub data: Vec<u8>,
+    /// Its size in bytes: its bytes' length, or for one not read, the size
+    /// its platform gave.
+    pub len: u64,
 }
 
 impl PastedFile {
@@ -970,7 +1197,19 @@ impl PastedFile {
         PastedFile {
             name: name.into(),
             mime: mime.into(),
+            len: data.len() as u64,
             data,
+        }
+    }
+
+    /// The file `name` of type `mime` and `len` bytes, too large to read
+    /// ([`PasteEvent::too_large`]): no bytes.
+    pub fn too_large(name: impl Into<String>, mime: impl Into<String>, len: u64) -> PastedFile {
+        PastedFile {
+            name: name.into(),
+            mime: mime.into(),
+            data: Vec::new(),
+            len,
         }
     }
 
@@ -1092,61 +1331,33 @@ pub enum PayloadValue {
     Bounds(Bounds<Points>),
 }
 
-/// The keys a platform may name in a map payload it reports by name
-/// (Android's `eventMap`). Android interns each key it reads against these
-/// and drops any other, so a key a platform sends is listed here.
-pub const PAYLOAD_KEYS: &[&str] = &[
-    "url",
-    "title",
-    "loading",
-    "canGoBack",
-    "canGoForward",
-    "data",
-    "generation",
-    "message",
-    "code",
-    "duration",
-    "width",
-    "height",
-    "currentTime",
-    "isBuffering",
-    "id",
-    "state",
-    "filename",
-    "path",
-    "bytes",
-    "index",
-    "start",
-    "end",
-    "key",
-    "loaded",
-    "total",
-    "error",
-    "text",
-    "has",
-    "opened",
-    "permission",
-    "shown",
-    "pressed",
-    "reason",
-    "composing",
-    "caretX",
-    "caretY",
-    "caretWidth",
-    "caretHeight",
-    "firstX",
-    "firstY",
-    "firstWidth",
-    "firstHeight",
-    "kind",
-    "durationMs",
-    "positionMs",
-    "truncated",
-    "buffering",
-    "action",
-    "target",
-    "value",
-];
+/// Files dragged in with their contents ([`EventPayload::FileContents`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct FileContents {
+    /// The regular files, in the drag's order: read ones with their bytes,
+    /// ones over the limit `tooLarge`; on drag entry, none are read yet.
+    pub files: Vec<crate::picker::PickedFile>,
+    /// The MIME type of each offered item, as the platform reports them.
+    pub mime_types: Vec<String>,
+    /// Where the files were let go, in the window's coordinates.
+    pub page_position: Option<Point<Points>>,
+}
+
+impl FileContents {
+    /// Contents of `files`, typed `mime_types`, let go at `page_position`.
+    pub fn new(
+        files: Vec<crate::picker::PickedFile>,
+        mime_types: Vec<String>,
+        page_position: Option<Point<Points>>,
+    ) -> Self {
+        Self {
+            files,
+            mime_types,
+            page_position,
+        }
+    }
+}
 
 /// Data delivered with an event.
 #[derive(Debug, Clone, PartialEq)]
@@ -1161,6 +1372,8 @@ pub enum EventPayload {
     Layout(Bounds<Points>),
     /// A drag: translation since the start and velocity (points / second).
     Pan {
+        /// Where the finger went down, in the surface.
+        origin: Point<Points>,
         /// The translation.
         translation: Point<Points>,
         /// Horizontal velocity.
@@ -1174,6 +1387,8 @@ pub enum EventPayload {
     },
     /// A system-cancelled drag, with the same last values as `Pan`.
     PanCancelled {
+        /// Where the finger went down, in the surface.
+        origin: Point<Points>,
         /// The translation.
         translation: Point<Points>,
         /// Horizontal velocity.
@@ -1233,8 +1448,16 @@ pub enum EventPayload {
         /// The drop point in the window's coordinates.
         page_position: Point<Points>,
     },
+    /// Files a drag offers or drops where the platform hands over their
+    /// contents rather than local paths (the Web): `files` in the drag's
+    /// order, unread on drag entry (types only), and where they were let
+    /// go. Boxed, as [`Self::Paste`], to keep every payload small.
+    FileContents(Box<FileContents>),
     /// What the user pasted into an input.
     Paste(Box<PasteEvent>),
+    /// Text dropped on a view ([`EventKind::TextDrop`]); boxed, as
+    /// [`Self::Paste`], to keep every payload small.
+    TextDrop(Box<TextDrop>),
     /// The lines of a text block.
     TextLayout(Vec<crate::text::TextLine>),
     /// The files the user picked ([`EventKind::Pick`]), with their bytes.
@@ -1243,14 +1466,6 @@ pub enum EventPayload {
         id: u32,
         /// The files, in the order picked; none when cancelled.
         files: Vec<crate::picker::PickedFile>,
-    },
-    /// What a speech recognition session reported ([`EventKind::Speech`],
-    /// [`crate::speech`]).
-    Speech {
-        /// The session ([`crate::speech::SpeechCommand::Start`]).
-        id: u32,
-        /// What it reported.
-        event: crate::speech::SpeechEvent,
     },
     /// What a sound or a player reported ([`EventKind::Audio`],
     /// [`crate::audio`]).
@@ -1306,12 +1521,27 @@ impl EventPayload {
 
 impl TouchEvent {
     /// Folds a later move into this pending one: the later positions,
-    /// changed if either moved them, and either's activated pan.
+    /// changed if either moved them, and either's activated pan. A point
+    /// this one moved keeps its samples: they go before the later ones in
+    /// [`TouchPoint::coalesced`], with this event's own position.
     pub fn merge_move(&mut self, later: TouchEvent) {
         let mut later = later;
         for p in &mut later.points {
-            if let Some(old) = self.points.iter().find(|o| o.id == p.id) {
+            if let Some(old) = self.points.iter_mut().find(|o| o.id == p.id) {
                 p.changed |= old.changed;
+                if old.changed {
+                    let mut samples = std::mem::take(&mut old.coalesced);
+                    samples.push(CoalescedSample {
+                        page: old.page,
+                        location: old.location,
+                        pressure: old.pressure,
+                        tilt_x: old.tilt_x,
+                        tilt_y: old.tilt_y,
+                        timestamp: self.timestamp,
+                    });
+                    samples.append(&mut p.coalesced);
+                    p.coalesced = samples;
+                }
             }
         }
         later.activated = later.activated.or(self.activated);
@@ -1420,6 +1650,16 @@ impl ImageSource {
                 ..self
             },
         }
+    }
+
+    /// Its natural size in points: [`Self::size`], else, for bytes in
+    /// hand (a `data:` URI, a blob), the size their header gives, one
+    /// pixel a point. A URL's size is known only once it loads.
+    pub fn natural_size(&self) -> Option<Size<Points>> {
+        self.size.or_else(|| {
+            let data = self.data.as_ref()?;
+            crate::image::Natural::of(data.bytes()).map(|n| n.points(1.0))
+        })
     }
 
     /// This source showing `data`, of media type `mime` (a blob's bytes),
@@ -1652,8 +1892,9 @@ pub enum HeaderSystemItem {
     Cancel,
 }
 
-/// What a trailing iOS bar button shows (`ios={{ headerRightItems }}`):
-/// exactly one of a system item, an SF Symbol, or a text label.
+/// What an iOS bar button shows (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`): a system item, an SF Symbol, a text label, or an
+/// SF Symbol with a title next to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HeaderItemContent {
@@ -1663,9 +1904,18 @@ pub enum HeaderItemContent {
     Symbol(Arc<str>),
     /// A text title on the button.
     Label(Arc<str>),
+    /// An SF Symbol (its name) and a title after it, in one button
+    /// (`{ symbol, title }`).
+    SymbolTitle {
+        /// The SF Symbol's name.
+        symbol: Arc<str>,
+        /// The text after it.
+        title: Arc<str>,
+    },
 }
 
-/// A trailing iOS navigation-bar button (`ios={{ headerRightItems }}`), as
+/// An iOS navigation-bar button (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`), as
 /// the platform sees it: numeric ids for presses and menu actions report
 /// the root's [`EventKind::Menu`]. Rust apps build one with
 /// [`crate::element::header::HeaderItem`] (handlers included); JS sets
@@ -1683,7 +1933,9 @@ pub struct HeaderItem {
     /// What the button shows.
     pub content: HeaderItemContent,
     /// VoiceOver's label when the content is a system item or symbol
-    /// (the content's own text when it is a [`HeaderItemContent::Label`]).
+    /// (the content's own text when it is a [`HeaderItemContent::Label`];
+    /// the title when it is a [`HeaderItemContent::SymbolTitle`] and this
+    /// is `None`).
     pub label: Option<Arc<str>>,
     /// Whether the button is disabled.
     pub disabled: bool,
@@ -1693,6 +1945,12 @@ pub struct HeaderItem {
     /// A native pull-down menu of [`crate::desktop::MenuItem`]s; a press
     /// opens it instead of reporting [`Self::press_id`].
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
+    /// Whether the button shares its background with the bar buttons next
+    /// to it (default true). iOS 26 and later draw neighboring buttons in
+    /// one glass capsule; false gives this one a capsule of its own
+    /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions draw no
+    /// such background and ignore it.
+    pub shares_background: bool,
 }
 
 impl HeaderItem {
@@ -1715,7 +1973,16 @@ impl HeaderItem {
             disabled,
             press_id,
             menu,
+            shares_background: true,
         }
+    }
+
+    /// Sets [`Self::shares_background`] on a button made by
+    /// [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_shares_background(mut self, shares: bool) -> Self {
+        self.shares_background = shares;
+        self
     }
 }
 
@@ -1843,6 +2110,10 @@ pub enum ScrollbarSetting {
     /// The app's built-in bar drawn as this theme says (an object): the
     /// `ScrollbarTheme` of `nsh/base`, which reads it.
     Themed(Arc<crate::JsonValue>),
+    /// The app's built-in bar drawn as this theme says, as Rust gave it: a
+    /// value of the theme type of the UI set that makes bars, with its
+    /// maker (`nsh_base::ScrollbarTheme` converts into this).
+    ThemeValue(crate::element::ScrollbarThemeValue),
 }
 
 impl From<bool> for ScrollbarSetting {
@@ -1850,6 +2121,8 @@ impl From<bool> for ScrollbarSetting {
         if shows { Self::Shown } else { Self::Hidden }
     }
 }
+
+crate::static_reactive!(ScrollbarSetting: ScrollbarSetting, bool);
 
 /// How an `<image>` is shown, besides its source.
 #[derive(Debug, Clone, PartialEq, HostProps)]
@@ -1902,6 +2175,23 @@ pub enum ScrollProp {
     /// UIKit does it: elsewhere ignored).
     #[prop(js = "scrollsToTop", default = true, on = SCROLLING)]
     ScrollsToTop(bool),
+    /// `smoothWheel`: a mouse wheel's notches glide to where they point,
+    /// eased in and out over 100–200 ms as Chromium's do, a run of notches
+    /// one motion (default false: the platform's own, which lands at once
+    /// on macOS and Linux and glides briefly on Windows). The desktops
+    /// (macOS, Windows, Linux, GPUI); iOS and Android scroll with the
+    /// system's views, the web with the browser's (both ignore it), as
+    /// they do when the system reduces motion.
+    #[prop(js = "smoothWheel", on = SCROLLING)]
+    SmoothWheel(bool),
+    /// `wheelLineHeight`: how far a mouse wheel's line scrolls, in points (0,
+    /// the default: the platform's own, 10 on macOS, 16 on Windows, a
+    /// notch's length after the view's on Linux). A line is the platform's:
+    /// a notch on Linux, a third of one on Windows (the system's default),
+    /// about one per notch on macOS, which accelerates quick runs. The
+    /// desktops; ignored where `smoothWheel` is.
+    #[prop(js = "wheelLineHeight", min = 0, on = SCROLLING)]
+    WheelLineHeight(Points),
     /// `contentInset`: room around the content.
     #[prop(js = "contentInset", on = SCROLLING)]
     ContentInset(EdgeInsets),
@@ -1941,7 +2231,7 @@ pub enum ScrollProp {
     #[prop(js = "bouncesZoom", default = true, on = SCROLL)]
     BouncesZoom(bool),
     /// `zoomable`: the user can pinch to zoom (default true).
-    #[prop(js = "zoomable", default = true, on = SCROLL)]
+    #[prop(js = "zoomable", default = true, on = SCROLL, shared)]
     Pinch(bool),
     /// `centerContent`: content smaller than the viewport (zoomed out) is centered.
     #[prop(js = "centerContent", on = SCROLL)]
@@ -1967,8 +2257,8 @@ pub enum CellSlot {
     Empty,
 }
 
-/// A list's `contentStyle` (or `contentClass`): padding around the content and gaps
-/// between rows and columns.
+/// A list's `contentStyle` (or `contentClass`): padding around the content, gaps
+/// between rows and columns, and cell alignment on the cross axis.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ListContentStyle {
     /// Padding around the content.
@@ -1977,6 +2267,9 @@ pub struct ListContentStyle {
     pub row_gap: Points,
     /// Gap between columns (`numColumns`) of vertical lists.
     pub column_gap: Points,
+    /// Cell alignment on the cross axis: stretch (default), flex-start, center
+    /// or flex-end.
+    pub align_items: Option<taffy::AlignItems>,
 }
 
 /// Where a list rests (`alignment`), as GPUI's `ListAlignment`.
@@ -2086,6 +2379,14 @@ pub enum ScreenProp {
     /// is on top, moving with the transition (iOS and Android).
     #[prop(js = "hidesBottomBarWhenPushed", on = SCREEN)]
     HidesBottomBarWhenPushed(bool),
+    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI; ignored
+    /// elsewhere): the opaque background in the window's color under the
+    /// page's content, which hides the page below it. Off, the page has no
+    /// background but its own, so what is under the stack (a window's glass
+    /// or backdrop material) shows through it, and so does the page below
+    /// while a transition runs.
+    #[prop(js = "contentBackground", default = true, on = SCREEN)]
+    ContentBackground(bool),
     /// `headerLargeTitle` (iOS: the system header; ignored elsewhere): a
     /// large title; the content scrolls under the header.
     #[prop(js = "headerLargeTitle", on = SCREEN)]
@@ -2145,6 +2446,13 @@ pub enum ScreenProp {
     /// (its `onPress` / `onSelect`).
     #[prop(ios = "headerRightItems", on = SCREEN)]
     HeaderRightItems(Vec<HeaderItem>),
+    /// `ios={{ headerLeftItems }}`: as `headerRightItems`, the leading
+    /// UIKit bar buttons, first at the leading edge, after the back button
+    /// when one shows; a non-empty list wins over `headerLeftSystemItem` /
+    /// `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS
+    /// bar.
+    #[prop(ios = "headerLeftItems", on = SCREEN)]
+    HeaderLeftItems(Vec<HeaderItem>),
     /// `headerBackVisible`: the system header's back button shows (default
     /// true; iOS and Android).
     #[prop(js = "headerBackVisible", default = true, on = SCREEN)]
@@ -2165,6 +2473,15 @@ pub enum ScreenProp {
     /// `animation`: how the page enters and leaves.
     #[prop(js = "animation", on = SCREEN)]
     Animation(ScreenAnimation),
+    /// `ios={{ zoomTransition }}` (iOS 18+; elsewhere and on older iOS
+    /// the page moves with its `animation`): the page zooms in from, and
+    /// back into, the shared element of this key (`sharedElement` /
+    /// `sharedBounds`) showing on the pages below it, as UIKit's
+    /// `preferredTransition = .zoom` does, the swipe back and the pinch
+    /// following the finger. No view showing with the key: the page moves
+    /// as without it.
+    #[prop(ios = "zoomTransition", on = SCREEN)]
+    ZoomTransition(Option<Arc<str>>),
     /// `statusBar`: what the status bar shows while the page or dialog is
     /// up (iOS and Android; ignored on the desktops and the web), as a view
     /// controller's `preferredStatusBarStyle` decides it on iOS. The most
@@ -2369,6 +2686,12 @@ pub enum ModalProp {
     /// natively (default true); either way it calls `onCancel`.
     #[prop(js = "closeOnSwipe", default = true, on = MODAL)]
     CloseOnSwipe(bool),
+    /// `autoFocus`: opening it gives the keyboard focus to its first
+    /// control (default true; desktops and the web). With `false` no
+    /// control in it has the focus until Tab moves it in; Tab still goes
+    /// round inside it, and closing gives the focus back as before.
+    #[prop(js = "autoFocus", default = true, on = MODAL, shared)]
+    AutoFocus(bool),
     /// `detents`: the heights an iOS sheet (`presentation` `"pageSheet"` /
     /// `"formSheet"`) rests at (none by default: the system's full height).
     /// The user drags it between them, the system way; past the smallest
@@ -2437,6 +2760,19 @@ pub enum OverlayProp {
     /// (`nsh-base`'s `Select`: the selected item over the trigger).
     #[prop(reset = OverlayProp::Cover(None))]
     Cover(Option<NodeId>),
+    /// Internal (components): replaces the placement anchor as the view
+    /// excluded from `onPressOutside` (`Some(Some(id))` excludes `id`,
+    /// `Some(None)` excludes no external view, `None` falls back to the
+    /// anchor).
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::Trigger(None))]
+    Trigger(Option<Option<NodeId>>),
+    /// Internal (components): a press outside leaves it open (`nsh-base`'s
+    /// `Popover` with `closeOnPressOutside={false}`), so a secondary click
+    /// outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::StaysOpen(false))]
+    StaysOpen(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the
@@ -2614,6 +2950,12 @@ pub enum Command {
     Focus,
     /// Unfocus an input; on the root view, unfocus whatever is focused.
     Blur,
+    /// Clear the selection of a selectable view (`ViewProps::selectable_view`)
+    /// the view is, is inside or holds.
+    ClearSelection,
+    /// Select all the text of the selectable view (`ViewProps::selectable_view`)
+    /// the view is or is inside, as the selection menu's Select All does.
+    SelectAll,
     /// Scroll a scroll view to an offset.
     ScrollTo {
         /// Horizontal offset.
@@ -2717,13 +3059,19 @@ pub enum Command {
     /// sheets) take their colors from, by the tokens' names (`popover`,
     /// `accent`, `border`, ...).
     Tokens(std::sync::Arc<crate::element::Tokens>),
+    /// The language the app's text shows in ([`crate::i18n`]: its selected
+    /// language, `setLocale`'s or the embedding app's included), on the
+    /// root of an iOS or Android surface, sent when it changes: the words
+    /// the platform speaks for states it has no system words for
+    /// (checked, expanded, invalid...) follow it.
+    TextLocale(crate::platform::Locale),
     /// Change what functions set for the status bar (on the root): the
     /// core merges it under the settings components render and sends
     /// [`Command::StatusBar`] when the result changes.
     SetStatusBar(StatusBarSetting),
     /// Show an alert or action sheet (on the root); the answer comes back
     /// as [`EventKind::Dialog`].
-    Dialog(Box<Dialog>),
+    Dialog(Box<AlertDialogRequest>),
     /// Close the dialog [`Command::Dialog`] showed with this id (on the
     /// root), as if dismissed, without reporting an answer: the app no
     /// longer wants one, and the core has already answered it.
@@ -2743,6 +3091,9 @@ pub enum Command {
     #[doc(hidden)]
     CancelPress,
     /// Select a range of an input (UTF-16 units; equal for a caret).
+    /// Platforms drop it when the same batch brought the input a value
+    /// they dropped as stale (`MountItem::InputValue`'s `count`): its
+    /// offsets are for the text JS had, not for what the user typed since.
     SetSelection {
         /// Start.
         start: u32,
@@ -2866,46 +3217,17 @@ pub enum Command {
         /// The URL ([`crate::open_url::check_url`] passed it).
         url: String,
     },
-    /// Show the system's share sheet for `sheet` (on the root;
-    /// `Share.show`, [`crate::share`]) and report how it ended as
-    /// [`EventKind::Share`] `id` ([`crate::share::ShareOutcome::payload`],
-    /// [`crate::share::ShareError::payload`]). Sent only on platforms whose
-    /// [`crate::platform::Environment::share`] is set. The platform answers
-    /// every request exactly once, failures included (a sheet it could not
-    /// present is an error): one it never answers leaves its promise
-    /// pending. The core answers a request still pending as dismissed
-    /// before it sends a new one; the platform then shows the new sheet in
-    /// the earlier one's place where it can (iOS, macOS), and answers
-    /// whatever the earlier sheet reports later under its own id.
-    Share {
+    /// Open the app's own page in the system's settings (on the root;
+    /// `nsh/mobile`'s `AppSettings.open`,
+    /// [`crate::mobile::open_app_settings`]): iOS's
+    /// `UIApplication.openSettingsURLString`, Android's application
+    /// details. Report whether the system opened it as
+    /// [`EventKind::OpenAppSettings`] `id`. Sent only on platforms whose
+    /// [`crate::platform::Environment::app_settings`] is set.
+    OpenAppSettings {
         /// The request.
         id: u32,
-        /// What to share and where the sheet points.
-        sheet: Box<crate::share::ShareSheet>,
     },
-    /// Show a web sign-in session for `page` (on the root;
-    /// [`crate::element::open_auth_session`], [`crate::auth_session`]) and
-    /// report how it ended as [`EventKind::AuthSession`] `id`
-    /// ([`crate::auth_session::AuthSessionOutcome::payload`],
-    /// [`crate::auth_session::AuthSessionError::payload`]). Sent only on
-    /// platforms whose [`crate::platform::Environment::auth_session`] is
-    /// set. iOS answers with the callback URL or a cancellation; Android
-    /// answers a cancellation when the user comes back to the app without
-    /// a callback, and the callback comes as a link of the app's scheme
-    /// ([`EventKind::UrlScheme`]), which ends the session first. A new
-    /// request replaces the one still showing: the core has answered it
-    /// as cancelled already, and the platform closes it where it can.
-    AuthSession {
-        /// The request.
-        id: u32,
-        /// The page and the callback scheme.
-        page: Box<crate::auth_session::AuthSessionPage>,
-    },
-    /// Close the sign-in session [`Command::AuthSession`] showed with this
-    /// id (on the root), without reporting how it ended: the app closed it
-    /// ([`crate::element::close_auth_session`]), and the core has answered
-    /// it as cancelled already. A session no longer showing is left alone.
-    CloseAuthSession(u32),
     /// Let the user pick a color anywhere on the screen (on the root; a
     /// color picker's eyedropper, [`crate::element::ambient::pick_screen_color`]):
     /// the system's color sampler or the browser's `EyeDropper`. Report it
@@ -2951,11 +3273,6 @@ pub enum Command {
         /// What to do.
         request: Box<crate::file_dialog::FileRequest>,
     },
-    /// Start, stop or abort a speech recognition session (on the root;
-    /// `Speech` of `nsh`, [`crate::speech`]) and report it as
-    /// [`EventKind::Speech`] ([`EventPayload::Speech`]). Sent only on
-    /// platforms whose [`crate::platform::Environment::speech`] is set.
-    Speech(crate::speech::SpeechCommand),
     /// Load, play and free sounds, open and drive players (on the root;
     /// `Sound` and `AudioPlayer` of `nsh`, [`crate::audio`]) and report
     /// what happens as [`EventKind::Audio`] ([`EventPayload::Audio`]). Sent
@@ -3254,7 +3571,7 @@ pub struct DialogButton {
 
 /// An alert, or with `sheet` an action sheet.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Dialog {
+pub struct AlertDialogRequest {
     /// Echoed in the answer.
     pub id: u32,
     /// Title.
@@ -3374,6 +3691,9 @@ pub enum Prop {
     ShaderSource(Option<Arc<str>>),
     /// A compiled shader, as Rust sets it (TS sets `source`).
     Shader(Option<crate::shader::Shader>),
+    /// A GPU view's renderer, as Rust sets it (`gpu_view().renderer(…)`;
+    /// TS names a registered one, [`Prop::Component`]); `None`: none.
+    GpuRenderer(Option<crate::gpu::GpuSource>),
     /// The element whose frame the view's follows along its parent's main
     /// axis, as Rust sets it (`View::follow`, `core/follow.rs`); `None`
     /// follows nothing.
@@ -3381,6 +3701,24 @@ pub enum Prop {
     /// How a view that follows an element moves when it follows another
     /// one (`View::follow_transition`); `None` jumps there.
     FollowTransition(Option<crate::LayoutTransition>),
+    /// `sharedElement`: the view is the element of this key. A view that
+    /// comes in the commit that releases another one with the same key
+    /// starts at the frame that one showed at and moves to its own
+    /// (`View::shared_element`, `core/shared.rs`); `null` is none.
+    #[prop(js = "sharedElement")]
+    SharedElement(Option<std::sync::Arc<str>>),
+    /// `sharedBounds`: the view is the container of this key, whose
+    /// content differs at its two ends: it pairs and moves as a
+    /// `sharedElement` does, its content crossfading with its pair's and
+    /// its corners going from its pair's to its own
+    /// (`View::shared_bounds`, `core/shared.rs`); `null` is none.
+    #[prop(js = "sharedBounds")]
+    SharedBounds(Option<std::sync::Arc<str>>),
+    /// `sharedTransition`: how a shared element moves from its pair's
+    /// frame, as a layout animation's phase (`{ type, duration, stiffness,
+    /// damping, mass, bezier }`); `null`: ease in and out over 300ms.
+    #[prop(js = "sharedTransition", with = crate::js::host_values::shared_transition, reset = Prop::SharedTransition(None), ts = "LayoutAnimationAnimation | null")]
+    SharedTransition(Option<crate::LayoutTransition>),
     /// `uniforms` (shaders): the values of the members of the shader's
     /// `struct Uniforms`, by name: numbers, colors, lists of them (vectors,
     /// arrays of `vec4f`) and animated values, which move it natively.
@@ -3397,6 +3735,12 @@ pub enum Prop {
     /// the box, in points, the shader draws and its pictures reach.
     #[prop(js = "maxSampleOffset", on = EFFECT | TRANSITION)]
     MaxSampleOffset(Points),
+    /// `renderScale` (`<Shader>`): the fraction of the device's pixels per
+    /// point its frames are rendered at (above 0, at most 1; 1 by default),
+    /// stretched over the box. Layout, presses and the children are as
+    /// they are.
+    #[prop(js = "renderScale", default = 1.0, min = 0, max = 1, on = FILL)]
+    ShaderRenderScale(f32),
     /// `value` (shader transitions): a string, number or boolean; when it
     /// changes, the transition runs (not for the first one).
     #[prop(js = "value", on = TRANSITION, shared)]
@@ -3462,8 +3806,12 @@ pub enum Prop {
     /// stays at the end as the content grows or the viewport shrinks (a reply
     /// streaming into its last item); scrolled further up, it keeps the visible
     /// content where it is. Items inserted above the visible ones never move them.
-    #[prop(js = "maintainVisibleContentPosition", with = crate::js::host_values::visible_content, reset = Prop::FollowEnd(None), ts = "{ autoscrollToBottomThreshold?: number }", on = LIST)]
-    FollowEnd(Option<Points>),
+    /// With `animated`, an end that moves away by a large step at once (a card or
+    /// chart appearing in the last item) is followed by an animated scroll whose
+    /// target keeps up with the end; small steps (text streaming in) follow at
+    /// once as without it.
+    #[prop(js = "maintainVisibleContentPosition", with = crate::js::host_values::visible_content, reset = Prop::FollowEnd(None, false), ts = "{ autoscrollToBottomThreshold?: number; animated?: boolean }", on = LIST)]
+    FollowEnd(Option<Points>, bool),
     /// `alignment`: where the list rests; `bottom` for a chat in reading order
     /// (an inverted list ignores it).
     #[prop(js = "alignment", on = LIST)]
@@ -3579,9 +3927,22 @@ pub enum Prop {
     /// either way. Decided natively when the user pastes.
     #[prop(js = "pasteBehavior", on = INPUT)]
     PasteBehavior(PasteBehavior),
+    /// `pasteMaxSize`: the largest pasted file read, in bytes; a larger
+    /// one reaches `onPaste` in `tooLarge`, its name, type and size only,
+    /// so the app can tell the user. Decided natively when the user
+    /// pastes, before the file is read where the platform says its size.
+    /// Default: every file is read.
+    #[prop(js = "pasteMaxSize", on = INPUT)]
+    PasteMaxSize(Option<u64>),
     /// `autoFocus`: focused when it appears.
-    #[prop(js = "autoFocus", on = INPUT)]
+    #[prop(js = "autoFocus", on = INPUT, shared)]
     AutoFocus(bool),
+    /// `selectTextOnFocus`: the whole text is selected when the input takes
+    /// the focus (a click, Tab, `focus()`, `autoFocus`). Decided natively as
+    /// the focus arrives; a click that drags, extends (Shift) or selects
+    /// words (double click) keeps the user's selection.
+    #[prop(js = "selectTextOnFocus", on = INPUT)]
+    SelectTextOnFocus(bool),
     /// `caret`: the caret is drawn (default true; `false` hides it).
     #[prop(js = "caret", default = true, on = INPUT)]
     Caret(bool),
@@ -3621,9 +3982,12 @@ pub enum Prop {
     /// `hitSlop`: extends the touch area beyond the bounds.
     #[prop(js = "hitSlop", with = crate::js::host_values::hit_slop, reset = Prop::HitSlop(EdgeInsets::default()), ts = "number | Partial<Edges>")]
     HitSlop(EdgeInsets),
-    /// Where a link goes (`nsh/base`'s `Link` sets its `href`), carried
-    /// to the platform as data: a terminal draws the text inside the view
-    /// as a hyperlink to it. Set by the link component, never by JS.
+    /// Where a link goes (`nsh/base`'s `Link` sets its `href`, `TextView`
+    /// its links' URL on their span), carried to the platform as data: a
+    /// terminal draws the text inside the view as a hyperlink to it, and a
+    /// span's is recorded in its block's text
+    /// (`AttributedText::link_hrefs`).
+    /// Set by the link components, never by JS.
     Href(Option<Arc<str>>),
     /// `panActivation`: the view's touch responder waits for a pan that the
     /// platform activates past an offset on one axis (and fails past one on
@@ -3738,6 +4102,10 @@ pub enum Prop {
     /// root.
     #[prop(js = "uiTheme", with = crate::js::host_values::ui_theme, internal)]
     UiTheme(Box<str>),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges (`setSnapToWindowMargin`), on the root.
+    #[prop(js = "snapToWindowMargin", with = crate::js::host_values::snap_to_window_margin, internal)]
+    SnapToWindowMargin(Points),
     /// An image option.
     #[prop(nested)]
     Image(ImageProp),
@@ -3763,12 +4131,40 @@ pub enum Prop {
     /// (default `popover` / `withinWindow` / `active`; `None`: none).
     #[prop(macos = "backdrop")]
     MacOsBackdrop(Option<crate::MacOsBackdrop>),
+    /// `windows={{ backdrop }}`: `{ material: "blur" }` draws the system's blur
+    /// of what is behind a transparent window under the view, on Windows 11.
+    #[prop(windows = "backdrop")]
+    WindowsBackdrop(Option<crate::WindowsBackdrop>),
+    /// Set by components that clip inside a parent they do not own the
+    /// style of: the view's corners are its parent's, less the parent's
+    /// borders, so its clip follows the parent's rounded corners.
+    #[prop(js = "parentCorners", internal)]
+    ParentCorners(bool),
+    /// Set by components whose root holds one view of their own that fills
+    /// it: the root is a box of its own even when nothing styles its
+    /// layout, rather than laid out through (a holder of the app's JSX is).
+    #[prop(js = "ownBox", internal)]
+    OwnBox(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),
     /// `testID`: an identifier for UI tests.
     #[prop(js = "testID")]
     TestId(Option<Arc<str>>),
+    /// Internal: the view already stands clear of the software keyboard
+    /// (a bottom sheet the keyboard lifts), so `env(keyboard-inset-height)`
+    /// reads 0 in it and in its subtree: padding by it there would lift
+    /// the content a second time.
+    #[doc(hidden)]
+    #[prop(reset = Prop::ClearsKeyboard(false))]
+    ClearsKeyboard(bool),
+    /// `copyText`: what a copy of the text around the view gives in its
+    /// place, when the view (or image) is inside a text (an inline
+    /// formula's source, an emoji image's character): selecting across it
+    /// and copying puts this there. Unset, the view adds nothing to the
+    /// copy. A view outside a text and a nested text span ignore it.
+    #[prop(js = "copyText")]
+    CopyText(Option<Arc<str>>),
     /// `web={{ element }}`: the HTML element the web draws the view or text
     /// as (`"p"`, `"nav"`, `"article"`, ...), for what `role` cannot say;
     /// the other platforms keep the view as it is.
@@ -3835,6 +4231,11 @@ pub enum Prop {
     /// them ([`crate::selection`]). Set by components
     /// (`Element::continues_text`), never by JS.
     ContinuesText(bool),
+    /// The view's children take its own position among its siblings
+    /// (`first:`, `last:`, `odd:`, `even:`, `only:`), not theirs among
+    /// its children: a node that only wraps its content. Set by
+    /// components (`Element::__pass_position`), never by JS.
+    PassPosition(bool),
     /// `allowFontScaling`: follow the system text size (default true).
     #[prop(js = "allowFontScaling", default = true, on = TEXT | INPUT)]
     AllowFontScaling(bool),
@@ -3901,6 +4302,9 @@ pub enum NativeProp {
     /// `src` of a web view or video: the URL it loads.
     #[prop(js = "src", on = WEBVIEW | VIDEO, shared)]
     Src(Option<Arc<str>>),
+    /// `poster` (videos): an image shown until the video's first frame is ready.
+    #[prop(js = "poster", on = VIDEO)]
+    Poster(Option<Arc<str>>),
     /// `html` (web views): the page to show instead of loading `src`.
     #[prop(js = "html", on = WEBVIEW)]
     Html(Option<Arc<str>>),
@@ -3908,6 +4312,27 @@ pub enum NativeProp {
     /// resolve against.
     #[prop(js = "baseUrl", on = WEBVIEW)]
     BaseUrl(Option<Arc<str>>),
+    /// `allowOrigin` (web views): one more origin this web view may show and
+    /// navigate to besides `webview.hosts`, for an origin known only while
+    /// the app runs: `scheme://host[:port]`, `http` or `https`, matched
+    /// exactly ([`crate::access::WebOrigin`]). It needs
+    /// `"runtimeOrigin": true` in `capabilities.webview`; another value or
+    /// no grant is refused with a message and the web view has none. Set
+    /// with `src` in the same render, it applies to that `src`; changed
+    /// later, it applies from the next navigation. Other web views and
+    /// the windows a page opens do not have it.
+    #[prop(js = "allowOrigin", on = WEBVIEW)]
+    AllowOrigin(Option<Arc<str>>),
+    /// `allowNavigation` (web views): the hosts this web view may show and
+    /// navigate to, narrower than `webview.hosts`: the same host patterns
+    /// (`*`, `*.example.com`, a host name), and an empty list refuses every
+    /// web page ([`crate::access::WebHosts`]). The platform refuses any
+    /// other `http` or `https` page before its request is made and reports
+    /// `onError` with `ERR_ACCESS_DENIED` and the `url`. It never widens
+    /// the app's grant. A list with a pattern that does not read is refused
+    /// with a message and the web view is not narrowed.
+    #[prop(js = "allowNavigation", on = WEBVIEW)]
+    AllowNavigation(Option<Vec<Arc<str>>>),
     /// `injectedJavaScript` (web views): runs after each page loads.
     #[prop(js = "injectedJavaScript", on = WEBVIEW)]
     InjectedJavaScript(Option<Arc<str>>),
@@ -3940,6 +4365,15 @@ pub enum NativeProp {
     /// (with a warning): render a new element to change it.
     #[prop(js = "incognito", on = WEBVIEW)]
     Incognito(bool),
+    /// `zoomable` (web views): the person can pinch to zoom the page, also
+    /// past the scale limits of its viewport (Android's built-in zoom with
+    /// no on-screen buttons, WebKit ignoring the viewport's scale limits on
+    /// iOS, magnification on macOS). False keeps each platform's own
+    /// behavior: Android and macOS do not zoom, iOS zooms as far as the
+    /// page's viewport allows, WebView2 (Windows) zooms by default. Read
+    /// when the web view is made, as `incognito`.
+    #[prop(js = "zoomable", on = WEBVIEW, shared)]
+    Zoomable(bool),
     /// The URL schemes a web view serves from the app (Rust's
     /// `WebView::url_scheme`). Read when the web view is made, as
     /// `incognito`.
@@ -4114,7 +4548,68 @@ pub enum Op {
 
 #[cfg(test)]
 mod tests {
-    use super::EventKind;
+    use super::{EventKind, TouchEvent, TouchPhase, TouchPoint};
+    use crate::geometry::{Point, Points};
+
+    fn pen_move(x: f32, pressure: f32, timestamp: f64) -> TouchEvent {
+        let page = Point {
+            x: Points(x),
+            y: Points(10.0),
+        };
+        let mut point = TouchPoint {
+            id: 1,
+            target: 2,
+            path: Vec::new(),
+            page,
+            location: Point {
+                x: Points(x - 5.0),
+                y: Points(0.0),
+            },
+            changed: true,
+            pointer_type: super::PointerType::Pen,
+            pressure,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+        };
+        // A sample the platform merged in, half a step back.
+        point.push_coalesced(
+            Point {
+                x: Points(x - 0.5),
+                y: Points(10.0),
+            },
+            pressure,
+            0.0,
+            0.0,
+            timestamp - 4.0,
+        );
+        TouchEvent {
+            phase: TouchPhase::Move,
+            timestamp,
+            points: vec![point],
+            activated: None,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// Moves merged in one engine turn keep the pen's samples in order:
+    /// the earlier event's (its own position last), then the later one's.
+    #[test]
+    fn merged_moves_keep_their_samples() {
+        let mut pending = pen_move(20.0, 0.25, 100.0);
+        pending.merge_move(pen_move(30.0, 0.75, 108.0));
+        let point = &pending.points[0];
+        assert_eq!(point.page.x.0, 30.0);
+        let xs: Vec<f32> = point.coalesced.iter().map(|c| c.page.x.0).collect();
+        assert_eq!(xs, [19.5, 20.0, 29.5]);
+        let times: Vec<f64> = point.coalesced.iter().map(|c| c.timestamp).collect();
+        assert_eq!(times, [96.0, 100.0, 104.0]);
+        // `location` keeps the target's offset from the surface.
+        assert_eq!(point.coalesced[0].location.x.0, 14.5);
+        assert_eq!(point.coalesced[1].pressure, 0.25);
+    }
 
     /// Android reads an event's kind by its index in [`EventKind::ALL`], so
     /// `Native.java`'s codes must follow this order: a kind inserted here
@@ -4154,41 +4649,5 @@ mod tests {
             EventKind::ALL.len(),
             "Native.java has codes of no kind"
         );
-    }
-
-    /// Android drops a map payload's key that [`super::PAYLOAD_KEYS`] does
-    /// not list: every key the Java runtime names in an `eventMap` call is
-    /// one of them.
-    #[test]
-    fn androids_event_map_keys_are_payload_keys() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../nsh-platform-android/java/com/longbridge/nsh"
-        );
-        let mut checked = 0;
-        for entry in std::fs::read_dir(dir).expect("the Java runtime") {
-            let path = entry.expect("a Java file").path();
-            let java = std::fs::read_to_string(&path).expect("Java source");
-            for (at, _) in java.match_indices("eventMap(") {
-                let call = &java[at..];
-                let call = &call[..call.find(';').unwrap_or(call.len())];
-                let Some(keys) = call.split_once("new String[] {").map(|(_, rest)| rest) else {
-                    continue;
-                };
-                let keys = &keys[..keys.find('}').expect("the keys' end")];
-                for key in keys
-                    .split(',')
-                    .filter_map(|key| key.trim().strip_prefix('"')?.strip_suffix('"'))
-                {
-                    assert!(
-                        super::PAYLOAD_KEYS.contains(&key),
-                        "{} sends {key:?}, which Android drops",
-                        path.display()
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert!(checked > 40, "found the eventMap calls ({checked} keys)");
     }
 }

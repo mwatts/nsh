@@ -162,6 +162,9 @@ pub(crate) enum Control {
     /// A pane read as "alert dialog", with `UIA_IsDialogPropertyId`
     /// (ARIA's `alertdialog`).
     AlertDialog,
+    /// A pane read as "tab panel" (ARIA's `tabpanel`, a pane in browsers
+    /// and AccessKit).
+    TabPanel,
 }
 
 impl Control {
@@ -237,6 +240,7 @@ impl Control {
             Control::Grid => "grid",
             Control::Dialog => "dialog",
             Control::AlertDialog => "alert dialog",
+            Control::TabPanel => "tab panel",
             _ => return None,
         })
     }
@@ -298,6 +302,7 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::Button | Role::ImageButton | Role::KeyboardKey => Control::Button,
         Role::Link => Control::Hyperlink,
         Role::Search => Control::SearchBox,
+        Role::Textbox => Control::Edit,
         Role::Image => Control::Image,
         Role::Text => Control::Text,
         Role::Adjustable => Control::Slider,
@@ -332,6 +337,7 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         Role::TreeItem => Control::TreeItem,
         Role::Dialog => Control::Dialog,
         Role::AlertDialog => Control::AlertDialog,
+        Role::TabPanel => Control::TabPanel,
     })
 }
 
@@ -702,6 +708,19 @@ fn update(surface: &Rc<Surface>, view: &NshView) -> bool {
         _ => {}
     }
     let label_changed = old.name != spec.name;
+    // An alert that appears is read by itself, as on macOS and the web:
+    // its name, the label or else its texts. Its changes afterwards are
+    // the live region's (`#2816`), at the priority the app asks for.
+    if spec.part == Part::Element(Control::Alert)
+        && old.part != Part::Element(Control::Alert)
+        && let Some(said) = spec
+            .name
+            .as_deref()
+            .map(str::to_owned)
+            .filter(|said| !said.is_empty())
+    {
+        uia::notify(surface, Some(view), &said, true);
+    }
     if label_changed || text_changed {
         let live = live_region(view);
         if live != LiveRegion::None {
@@ -845,6 +864,48 @@ pub(crate) fn announce(surface: &Rc<Surface>, text: &str) {
     }
 }
 
+/// The dev host's update prompt showed: it is the window's last element,
+/// and assistive technologies read that a build waits.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_shown(surface: &Rc<Surface>) {
+    if clients_listening() {
+        uia::prompt_shown(surface);
+    }
+}
+
+/// The dev host's update prompt went away; `focused` when it had the focus,
+/// which goes back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_hidden(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    if focused {
+        dev_prompt_focus(surface, false);
+    }
+}
+
+/// The dev host's update prompt took the keyboard focus (F6), or gave it
+/// back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_focus(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    if focused {
+        uia::prompt_focused(surface);
+    } else if let Some(view) = focused_view(surface) {
+        uia::focus_changed(surface, &view);
+    }
+}
+
+#[cfg(feature = "dev")]
+fn focused_view(surface: &Surface) -> Option<NshView> {
+    let view = focused(surface)?;
+    exposed(&view).ok().flatten()
+}
+
 /// Activates an element as a tap would: its `activate` action when it
 /// declares one, else a press. False when it has neither.
 pub(crate) fn activate(surface: &Surface, view: &NshView) -> bool {
@@ -917,6 +978,43 @@ mod tests {
         }
     }
 
+    /// An alert is exposed as one, named by its label or else its texts:
+    /// what `update` reads when it announces one that appears.
+    #[test]
+    fn an_alert_is_exposed_as_an_alert_named_by_its_label_or_texts() {
+        let alert = view(
+            2,
+            ViewKind::View,
+            Accessibility {
+                role: Role::Alert,
+                ..labelled("Upload failed")
+            },
+        );
+        let spec = spec_of(&alert.try_state().unwrap());
+        assert_eq!(spec.part, Part::Element(Control::Alert));
+        assert_eq!(spec.name.as_deref(), Some("Upload failed"));
+
+        // Without a label, its text names it.
+        let alert = view(4, ViewKind::View, with_role(Role::Alert));
+        crate::text::set(
+            &alert,
+            &Arc::new(AttributedText {
+                text: "Upload failed".into(),
+                ..Default::default()
+            }),
+            &nsh_core::TextLayout(Arc::new(())),
+            Default::default(),
+        );
+        let spec = spec_of(&alert.try_state().unwrap());
+        assert_eq!(spec.part, Part::Element(Control::Alert));
+        assert_eq!(spec.name.as_deref(), Some("Upload failed"));
+
+        // A view with no alert role is not one.
+        let plain = view(6, ViewKind::View, Accessibility::default());
+        let spec = spec_of(&plain.try_state().unwrap());
+        assert_ne!(spec.part, Part::Element(Control::Alert));
+    }
+
     #[test]
     fn controls() {
         let none = Accessibility::default();
@@ -975,6 +1073,7 @@ mod tests {
             (Role::Tab, Control::TabItem),
             (Role::Tablist, Control::TabList),
             (Role::Search, Control::SearchBox),
+            (Role::Textbox, Control::Edit),
             (Role::Progressbar, Control::ProgressBar),
             (Role::List, Control::List),
             (Role::Radio, Control::RadioButton),
@@ -1044,7 +1143,7 @@ mod tests {
     ///   └ 22 text "Footer"
     fn tree() -> (NshView, Vec<NshView>) {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let plain = view(2, ViewKind::View, Accessibility::default());
         let title = text(4, "Title");
         let button = pressable(6, Accessibility::default());
@@ -1145,7 +1244,7 @@ mod tests {
     #[test]
     fn a_scroll_views_content_is_read_in_screen_order() {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let list = view(2, ViewKind::Scroll, Accessibility::default());
         list.insert_before(&root, None);
         for (id, y) in [(4, 160.0), (6, 200.0), (8, 80.0), (10, 120.0)] {
@@ -1282,6 +1381,7 @@ mod tests {
             (Role::MenuItemRadio, Control::MenuItem),
             (Role::Dialog, Control::Dialog),
             (Role::AlertDialog, Control::AlertDialog),
+            (Role::TabPanel, Control::TabPanel),
         ] {
             assert_eq!(
                 control_for(&with_role(role), ViewKind::View, false),

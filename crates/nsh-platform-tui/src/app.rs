@@ -63,6 +63,26 @@ pub struct TerminalCapabilities {
     /// drawn as a hyperlink to its `href`. Without it, as on the Linux
     /// console, which shows the sequence, links are plain text.
     pub hyperlinks: bool,
+    /// How the terminal shows pictures.
+    pub graphics: Graphics,
+    /// The size of a Cell in the terminal's pixels (`CSI 16 t`), which
+    /// pictures are fitted at with [`Graphics::KittyPlaceholders`];
+    /// `None`: guessed from the Cell's proportion in points.
+    pub cell_pixels: Option<nsh_core::Size<nsh_core::geometry::DevicePixels>>,
+}
+
+/// How a terminal shows pictures (image views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Graphics {
+    /// Upper half blocks (`▀`), two pixels a Cell in the terminal's colors,
+    /// at 256 colors or more; with fewer, an image keeps its box blank.
+    #[default]
+    Blocks,
+    /// The kitty graphics protocol's Unicode placeholders (kitty, Ghostty),
+    /// at 24-bit color: pictures at the terminal's own pixels, placed in
+    /// the Cells as text is.
+    KittyPlaceholders,
 }
 
 /// The colors a terminal shows.
@@ -90,6 +110,8 @@ impl Default for TerminalCapabilities {
             foreground_color: None,
             command_key: false,
             hyperlinks: true,
+            graphics: Graphics::default(),
+            cell_pixels: None,
         }
     }
 }
@@ -242,6 +264,8 @@ impl AppView {
             // report Command: Ctrl stands in for it, and labels say so.
             ctrl_for_command: OS == nsh_core::platform::Os::MacOs
                 && !options.capabilities.command_key,
+            // No link of the app's schemes reaches a terminal app.
+            scheme_links: Some(false),
             ..Default::default()
         };
         let clipboard = options
@@ -253,6 +277,15 @@ impl AppView {
         let fps = options.fps || nsh_engine::perf::enabled_by_env();
         let output = crate::perf::SharedOutput::default();
         output.enabled.set(fps);
+        let mut tree = Mounter::default();
+        tree.menus.ctrl_for_command = environment.ctrl_for_command;
+        tree.images.configure(
+            options.capabilities.graphics,
+            options.capabilities.colors,
+            options.capabilities.cell_pixels,
+            options.cells,
+            output.graphics.clone(),
+        );
         Self {
             perf: fps.then(crate::perf::Monitor::new),
             output,
@@ -266,11 +299,7 @@ impl AppView {
             #[cfg(feature = "dev")]
             test: None,
             surface,
-            tree: {
-                let mut tree = Mounter::default();
-                tree.menus.ctrl_for_command = environment.ctrl_for_command;
-                tree
-            },
+            tree,
             area: Rect::default(),
             focused: true,
             clipboard,
@@ -308,6 +337,11 @@ impl AppView {
         let (sender, inbox) = crossbeam_channel::unbounded();
         let viewport = self.size();
         self.environment.window = viewport;
+        // What the app's images may load (`crate::image`).
+        let access = Arc::new(match &app {
+            App::Js(bundle) => bundle.policy.access(),
+            App::Rust(_) => nsh_engine::Policy::default().access(),
+        });
         let mut config = EngineConfig::new(app);
         config.viewport = viewport;
         config.environment = self.environment;
@@ -340,6 +374,8 @@ impl AppView {
             .unwrap_or_else(|| Arc::new(nsh_core::clipboard::MemoryClipboard::default()));
         let cells = self.options.cells;
         self.keyboard.sync = Some((sender.clone(), self.surface.wake.clone()));
+        let assets = config.assets.clone();
+        let images = (sender.clone(), self.surface.wake.clone());
         let engine = Engine::start(
             config,
             move || CellTextEngine::new(cells),
@@ -355,6 +391,21 @@ impl AppView {
         if let Some(perf) = &self.perf {
             engine.control().set_perf_monitor(Some(perf.engine.clone()));
         }
+        self.tree.images.start(
+            images,
+            nsh_core::image::loader::Context {
+                asset_base: assets.as_ref().and_then(|assets| assets.base()),
+                read_asset: assets.map(|assets| {
+                    Arc::new(move |uri: &str| assets.read(uri))
+                        as nsh_core::image::loader::ReadAsset
+                }),
+                access,
+                media_files: engine.media_files(),
+                // The app's downloaded images go through its disk cache.
+                disk: engine.image_cache(),
+                transport: None,
+            },
+        );
         self.surface.engine = Some(engine);
         self.surface.inbox = inbox;
         self.surface.laid_out = viewport;
@@ -591,6 +642,9 @@ impl AppView {
             }
             _ => None,
         };
+        if let Some(modality) = modality {
+            self.tree.pointer_focus = modality == nsh_core::platform::InputModality::Pointer;
+        }
         if let (Some(modality), Some(engine)) = (modality, &self.surface.engine) {
             engine.control().set_input_modality(modality);
         }
@@ -1063,6 +1117,7 @@ impl AppView {
                 stroke.as_ref(),
                 Phase::Up,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             return if captured {
@@ -1102,6 +1157,15 @@ impl AppView {
             self.surface.wake.notify();
             return Handled::Yes;
         }
+        // A key no binding took types its character for the bindings of
+        // typed characters (a list's typeahead).
+        if self
+            .keyboard
+            .typed(&self.tree, key, stroke, modifiers, repeat, &control)
+        {
+            self.surface.wake.notify();
+            return Handled::Yes;
+        }
         // The focused view and its ancestors hear the key before the
         // terminal's defaults do; a capture of theirs takes it from them.
         if let Some(phase) = phase
@@ -1114,6 +1178,7 @@ impl AppView {
                 stroke.as_ref(),
                 phase,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             if captured {
@@ -1144,7 +1209,7 @@ impl AppView {
             && let Some(action) = crate::key_scheme::terminal(stroke)
         {
             self.keyboard
-                .action(action, &mut self.tree, &self.geometry, &control, modifiers)
+                .action(action, &mut self.tree, &self.geometry, &control)
         } else {
             Handled::Ignored
         };
@@ -1176,7 +1241,9 @@ impl AppView {
 
     /// Reports a key transition to `id`, which the engine bubbles to its
     /// ancestors within its window, carrying the capture decision made for
-    /// this transition.
+    /// this transition and its `timestamp` (when it arrived, on the
+    /// touches' clock: [`crate::input::Epoch`]).
+    #[allow(clippy::too_many_arguments)]
     fn notify_key(
         id: nsh_core::NodeId,
         key: &str,
@@ -1184,10 +1251,12 @@ impl AppView {
         stroke: Option<&nsh_core::keymap::Keystroke>,
         phase: Phase,
         captured: bool,
+        timestamp: f64,
         control: &nsh_engine::EngineControl,
     ) {
         let mut event = key_event::event(key, modifiers, stroke, phase);
         event.default_prevented = captured;
+        event.timestamp = timestamp;
         control.dispatch_event(id, phase.kind(), nsh_core::EventPayload::Key(event));
     }
 
@@ -1389,7 +1458,8 @@ impl AppView {
             id,
             last,
             clicks,
-            anchor,
+            mut anchor,
+            select_all,
         }) = self.field_drag
         {
             if self.keyboard.focused != Some(id)
@@ -1404,7 +1474,12 @@ impl AppView {
                     && let Some(view) = self.tree.get_mut(id)
                 {
                     let field = view.field.as_mut().unwrap();
-                    field.drag(view.input.as_ref().unwrap(), position, clicks, anchor);
+                    let config = view.input.as_ref().unwrap();
+                    // The press's drag selects from where it went down.
+                    if select_all {
+                        anchor = field.click(config, last, false, clicks);
+                    }
+                    field.drag(config, position, clicks, anchor);
                     field.report(id, &control, false);
                 }
                 self.field_drag = if matches!(mouse.kind, MouseKind::Up(_)) {
@@ -1415,6 +1490,7 @@ impl AppView {
                         last: position,
                         clicks,
                         anchor,
+                        select_all: select_all && position == last,
                     })
                 };
                 return true;
@@ -1454,25 +1530,37 @@ impl AppView {
             // way up, after the focus the field takes now.
             let press = self.pointer.take_press(id);
             self.pointer.cancel(&mut self.tree, Some(&control));
-            self.keyboard.focus(Some(id), &mut self.tree, &control);
+            let shift = mouse.modifiers.shift;
+            let clicks = self.pointer.clicks();
+            // A plain press that focuses a field which selects its text on
+            // focus leaves the whole text selected until the press drags.
+            let select_all = !shift
+                && clicks <= 1
+                && self.keyboard.focused != Some(id)
+                && self
+                    .tree
+                    .get(id)
+                    .and_then(|view| view.input.as_ref())
+                    .is_some_and(|config| config.select_text_on_focus);
+            self.keyboard
+                .focus_field(Some(id), &mut self.tree, &control, !shift);
             self.field_press = press.map(|(press, origin)| {
                 (press, origin, hit.map(|hit| hit.area).unwrap_or_default())
             });
-            let clicks = self.pointer.clicks();
             let view = self.tree.get_mut(id).unwrap();
             let field = view.field.as_mut().unwrap();
-            let anchor = field.click(
-                view.input.as_ref().unwrap(),
-                position,
-                mouse.modifiers.shift,
-                clicks,
-            );
+            let anchor = if select_all {
+                (0, 0)
+            } else {
+                field.click(view.input.as_ref().unwrap(), position, shift, clicks)
+            };
             field.report(id, &control, false);
             self.field_drag = Some(FieldDrag {
                 id,
                 last: position,
-                clicks: if mouse.modifiers.shift { 1 } else { clicks },
+                clicks: if shift { 1 } else { clicks },
                 anchor,
+                select_all,
             });
             true
         } else {
@@ -1542,6 +1630,7 @@ impl AppView {
 
     fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         let started = self.perf.as_ref().map(|_| Instant::now());
+        let drawn = area;
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -1590,6 +1679,9 @@ impl AppView {
                 Message::Resized(size) => self.surface.laid_out = size,
                 Message::Focused(moved) => self.keyboard.caught_up(moved),
                 Message::Run(task) => task.run(),
+                Message::Image(loaded) => {
+                    crate::image::deliver(&mut self.tree.views, loaded, &mut self.tree.images)
+                }
                 #[cfg(feature = "dev")]
                 Message::Reload => {
                     if let Some(mut dev) = self.dev.take() {
@@ -1731,16 +1823,28 @@ impl AppView {
             };
             self.selection.draw(scene, buffer);
             let changes = self.selection.changes(&self.tree, &self.geometry);
+            let kept = self.selection.kept_rows();
             if let Some(engine) = &self.surface.engine {
                 let control = engine.control();
-                for (id, text, start) in changes {
+                // Scrolled away, the ends' rows stay rendered: recycled,
+                // their texts would show other items.
+                if let Some(nodes) = kept {
+                    control.keep_rendered(nodes);
+                }
+                for (id, text, start, ends, dragging) in changes {
+                    let mut fields = vec![
+                        ("text", nsh_core::PayloadValue::Str(text)),
+                        ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                        ("dragging", nsh_core::PayloadValue::Bool(dragging)),
+                    ];
+                    // The core places them in list items.
+                    if let Some(ends) = ends {
+                        fields.extend(nsh_core::selection::end_fields(ends));
+                    }
                     control.dispatch_event(
                         id,
                         nsh_core::EventKind::SelectionChange,
-                        nsh_core::EventPayload::Map(vec![
-                            ("text", nsh_core::PayloadValue::Str(text)),
-                            ("start", nsh_core::PayloadValue::Number(f64::from(start))),
-                        ]),
+                        nsh_core::EventPayload::Map(fields),
                     );
                 }
             }
@@ -1763,6 +1867,14 @@ impl AppView {
                     .keyboard
                     .reconcile(&mut self.tree, &self.geometry, &engine.control())
             {
+                self.surface.wake.notify();
+            }
+            for id in std::mem::take(&mut self.tree.clear_selection_requests) {
+                self.selection.clear_in(&self.tree, id);
+                self.surface.wake.notify();
+            }
+            for id in std::mem::take(&mut self.tree.select_all_requests) {
+                self.selection.select_in(&self.tree, &self.geometry, id);
                 self.surface.wake.notify();
             }
             if let Some(engine) = &self.surface.engine {
@@ -1802,11 +1914,18 @@ impl AppView {
         self.diagnostics.draw(area, buffer);
         if self.options.capabilities.colors == ColorDepth::Monochrome {
             crate::palette::strip_colors(buffer, area);
+        } else if self.options.capabilities.colors == ColorDepth::TrueColor {
+            crate::palette::brand_accent(buffer, area, self.environment.color_scheme);
         }
         if let (Some(drawing), Some(perf)) = (drawing, &mut self.perf) {
             perf.pending.draw = drawing.elapsed();
             perf.draw(area, buffer);
         }
+        // Everything is drawn: no wide character is left cut by what was
+        // drawn over its second half (a menu's line, an overlay's frame).
+        crate::render::keep_wide_glyphs_whole(buffer, drawn);
+        self.tree.images.finish(buffer);
+        self.report_images();
         let painted = if self.options.capabilities.hyperlinks {
             &self.tree.links
         } else {
@@ -1840,6 +1959,27 @@ impl AppView {
         self.stop_engine();
     }
 
+    /// Reports the image events of the frame (`onLoadStart`, `onLoad`,
+    /// `onError`, `onLoadEnd`) the views listen to.
+    fn report_images(&mut self) {
+        let events = std::mem::take(&mut self.tree.images.events);
+        let Some(engine) = &self.surface.engine else {
+            return;
+        };
+        let control = engine.control();
+        for (id, kind, payload) in events {
+            // The root's `ImageInfo` answers the core, whatever it listens to.
+            if kind == nsh_core::EventKind::ImageInfo
+                || self
+                    .tree
+                    .get(id)
+                    .is_some_and(|view| view.events.contains(kind))
+            {
+                control.dispatch_event(id, kind, payload);
+            }
+        }
+    }
+
     fn stop_engine(&mut self) {
         self.pointer.cancel(
             &mut self.tree,
@@ -1848,6 +1988,7 @@ impl AppView {
         self.selection.clear();
         self.pointer = Pointer::default();
         self.surface.stop();
+        self.tree.images.stop();
         self.tree.clear();
         self.hits.clear();
         self.geometry.clear();
@@ -1868,6 +2009,9 @@ struct FieldDrag {
     last: ratatui_core::layout::Position,
     clicks: u32,
     anchor: (usize, usize),
+    /// The press focused a field that selected its whole text, which stays
+    /// selected unless the press drags.
+    select_all: bool,
 }
 
 impl Widget for &mut AppView {

@@ -18,10 +18,10 @@
 //! they are laid out with and report. Canvases draw them as their
 //! rasterized bitmap ([`load_bitmap`]).
 //!
-//! Animated GIF and WebP images decode every frame (composited, at most
-//! [`MAX_FRAMES`] and [`MAX_ANIMATION_BYTES`]: larger ones show their first
-//! frame) with its delay, as browsers and iOS time them (under 20ms: 100ms),
-//! and play their loop count. A view advances its frames with a timer at
+//! Animated GIF and WebP images decode every frame with
+//! [`nsh_core::image::animation`] (composited, with its delay, as browsers
+//! and iOS time them: under 20ms, 100ms; ones too large to keep decoded
+//! stream at the size shown) and play their loop count. A view advances its frames with a timer at
 //! each frame's delay, not on the frame clock (a 10 fps GIF need not keep
 //! the clock running at the display's rate), measured on the monotonic
 //! clock so delays do not drift; only while it is mapped (a hidden screen
@@ -52,6 +52,7 @@ use nsh_core::{
     geometry::{DevicePixels, Points, Size, size},
     image::{
         DiskCache, Frames, Images, Lease, Natural, Request, Target, Want,
+        animation::{self, Animation},
         loader::{Context, Location, Priority, Ticket, loader},
     },
 };
@@ -157,20 +158,12 @@ pub(crate) fn load_icon(
     }
 }
 
-/// Frames of an animated image decoded at most (as iOS; longer ones stop
-/// at the last of them).
-const MAX_FRAMES: usize = 600;
-
-/// The most bytes one animation's frames take: larger animations show
-/// their first frame.
-const MAX_ANIMATION_BYTES: usize = 48 << 20;
-
 /// A decoded image.
 #[derive(Clone)]
 struct Picture {
     /// The image, or an animation's first frame.
     texture: gdk::Texture,
-    animation: Option<Arc<Animation>>,
+    animation: Option<Arc<Animation<gdk::Texture>>>,
     /// Its own size (an SVG's in points: what it lays out at and reports,
     /// whatever its file name says), whatever size it was decoded at.
     natural: Natural,
@@ -191,26 +184,9 @@ impl Picture {
     fn cost(&self) -> usize {
         let frame =
             self.texture.width().max(0) as usize * self.texture.height().max(0) as usize * 4;
-        2 * frame * self.animation.as_ref().map_or(1, |a| a.frames.len())
-    }
-}
-
-/// The frames of an animated image.
-struct Animation {
-    frames: Vec<gdk::Texture>,
-    /// Each frame's delay in ms.
-    delays: Vec<u32>,
-    /// Plays before it stops on its last frame; 0: forever.
-    plays: u32,
-}
-
-/// A frame's delay in ms: as browsers and iOS, delays under 20ms (often
-/// written as 0 by tools that meant "fast") show for 100ms.
-fn frame_delay(delay: image::Delay) -> u32 {
-    let (numer, denom) = delay.numer_denom_ms();
-    match numer / denom.max(1) {
-        ms if ms >= 20 => ms,
-        _ => 100,
+        let animation = self.animation.as_ref();
+        2 * frame * animation.map_or(1, |a| a.held_frames())
+            + animation.map_or(0, |a| a.other_bytes())
     }
 }
 
@@ -228,106 +204,22 @@ fn texture(rgba: image::RgbaImage) -> gdk::Texture {
     .upcast()
 }
 
-/// `rgba` with its longest side `longest` pixels long, when that shrinks
-/// it.
-fn shrunk(rgba: image::RgbaImage, longest: u32) -> image::RgbaImage {
-    let (w, h) = rgba.dimensions();
-    if longest == 0 || longest >= w.max(h) {
-        return rgba;
-    }
-    let scale = longest as f64 / w.max(h) as f64;
-    let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
-    image::imageops::thumbnail(&rgba, side(w), side(h))
-}
-
-/// The container `bytes` start with, if it may hold an animation.
-fn animated_format(bytes: &[u8]) -> Option<image::ImageFormat> {
-    if bytes.starts_with(b"GIF8") {
-        Some(image::ImageFormat::Gif)
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some(image::ImageFormat::WebP)
-    } else {
-        None
-    }
-}
-
-/// Decodes the frames of a GIF or WebP, its longest side at most `longest`
-/// pixels (0: its own); `None` when it is a still image (or too large to
-/// animate: then it decodes as one).
+/// Decodes the frames of a GIF or WebP at `longest` ([`animation::decode`]:
+/// kept decoded, or streamed when too large to keep); `None` when it is a
+/// still image.
 fn animation(
     bytes: &[u8],
     format: image::ImageFormat,
     longest: u32,
 ) -> Result<Option<Picture>, String> {
-    use image::{AnimationDecoder, metadata::LoopCount};
-    let cursor = std::io::Cursor::new(bytes);
-    let error = |e: image::ImageError| e.to_string();
-    let (frames, loops) = match format {
-        image::ImageFormat::Gif => {
-            let decoder = image::codecs::gif::GifDecoder::new(cursor).map_err(error)?;
-            let loops = decoder.loop_count();
-            (decoder.into_frames(), loops)
-        }
-        _ => {
-            let decoder = image::codecs::webp::WebPDecoder::new(cursor).map_err(error)?;
-            if !decoder.has_animation() {
-                return Ok(None);
-            }
-            let loops = decoder.loop_count();
-            (decoder.into_frames(), loops)
-        }
+    let Some(decoded) = animation::decode(bytes, format, longest, true, texture)? else {
+        return Ok(None);
     };
-    let plays = match loops {
-        LoopCount::Infinite => 0,
-        // GIF counts repetitions after the first play (as browsers read
-        // it), WebP plays.
-        LoopCount::Finite(n) if format == image::ImageFormat::Gif => n.get().saturating_add(1),
-        LoopCount::Finite(n) => n.get(),
-    };
-    let (mut textures, mut delays, mut total) = (Vec::new(), Vec::new(), 0);
-    let mut natural = None;
-    for frame in frames.take(MAX_FRAMES) {
-        let frame = match frame {
-            Ok(frame) => frame,
-            // A damaged frame ends the animation; what decoded plays.
-            Err(e) if !textures.is_empty() => {
-                log::debug!("image: animation cut short: {e}");
-                break;
-            }
-            Err(e) => return Err(error(e)),
-        };
-        let delay = frame_delay(frame.delay());
-        let buffer = frame.into_buffer();
-        let (w, h) = buffer.dimensions();
-        natural.get_or_insert(Natural::Pixels(w, h));
-        let buffer = shrunk(buffer, longest);
-        total += buffer.as_raw().len();
-        if total > MAX_ANIMATION_BYTES {
-            log::debug!("image: animation over {MAX_ANIMATION_BYTES} bytes: its first frame shows");
-            textures.truncate(1);
-            delays.truncate(1);
-            if textures.is_empty() {
-                textures.push(texture(buffer));
-            }
-            break;
-        }
-        textures.push(texture(buffer));
-        delays.push(delay);
-    }
-    let (Some(first), Some(natural)) = (textures.first().cloned(), natural) else {
-        return Err("no frames".into());
-    };
-    let animation = (textures.len() > 1).then(|| {
-        Arc::new(Animation {
-            frames: textures,
-            delays,
-            plays,
-        })
-    });
+    let (w, h) = decoded.natural;
     Ok(Some(Picture {
-        texture: first,
-        animation,
-        natural,
+        texture: decoded.first,
+        animation: decoded.animation.map(Arc::new),
+        natural: Natural::Pixels(w, h),
     }))
 }
 
@@ -370,7 +262,7 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     }
     let longest = target.longest;
     if target.frames == Frames::All
-        && let Some(format) = animated_format(bytes)
+        && let Some(format) = animation::format(bytes)
     {
         match animation(bytes, format, longest) {
             Ok(Some(picture)) => return Ok(picture),
@@ -398,9 +290,26 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     Ok(Picture::still(texture(image.into_rgba8())))
 }
 
-/// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)),
-/// taken as it is: no decode, at its own size.
-fn from_rgba((w, h, rgba): (u32, u32, &[u8])) -> Result<Picture, String> {
+/// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)):
+/// no decode, at its own size, or shrunk to `target` like a decoded image
+/// when shown smaller.
+fn from_rgba((w, h, rgba): (u32, u32, &[u8]), target: &Target) -> Result<Picture, String> {
+    let longest = target.longest;
+    if 0 < longest && longest < w.max(h) {
+        let image = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, rgba)
+            .ok_or("RGBA of the wrong size")?;
+        let scale = longest as f64 / w.max(h) as f64;
+        let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+        let picture = Picture::still(texture(image::imageops::thumbnail(
+            &image,
+            side(w),
+            side(h),
+        )));
+        return Ok(Picture {
+            natural: Natural::Pixels(w, h),
+            ..picture
+        });
+    }
     let rgba = image::RgbaImage::from_raw(w, h, rgba.to_vec()).ok_or("RGBA of the wrong size")?;
     Ok(Picture::still(texture(rgba)))
 }
@@ -412,7 +321,7 @@ fn images() -> &'static Images<Picture> {
             nsh_core::image::budget(),
             |bytes: &ImageData, target: &Target| {
                 let picture = match bytes.rgba() {
-                    Some(rgba) => from_rgba(rgba)?,
+                    Some(rgba) => from_rgba(rgba, target)?,
                     None => decode(bytes, target)?,
                 };
                 let cost = picture.cost();
@@ -690,8 +599,10 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Its loads wait for the view's first frame.
     deferred: bool,
-    /// Bumped on every source change: older loads are stale.
+    /// Bumped on every source change: older source loads are stale.
     generation: u64,
+    /// Bumped on every placeholder change: older placeholder loads are stale.
+    placeholder_epoch: u64,
     /// The image's opacity while it fades in.
     alpha: f32,
     fade: Option<Fade>,
@@ -761,7 +672,7 @@ impl Timeline {
 
 /// An animation playing in a view.
 struct Playback {
-    animation: Arc<Animation>,
+    animation: Arc<Animation<gdk::Texture>>,
     timeline: Timeline,
     /// The timer of the next frame, while it plays.
     timer: Option<glib::SourceId>,
@@ -771,8 +682,8 @@ struct Playback {
 
 impl Playback {
     /// The frame to draw.
-    fn texture(&self) -> &gdk::Texture {
-        &self.animation.frames[self.timeline.frame]
+    fn texture(&self) -> gdk::Texture {
+        self.animation.frame(self.timeline.frame)
     }
 
     /// Stops the timer; it resumes on the frame it was.
@@ -895,18 +806,20 @@ pub(crate) fn set(
             resized(surface, view);
             return;
         }
-        image.generation += 1;
         if !same_source {
+            image.generation += 1;
             image.source = source.cloned();
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.alpha = 1.0;
             image.fade = None;
             if let Some(mut p) = image.playback.take() {
                 p.pause();
             }
         }
         if !same_placeholder {
+            image.placeholder_epoch += 1;
             image.placeholder = None;
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
@@ -918,28 +831,31 @@ pub(crate) fn set(
         frame.width.0 > 0.0 || frame.height.0 > 0.0
     };
     if laid_out {
+        if let Some(image) = view.state_mut().image.as_mut() {
+            image.deferred = false;
+        }
         start(surface, view);
         return;
     }
     // A new view's frame comes after its source in the same batch: its
     // loads start once it has one (before the next frame is drawn), so they
     // decode at the size it shows them.
-    let generation = {
+    {
         let mut s = view.state_mut();
         let Some(image) = s.image.as_mut().filter(|i| !i.deferred) else {
             return;
         };
         image.deferred = true;
-        image.generation
-    };
+    }
     let (surface, weak) = (Rc::downgrade(surface), view.downgrade());
     glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
         if let (Some(surface), Some(view)) = (surface.upgrade(), weak.upgrade()) {
-            let current = view.state_mut().image.as_mut().is_some_and(|i| {
-                i.deferred = false;
-                i.generation == generation
-            });
-            if current {
+            let should_start = view
+                .state_mut()
+                .image
+                .as_mut()
+                .is_some_and(|i| std::mem::take(&mut i.deferred));
+            if should_start {
                 start(&surface, &view);
             }
         }
@@ -1022,24 +938,44 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
         let wanted = i.image.is_none() && i.placeholder.is_none() && i.placeholder_load.is_none();
-        i.options.placeholder.clone().filter(|_| wanted)
+        i.options
+            .placeholder
+            .clone()
+            .filter(|_| wanted)
+            .map(|p| (i.placeholder_epoch, p))
     });
-    if let Some(placeholder) = placeholder {
+    if let Some((placeholder_epoch, placeholder)) = placeholder {
         let weak = weak.clone();
         let done = move |result: Result<(Picture, Lease), String>| {
             let Some(view) = weak.upgrade() else { return };
             match result {
                 Ok((picture, lease)) => {
-                    if let Some(i) = view.state_mut().image.as_mut()
-                        && i.generation == generation
+                    let changed = if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
                     {
-                        i.placeholder = Some(picture);
-                        i.placeholder_lease = lease;
+                        i.placeholder_load = None;
+                        if i.image.is_none() || i.fade.is_some() {
+                            i.placeholder = Some(picture);
+                            i.placeholder_lease = lease;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        view.changed();
+                    }
+                }
+                Err(message) => {
+                    if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
+                    {
                         i.placeholder_load = None;
                     }
-                    view.changed();
+                    log::warn!("image placeholder failed: {message}");
                 }
-                Err(message) => log::warn!("image placeholder failed: {message}"),
             }
         };
         let load = fetch(
@@ -1053,7 +989,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         );
         if let Some(load) = load
             && let Some(i) = view.state_mut().image.as_mut()
-            && i.generation == generation
+            && i.placeholder_epoch == placeholder_epoch
         {
             i.placeholder_load = Some(load);
         }
@@ -1098,7 +1034,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         // The same image, larger: no new load events; an animation plays
         // on from the frame it was.
         if let (Some(p), Some(animation)) = (image.playback.as_mut(), picture.animation.clone())
-            && animation.frames.len() == p.animation.frames.len()
+            && animation.len() == p.animation.len()
         {
             p.animation = animation;
         }
@@ -1406,7 +1342,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
         .playback
         .as_ref()
         .map(Playback::texture)
-        .unwrap_or(&picture.texture);
+        .unwrap_or_else(|| picture.texture.clone());
     let alpha = if fading { image.alpha } else { 1.0 };
     if alpha <= 0.0 {
         return;
@@ -1414,7 +1350,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
     if alpha < 1.0 {
         snapshot.push_opacity(alpha as f64);
     }
-    let shown = (texture, picture.natural);
+    let shown = (&texture, picture.natural);
     draw_one(snapshot, state, image, shown, image.source.as_ref(), scale);
     if alpha < 1.0 {
         snapshot.pop();
@@ -1424,6 +1360,203 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_source_change_and_placeholder_epoch_races() {
+        let _ = crate::gtk_test::run(deferred_source_change_and_placeholder_epoch_races_inner);
+    }
+
+    fn deferred_source_change_and_placeholder_epoch_races_inner() {
+        use nsh_core::image::{Budget, MemoryCache};
+        use nsh_core::{MountItem, ViewKind};
+
+        let surface = crate::gtk_test::surface();
+        crate::gtk_test::apply(
+            &surface,
+            &[MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            }],
+        );
+        let view = crate::gtk_test::view(&surface, 2);
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let red = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        let budget = Budget::new(0);
+        let cache = MemoryCache::<u8, ()>::new(&budget);
+        let ctx = glib::MainContext::default();
+
+        // 1. Replacing `src` while the view is still 0x0 (deferred) must still
+        //    start loading the replacement source once the deferred idle runs.
+        let replacement = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-deferred-second".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0f0"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/deferred-first.svg")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        set(
+            &surface,
+            &view,
+            Some(&replacement),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view.state().image.as_ref().unwrap().image.is_none()
+            && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            view.state().image.as_ref().unwrap().image.is_some(),
+            "deferred load must start the latest source even after src changed while 0x0"
+        );
+
+        // 2. Placeholder epoch is independent of source generation, and a late
+        //    placeholder arriving during an active fade settles placeholder_load.
+        view.state_mut().frame.size = nsh_core::geometry::size(Points(64.0), Points(64.0));
+        let late_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-late-ph".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        let fade_options = ImageOptions {
+            placeholder: Some(late_ph),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let src_gen = view.state().image.as_ref().unwrap().generation;
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        // Changing only the placeholder bumps placeholder_epoch without invalidating source generation.
+        let other_ph_options = ImageOptions {
+            placeholder: Some(source("asset:/other-ph.svg")),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        let ph_epoch_before = view.state().image.as_ref().unwrap().placeholder_epoch;
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &other_ph_options,
+        );
+        assert_eq!(view.state().image.as_ref().unwrap().generation, src_gen);
+        assert!(view.state().image.as_ref().unwrap().placeholder_epoch > ph_epoch_before);
+
+        // Restore the in-memory placeholder and verify late settlement during fade.
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade-2.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let gen2 = view.state().image.as_ref().unwrap().generation;
+        loaded(
+            &surface,
+            &view,
+            gen2,
+            Ok((red, cache.insert(1, (), 16))),
+            true,
+        );
+        assert!(view.state().image.as_ref().unwrap().fade.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "late placeholder during fade must clear placeholder_load"
+        );
+        assert!(
+            img.placeholder.is_some(),
+            "late placeholder during fade still populates the fade underlay"
+        );
+        drop(s);
+
+        // 3. A failing async placeholder load also clears placeholder_load on matching epoch.
+        let bad_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-bad-ph".into(),
+            data: Some(nsh_core::ImageData::new(b"not an image".to_vec())),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/bad-ph-src.svg")),
+            ResizeMode::Contain,
+            &ImageOptions {
+                placeholder: Some(bad_ph),
+                ..Default::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "failed placeholder load must clear placeholder_load"
+        );
+        assert!(img.placeholder.is_none());
+    }
 
     #[test]
     fn plays_animations() {
@@ -1457,25 +1590,6 @@ mod tests {
         assert_eq!(Timeline::default().advance(&[100], 0, 0), (false, false));
     }
 
-    #[test]
-    fn times_frames() {
-        assert_eq!(frame_delay(image::Delay::from_numer_denom_ms(70, 1)), 70);
-        assert_eq!(frame_delay(image::Delay::from_numer_denom_ms(0, 1)), 100);
-        assert_eq!(frame_delay(image::Delay::from_numer_denom_ms(10, 1)), 100);
-        assert_eq!(frame_delay(image::Delay::from_numer_denom_ms(41, 2)), 20);
-    }
-
-    #[test]
-    fn sniffs_animated_formats() {
-        assert_eq!(animated_format(b"GIF89a..."), Some(image::ImageFormat::Gif));
-        assert_eq!(
-            animated_format(b"RIFF\0\0\0\0WEBPVP8X"),
-            Some(image::ImageFormat::WebP)
-        );
-        assert_eq!(animated_format(b"\x89PNG\r\n"), None);
-        assert_eq!(animated_format(b"RIFF"), None);
-    }
-
     const SVG_LOGO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"><rect width="24" height="24" fill="#f00"/><rect x="24" width="24" height="24" fill="#00f" fill-opacity="0.5"/></svg>"##;
 
     /// The texture's pixels as premultiplied BGRA (Cairo's ARGB32 on a
@@ -1505,10 +1619,31 @@ mod tests {
 
     #[test]
     fn takes_rgba_buffers_as_they_are() {
-        let picture = from_rgba((2, 1, &[255, 0, 0, 255, 0, 0, 255, 128])).unwrap();
+        let target = Target {
+            natural: Some(Natural::Pixels(2, 1)),
+            longest: 2,
+            frames: Frames::First,
+        };
+        let picture = from_rgba((2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]), &target).unwrap();
         assert_eq!(picture.natural, Natural::Pixels(2, 1));
         // Downloaded as premultiplied BGRA.
         assert_eq!(pixels(&picture.texture), [0, 0, 255, 255, 128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn shrinks_rgba_buffers_shown_smaller() {
+        let rgba = vec![255u8; 400 * 200 * 4];
+        let target = Target {
+            natural: Some(Natural::Pixels(400, 200)),
+            longest: 100,
+            frames: Frames::First,
+        };
+        let picture = from_rgba((400, 200, &rgba), &target).unwrap();
+        assert_eq!(picture.natural, Natural::Pixels(400, 200));
+        assert_eq!(
+            (picture.texture.width(), picture.texture.height()),
+            (100, 50)
+        );
     }
 
     #[test]
@@ -1640,11 +1775,10 @@ mod tests {
             ("spinner.webp", image::ImageFormat::WebP),
         ] {
             let bytes = std::fs::read(dir.join(name)).unwrap();
-            assert_eq!(animated_format(&bytes), Some(format));
+            assert_eq!(animation::format(&bytes), Some(format));
             let picture = animation(&bytes, format, 0).unwrap().unwrap();
             let animation = picture.animation.expect(name);
-            assert!(animation.frames.len() > 1, "{name}");
-            assert_eq!(animation.frames.len(), animation.delays.len());
+            assert!(animation.len() > 1, "{name}");
             assert!(animation.delays.iter().all(|&d| d >= 20));
         }
     }

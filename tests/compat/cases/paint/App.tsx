@@ -3,7 +3,9 @@
 // `id:case-<case>` (a one-point view over the corner, out of the layout);
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
 import PaintBorders from "./paint-borders";
+import PaintClipPath from "./paint-clip-path";
 import PaintCurrentColor from "./paint-current-color";
 import PaintEffects from "./paint-effects";
 import PaintInlineAlign from "./paint-inline-align";
@@ -13,6 +15,7 @@ import PaintObjectPosition from "./paint-object-position";
 import PaintShadows from "./paint-shadows";
 import PaintTailwind from "./paint-tailwind";
 import PaintText from "./paint-text";
+import PaintTextIndent from "./paint-text-indent";
 import StateStyles from "./state-styles";
 import StateChecked from "./state-checked";
 import StateIndeterminate from "./state-indeterminate";
@@ -23,6 +26,7 @@ import StateFocusWithin from "./state-focus-within";
 
 const cases: Record<string, () => JSX.Element> = {
   "paint-borders": PaintBorders,
+  "paint-clip-path": PaintClipPath,
   "paint-current-color": PaintCurrentColor,
   "paint-effects": PaintEffects,
   "paint-misc": PaintMisc,
@@ -30,6 +34,7 @@ const cases: Record<string, () => JSX.Element> = {
   "paint-object-position": PaintObjectPosition,
   "paint-shadows": PaintShadows,
   "paint-text": PaintText,
+  "paint-text-indent": PaintTextIndent,
   "paint-tailwind": PaintTailwind,
   "state-styles": StateStyles,
   "state-checked": StateChecked,
@@ -42,7 +47,7 @@ const cases: Record<string, () => JSX.Element> = {
 };
 const shown = signal("");
 
-mount(() => (
+mount(() => <Window id="main">{() => (
   <>
     {() => {
       const Case = cases[shown()];
@@ -54,4 +59,4 @@ mount(() => (
       ))}
     </View>
   </>
-));
+)}</Window>);

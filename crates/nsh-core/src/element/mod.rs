@@ -30,6 +30,7 @@
 //! expands, so both stay dense. How the core runs components:
 //! `docs/dev/components.md`.
 
+mod accessor;
 mod ambient;
 pub(crate) mod animated;
 mod asset;
@@ -39,7 +40,7 @@ pub(crate) mod builder;
 pub(crate) mod call;
 mod callback;
 pub(crate) mod class;
-mod component;
+pub(crate) mod component;
 pub mod description;
 pub mod desktop;
 mod element_ref;
@@ -49,6 +50,7 @@ mod events;
 pub(crate) mod flow;
 pub mod header;
 pub(crate) mod host;
+pub(crate) mod host_events;
 mod js;
 pub(crate) mod json_host;
 mod keyboard;
@@ -83,7 +85,8 @@ pub(crate) use events::download_target;
 /// turn on). Apps and the WebAssembly runtime, which write no declarations,
 /// go without ([`decl!`](crate::decl)): building the text took a native app
 /// about a megabyte at startup. The specs keep their shape (names, kinds,
-/// whether a method returns).
+/// whether a method returns). The feature also keeps the paths of the files
+/// of `assets!()` ([`AssetFile::source`]) in a release build.
 pub const DECLARATIONS: bool = cfg!(any(test, feature = "declarations"));
 
 /// Declaration text: `$text` where the build carries it
@@ -105,8 +108,25 @@ pub use nsh_macros::{
 };
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
+#[allow(deprecated)]
+pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
+#[cfg(test)]
+pub(crate) use self::system::{listener_task, started_task};
+#[allow(deprecated)]
+pub(crate) use self::{
+    ambient::act,
+    animated::LiveNode,
+    back::BackListener,
+    builder::{ElKind, JsText, PlaceFn},
+    component::{AnyInstance, caught, panic_message},
+    system::take_listens,
+    task::{
+        Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
+        NotificationAction,
+    },
+};
 pub use self::{
     ambient::*,
     animated::{
@@ -131,7 +151,8 @@ pub use self::{
         RustCall, RustOp, TaskStart, ToJs,
     },
     callback::{
-        Callback, CallbackArgs, CallbackHandle, CallbackRet, Exception, JsCall, Trace, Tracer,
+        Callback, CallbackArgs, CallbackHandle, CallbackRet, Exception, JsCall, Settles, Trace,
+        Tracer,
     },
     class::{
         Arg, AsyncCall, Class, ClassDef, ClassInstance, ClassRefs, ClassSpec, Instance, Member,
@@ -140,7 +161,7 @@ pub use self::{
     component::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
         HOST_PROPS, Method, MethodRun, MethodSpec, Methods, NoEvent, Param, PropDecode, PropKind,
-        PropSpec, Props, Registry, Root, ScrollbarSource, declarations,
+        PropSpec, Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FollowTarget,
@@ -151,15 +172,16 @@ pub use self::{
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
         ImageProgress, KeyPress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
-        TextSelectionEvent, VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
+        WebNavigation,
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{
-        CanvasArg, CanvasPaint, CanvasView, Input, InputAccessoryView, IntoUniform, Modal,
-        NativeView, Orientation, Overlay, Painter, Screen, Scroll, ShaderView, Stack, Svg, Uniform,
-        Video, WebView, canvas, input, input_accessory_view, native, overlay, screen_effect,
-        screen_transition, scroll, shader, shader_effect, shader_transition, svg, video, web_view,
-        web_view_html,
+        CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
+        IntoUniform, NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll,
+        ShaderView, Svg, Uniform, Video, WebView, canvas, gpu_view, input, input_accessory_view,
+        native, overlay, screen_effect, screen_transition, scroll, shader, shader_effect,
+        shader_transition, svg, video, web_view, web_view_html,
     },
     js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
     json_host::from_json,
@@ -190,24 +212,19 @@ pub use self::{
         Quotas, RefuseConnections, Stop, System, codes, io_code,
     },
     task::{
-        Answer, ClipboardImage, ClipboardItem, DialogAnswer, DialogCloser, DialogReply, ImageSize,
-        Task,
+        Answer, ClipboardImage, ClipboardItem, ClipboardWrite, DialogAnswer, DialogCloser,
+        DialogReply, ImageSize, Task,
     },
     tokens::{FONT_MONO, FONT_SANS, ThemeTokens, Token, TokenSource, Tokens},
-    value::{JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes, ts_of},
-    virtual_list::{ListLayout, ViewableItems, VirtualList, virtual_list},
+    value::{
+        InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,
+        render_params_of, ts_of,
+    },
+    virtual_list::{List, ListLayout, ViewableItems, list},
     watch::OrderWatch,
 };
-pub(crate) use self::{
-    animated::LiveNode,
-    back::BackListener,
-    builder::{ElKind, PlaceFn},
-    component::{AnyInstance, caught, panic_message},
-    task::{
-        Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        NotificationAction, SpeechAction,
-    },
-};
+#[doc(hidden)]
+pub use crate::app_dirs::AppDirs;
 /// The geometry Rust components style with (`crate::geometry`).
 pub use crate::geometry::{
     AbsoluteLength, Bounds, Corners, DefiniteLength, DevicePixels, Edges, Length, Percentage,
@@ -215,19 +232,20 @@ pub use crate::geometry::{
     relative, rems, size,
 };
 pub use crate::{
-    AccessibilityRole, AccessibilityState, AutoCapitalize, AutoFill, BackdropMaterial, BlendMode,
-    BoxShadow, ColorStop, ContextMenuEvent, Cursor, Dialog, DialogButton, DialogButtonStyle,
-    DialogInput, EdgeInsets, EllipsizeMode, EventKind, EventPayload, FpsMode, Haptic, HapticImpact,
-    HapticNotification, HeaderSystemItem, HeaderTitleAlign, KeyCapture, KeyEvent,
-    KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, KeyframeAnimation,
-    Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, ListAlignment,
-    ListScrollPosition, ListViewport, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial,
-    MacOsBackdropState, Measurement, ModalAnimation, ModalPresentation, MouseButton, MouseEvent,
-    PanActivation, PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents,
-    PointerType, PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation,
-    ScrollAlignment, ScrollEdge, SelectionEvent, SheetDetent, SnapAlignment, StatusBarConfig,
-    StatusBarSetting, StatusBarStyle, SubmitBehavior, TextShadow, TouchEvent, TransformKind,
-    TransformOrigin, Viewability, WheelDelta, WheelEvent,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
+    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
+    DialogButton, DialogButtonStyle, DialogInput, EdgeInsets, EllipsizeMode, EventKind,
+    EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
+    HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
+    KeyboardType, KeyframeAnimation, Keyframes, LayoutAnimation, LayoutCurve, LayoutProperty,
+    LayoutTransition, ListAlignment, ListScrollPosition, ListViewport, MacOsBackdrop,
+    MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Measurement, ModalAnimation,
+    ModalPresentation, MouseButton, MouseEvent, PanActivation, PanDirection, PanEdge,
+    PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,
+    PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
+    ScrollEdge, SelectionEvent, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
+    StatusBarStyle, SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin,
+    Viewability, WheelDelta, WheelEvent,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,
@@ -240,9 +258,10 @@ pub use crate::{
     main_thread::{MainThreadError, OnMainThread},
     overlay::{Align, Placement},
     platform::{
-        Appearance, HourCycle, HttpBody, HttpHead, HttpRequest, Idiom, Languages, Lifecycle,
-        Locale, LocaleSettings, MeasurementSystem, Os, PerfStats, SizeClass, TemperatureUnit,
-        TimeZone, Weekday,
+        Appearance, CellularData, HourCycle, HttpBody, HttpHead, HttpRequest, Idiom, Languages,
+        Lifecycle, Locale, LocaleSettings, MeasurementSystem, Network, NetworkKind, Os, PerfStats,
+        ReservedRegion, ReservedRegionKind, ReservedRegions, SizeClass, TemperatureUnit, TimeZone,
+        Weekday,
     },
     style::Color,
     text::TextLine,
@@ -252,6 +271,9 @@ pub use crate::{
 #[doc(hidden)]
 pub mod __private {
     pub use serde_json::Map as JsonMap;
+
+    pub use super::component::BY_NAME_MARKER;
+    pub use crate::shader::USE_MARKER as SHADER_USE_MARKER;
 
     /// The type of a props struct's field `I` as its setter takes it (the
     /// value of an `Option`): `#[derive(Props)]` implements it where the
@@ -322,6 +344,13 @@ pub mod __private {
     /// is not at the crate's root (as [`no_native_module`]).
     pub fn native_module_not_at_root<R: NotAtRoot>() -> R {
         unreachable!("never compiles")
+    }
+
+    /// Stands in for the entry `#[native_module]` makes that lists the
+    /// parts of the set of an app's crate (`app::__nsh_native_module_split`)
+    /// when the crate has none: the set is not split.
+    pub fn native_module_unsplit() -> Option<super::description::Split> {
+        None
     }
 
     /// Stands in for the entry `#[native_components(…)]` makes for a

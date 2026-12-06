@@ -7,7 +7,7 @@ starting after an NSH update is a bug in NSH, never in the app.
 
 This page is the contract and how it is enforced. It holds from the first release recorded in
 `nsh-compat` ("Releasing") on, and for good, whatever the version number says; earlier versions made no promises.
-No release is recorded yet, 0.3.0 through 0.6.0 included: the first one recorded starts the contract.
+No release is recorded yet, 0.3.0 through 0.8.0 included: the first one recorded starts the contract.
 
 ## What apps depend on
 
@@ -66,11 +66,14 @@ good, whatever the version number says. Between releases, and before the first c
    and at run time alike, and the rest applies: `nsh-cli`'s `package::parse_config` (unknown keys through
    `serde_ignored`, values through `serde_path_to_error`, removed and read again), the
    `from_json_lenient` of `tailwind::Theme`, `nsh_base::Theme` and `StatusBarSetting`,
-   `url_scheme::schemes_from_json_lenient`, the bundler's `resolve`, `Capabilities::from_json_lenient` (a capability or `http` grant it cannot read is not granted, so
+   `url_scheme::schemes_from_json_lenient` and `AppLinks::from_json_lenient` (a web link it cannot read whole is left out whole, so nothing left out widens what opens the app), the bundler's `resolve`, `Capabilities::from_json_lenient` (a capability or `http` grant it cannot read is not granted, so
    nothing left out widens access). Only text that is no JSON object, a file `nsh.json` names that is missing,
    NSH's own `Info.plist` keys, a minimum system version (`MinimumOSVersion`, `LSMinimumSystemVersion`) that is no
-   version string or is below the runtime's, and an Android `targetSdk` below the minimum are errors: a package
-   declaring a lower system than the one its app needs would install where it cannot run.
+   version string or is below the runtime's, an Android `targetSdk` below the minimum, and an `Info.plist`
+   translation (`<platform>.infoPlistStrings`) whose language is no `.lproj` name, whose form is not a language's
+   object of strings, or whose key the package's `Info.plist` has no string for are errors: a package
+   declaring a lower system than the one its app needs would install where it cannot run, and the system never
+   shows a misspelled language or key, while a missing usage description ends the app when it asks for access.
 7. **The only exception is security**: a capability that cannot be kept safe may be closed. A pull request of
    `nsh-compat` adds what it removes to that repository's `closed.txt`, each with its reason (`<entry> -- <reason>`,
    the entry as the checks report the break: `[<module>] <path>`, `<file>: <Name>`, `<file>: <Name>.<member>` or
@@ -140,6 +143,11 @@ A new API comes with its case: a module `tests/compat/cases/<domain>/<case>.tsx`
 that uses it and shows its result, added to the domain's `App.tsx`, and steps in the domain's `script.txt` after
 `tap id:case-<case>` that check the result, with a `covers <item>` step for each part. A rename before the API is
 released renames it in the cases and scripts too.
+
+The Rust extension directory case links its native module into the Android host. It checks the loaded app's data
+and cache directories in startup calls and tasks, including agreement with `process.dataDir` and
+`nsh_core::prelude::data_dir()`. Run it with `nsh test tests/compat/rust/app-dirs --target android`. To see the
+default app directories on the same device, run `nsh run tests/compat/rust/app-dirs --target android`.
 
 ### Releasing
 

@@ -4,14 +4,88 @@
 its workspace), on macOS, Windows and Linux alike. Its purpose is embedding: an `AppView` is a GPUI view, so GPUI and
 GPUI Kit apps (`gpui_component`) show NSH modules anywhere in their element tree. Standalone apps run and are packaged
 with each OS's own backend (AppKit, Win32, GTK 4). `crates/gpui/nsh-gpui-host` is the development host (`nsh run
---target gpui`): it shows a TSX app in a GPUI window as the apps that embed it show it, with hot reload, and takes
+--target gpui`): it runs a TSX app in GPUI with hot reload and takes
 the steps of `nsh test --target gpui` for checking the backend. The crate started as a port of the Windows backend (`windows.md`): one
 retained view per node, NSH draws every view itself, and the input, scrolling, transition, keymap and editing logic is
 the Windows backend's, platform-free. Only drawing, text, the main-thread queue, events and the window are GPUI's.
 User-facing page: `website/docs/gpui.md`.
 
-Every area of the other desktop backends is ported; "Not implemented, or different" lists where GPUI's primitives make
-it draw or behave differently.
+Set `AppOptions::inline_root` to `true` when calling `AppView::new` to render a plain JS root (`mount(App)`) in the
+hosting view, as in `examples/embed-gpui`. The option is independent of `AppView::own_window` and the order in which
+it and `AppView::load` are called. It only suppresses the implicit first window: the desktop OS and idiom are unchanged,
+and explicit `<Window>` and `Window.open` windows remain separate native windows. The `tests::windows` suite checks the
+host's content height and window count with and without the opt-in, in both call orders. The offscreen render tests
+(`tests/render/main.rs`) opt in because they capture the embedding view.
+
+**Standalone window model v2: not migrated.** GPUI still uses the old host window rather than a hidden app host in
+`open_app_window` and `nsh run --target gpui`. On Linux GPUI shows that window as it opens, so a launch shows an empty
+host before the app's `<Window>` windows. Both `open_app_window` and `run_app` ignore `AppOptions::inline_root`: a plain
+JS root keeps the implicit first window (`window-model.md`), which the backend opens separately. `tests::windows`
+checks this using `open_app_window`. `tests::standalone_windows` is still ignored: it assumes the old host is the app's
+window for title, sizing and focus. This backend is 待平台验证; the rest of this page describes the code as it is.
+
+The backend's areas were ported from the Windows backend; "Not implemented, or different" lists where GPUI's
+primitives make it draw or behave differently. [Scope](#scope) decides what is added from here on.
+
+## Scope
+
+The GPUI backend exists so that a GPUI or GPUI Kit app can show NSH content inside its own windows: NSH extends the
+GPUI app, and the GPUI app stays in charge of its application, its windows and everything around the `AppView`. It is
+not a fourth standalone desktop backend and does not aim at parity with AppKit, Win32 or GTK. Standalone NSH apps run
+and are packaged with those backends. This section decides what changes to `crates/gpui` are accepted; it applies on
+top of the scope rules in `CONTRIBUTING.md`, and reviewers check it before reading the code.
+
+**In scope**: what an embedded `AppView` needs to show and run NSH content.
+
+- Drawing and laying out what a surface mounts (views, styles, text, images, canvases) with GPUI's primitives.
+- Input inside the surface: pointer, scrolling, keys, input methods, focus, text editing and selection, files dropped
+  on it, and the accessibility nodes of its views.
+- What NSH builds from its own views: `nsh/base` components, navigation stacks, modals, and dialogs drawn inside the
+  surface.
+- The environment read from the host and the system: color scheme, locale, font scale, reduced motion, scale factor.
+- The embedding API (`AppView`, `AppOptions`) and the ways a GPUI app and its NSH content talk to each other.
+- The development host (`nsh run --target gpui`, `nsh test --target gpui`), as far as it is needed to run and check the
+  above. It is a tool for the backend, not a product.
+
+**Out of scope**: these belong to the GPUI app that embeds NSH, or to the OS's own backend for a standalone NSH app.
+
+- Application and process features: app menus and the menu bar, the Dock, quit and reopen handling, status items,
+  notifications, URL schemes, file associations, global shortcuts, updates, packaging and signing (`nsh package`
+  refuses `--target gpui`).
+- Window management beyond what embedding needs: window chrome and title bars, window-level attributes and resize
+  rules. An embedded `AppView` never changes its host's window or application state.
+- New native components or OS frameworks wrapped for GPUI. Web views and videos are the ones the backend has; no new
+  one is added (GPU views draw nothing here).
+- Rendering beyond GPUI's primitives: effects that need offscreen passes (blur, backdrop filters, blend modes, shader
+  effects, transitions that picture their children) and transformed glyphs. The backend does not grow a renderer of
+  its own for them. If GPUI Fast gains such a primitive on its own grounds, the backend may use it.
+- Parity for its own sake. A feature that lands in the AppKit, Win32 or GTK backend needs no GPUI implementation: on
+  GPUI the command is ignored with the one-time warning backends give for unsupported commands, and the difference is
+  listed under "Not implemented, or different". That list records differences; it is not a backlog.
+
+The out-of-scope features the backend already has (the development host's window chrome and menus, quit and Dock
+reopen routing, `AppView::own_window`, `open_app_window`) stay as they are. They get fixes when they break, and no new
+options or behavior.
+
+**Accepted changes.** A pull request that touches `crates/gpui` must be one of:
+
+1. A bug fix in scope: wrong drawing, broken input, a crash, a leak.
+2. A performance improvement in scope.
+3. Keeping up with NSH and GPUI Fast: compile fixes, protocol items the core requires, version updates.
+4. Something an embedding GPUI app needs and cannot do itself through `AppView` or its own GPUI code. The app and the
+   need are named in an issue a maintainer agreed to before the pull request.
+
+The pull request says which of these it is. Any other change, in particular one justified by "the macOS, Windows or
+Linux backend has it", is closed with a pointer to this section, without a review of its code.
+
+**Review checklist** for people and AI agents reviewing a change to `crates/gpui`, before the implementation:
+
+- Which of the four accepted kinds is it? None → close.
+- Does it add to the application or window protocol, chrome, menus, system APIs or native components? → out of scope.
+- Is its only reason that another backend does it? → out of scope.
+- Can an embedded `AppView` now change its host's window or application? → reject.
+- Does it add a dependency or a feature flag to the GPUI workspace? → only for an accepted kind, with its cost stated.
+- Does an NSH feature pull request add a GPUI implementation it does not need? → ask for it to be left out.
 
 ## Building and checking
 
@@ -76,7 +150,7 @@ Features:
 | `js` (default) | JS apps; without it the crate only runs Rust apps and links no QuickJS | yes |
 | `webview` (default) | web views with wry (`native/web.rs`; GTK 3 and WebKitGTK on Linux) | yes |
 | `video` | videos with GStreamer (`native/video.rs`); without it a video is a placeholder that reports `onError` | Linux |
-| `dev` | the dev server client, log forwarding, the error overlay (`dev.rs`) | yes |
+| `dev` | the dev server client, log forwarding, the error overlay, the test agent (`dev.rs`, `agent.rs`); the optional parts stay as the build has them, so an embedding app's development build runs apps with its release's parts (`nsh-gpui-host` lists every part itself) | yes |
 | `shot` | screenshots on macOS and Windows (`nsh test --target gpui`'s) through GPUI's `test-support` (`Window::render_to_image`); the tests in windows of GPUI's test platform (`tests.rs`) | macOS, Windows |
 | `test-support` | a host's tests of its accessibility tree in windows of GPUI's test platform, which have no AccessKit adapter (`accessibility::tree`, `accessibility::perform_action`) | no |
 | `runtime-shaders` | GPUI's Metal shaders compiled when the app starts, not by the build (`gpui_platform/runtime_shaders`): builds on a Mac without the Metal Toolchain; nothing elsewhere | the CLI's, where `xcrun metal` fails; never the distribution's |
@@ -143,6 +217,18 @@ xvfb-run -a dbus-run-session -- sh -c '
   need something in the window to change: press its controls from an AT-SPI client, which also reads the tree as a
   screen reader does (Python's `gi.repository.Atspi`: the application under `Atspi.get_desktop(0)`, then an
   element's `get_action_iface().do_action(0)`).
+
+The `render` test binary runs pixel checks without writing screenshots by default. Set `NSH_RENDER_OUTPUT_DIR`
+to also save `embedding-light.png` and `embedding-dark.png`: real NSH text with no color of its own, plus
+explicitly muted text, under a host's light/dark theme. For example, from the repository root (add
+`runtime-shaders` on a Mac without the Metal Toolchain):
+
+```sh
+NSH_RENDER_OUTPUT_DIR=/tmp/nsh-embedding cargo test --manifest-path crates/gpui/Cargo.toml -p nsh-platform-gpui --no-default-features --features js,shot,svg --test render
+```
+
+These fixtures disable disk caches and use inert storage. They wait for the app's layout acknowledgement on
+the same GPUI queue as its commit before drawing the screenshots; the deadline only guards against a hang.
 
 ### Testing a host's accessibility tree
 
@@ -242,21 +328,23 @@ those.
   its canonical stroke (`shift+/`), so `nsh/keymap` bindings fire for those keys too. A mount's `capture_keys`
   (on the focus or around it) then decides whether the platform keeps it — a binding that consumes the key runs
   before any capture notification, a taken key runs no default, and a text field or native component owns its
-  keys (the views around them never see them). `defaultPrevented` reports the mounted policy's decision for that
+  keys (the views around them never see them). GPUI gives a key no time, so `timestamp` is when `notify_raw` reports
+  it, on `Surface::clock` as the pointer's touches. `defaultPrevented` reports the mounted policy's decision for that
   transition, decided anew for each from the rules matched by the same canonical stroke of the source's key,
   never by rewriting the event: its key, code and modifiers stay exactly as the source reported them. GPUI
   dispatches the key on the window's thread before its own default (and before the app's key engine hands the
   notification to JS and Rust callbacks), so the value is observable state for that transition, never a
   synchronous veto the UI thread waits for.
-- **Embedding**: `AppView` (`app.rs`) is one surface as a GPUI view: `cx.new(|cx| AppView::new(options, window,
-  cx))`, then `load(App::Js(bundle))` or `load(App::Rust(root))`; it renders a `SurfaceElement` and is `Focusable`.
+- **Embedding**: `AppView` (`app.rs`) is one surface as a GPUI view: `cx.new(|cx| AppView::new(options, window, cx))`,
+  with `options.inline_root = true` for an inline plain JS root, then `load(App::Js(bundle))` or `load(App::Rust(root))`.
+  The view renders a `SurfaceElement` and is `Focusable`.
   `open_app_window` opens one in a window of a running GPUI app; `run_app` runs one app on its own, as the development
   host does (one `AppView` filling a window, the process quits when the last window closes). A host that opens the
   window itself (its bounds, a GPUI Kit `Root` around the view) calls `AppView::own_window` in the window's build
-  closure, best with the window opened with `titlebar_options`: the app's title, title bar, application menu and window
-  operations then act on that window, as on `open_app_window`'s. `AppView::on_close_request` hands the owned window's
-  quit and close requests (the reserved quit key, Ctrl+W, the `quit` and `close` roles, `Application.quit()`, `WindowRef.close()`, the close
-  button) to the host, which quits or closes when it is ready (after saving, say); `Application.restart()` does
+  closure, best with the window opened with `titlebar_options`: the view supplies the chrome and reserved keys, but
+  inline JS does not control the host window. `AppView::on_close_request` hands the owned window's quit and close
+  requests (the reserved quit key, Ctrl+W, the `quit` and `close` roles, `Application.quit()`, the close button) to
+  the host, which quits or closes when it is ready (after saving, say); `Application.restart()` does
   nothing here, restarting is the host's, and so is opening at login (`Application.launchAtLogin()` reads
   `false`: `EngineConfig::login_item` stays `None`). `AssetBase::Directories` looks
   `asset:/` paths up in several directories in order (the app's files, then the host's). `register_component`
@@ -269,6 +357,18 @@ those.
   are opened with `inactive_frame_interval: None` (GPUI draws unfocused windows at 30 fps by default); a host must set
   it in its own `WindowOptions` too. Embedding in a GPUI Kit app (one GPUI, focus and Tab, overlays, themes, frame
   rate): `embedding.md` "GPUI and GPUI Kit apps", `examples/embed-gpui`.
+
+`AppView::content_height()` reads the bottom edge of the logical root's in-flow children in surface points
+(`None` without laid-out in-flow content). Detached layout roots such as overlays and modals, as well as fixed
+or absolutely positioned children, do not contribute. Core reads the settled frames used by `on_layout`.
+GPUI opts in through `MountSink::needs_content_height`; the engine sends the height with mount items, or on
+its own with an empty batch when only the height changes, through `MountSink::submit_with_content_height`.
+GPUI applies the batch and caches its height together before its normal flush notifies Rust host observers.
+Read the getter again in the view's GPUI observer. When the host owns the app, its root's `.on_layout(..)`
+can report its frame directly; there is no parallel TSX getter. This is current layout, not an intrinsic-size
+pass: viewport-relative heights and flex growth still use the host's viewport.
+With host tokens, the synthetic root supplies `text-foreground` for text inheritance and keeps its viewport
+layout when tokens are cleared, reinstalled or switched between light and dark.
 
 ## How each area maps to GPUI
 
@@ -292,11 +392,11 @@ those.
 | Native components | `native.rs` | `AppView::register_component`; a component renders any GPUI or GPUI Kit element, laid out and prepainted at its box every frame, clipped to its clipping ancestors, painted where the tree draws its box; its hitboxes take the pointer there (`embedding.md`) |
 | Accessibility | `access.rs` | AccessKit nodes in GPUI's accessibility tree (NSAccessibility, UI Automation, AT-SPI through AccessKit's adapters), rebuilt while an assistive technology is attached: the views as synthetic children of the surface element, folded as on Windows and Linux (`accessibilityElementsHidden`, `visibility: hidden` and screens below the top hide a subtree, its texts naming nothing), with roles, names, states, values and actions, a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`) in the order they are on screen (as Tab: a list's recycled cells are not in their rows' order); the accessibility focus is a real element tracking the view's focus handle; native components' own nodes stay under the surface's node, after the views'; announcements are live nodes |
 | Environment | `system.rs` | Color scheme from the app or the window's appearance (`observe_window_appearance`); locale, font scale, reduce motion, right to left, screen reader and OS version read as each native backend reads them (the settings portal and AT-SPI over D-Bus on Linux, `zbus`); pixel ratio the window's scale factor; safe area and keyboard height 0. The app's state (`lifecycle()`) from the window's activation and visibility (`observe_window_activation`, `observe_window_visibility`): `background` while the surface's window is not presented (`WindowVisibility::Hidden`), `active` while one of the windows showing a surface is the active one, `inactive` otherwise. The preferred languages (`localeSettings()`'s `languages`): `GetUserPreferredUILanguages` on Windows, `CFLocaleCopyPreferredLanguages` on macOS, gettext's `LANGUAGE` / `LC_ALL` / `LC_MESSAGES` / `LANG` with their fallbacks on Linux. The regional preferences (`localeSettings()`'s `hourCycle` and the like), over the region's (`LocaleSettings::parse`): on macOS the hours of `CFDateFormatterCreateDateFormatFromTemplate`'s `j` format, `CFCalendar`'s first weekday, `kCFLocaleMeasurementSystem` and the `AppleTemperatureUnit` preference; on Windows the regional format's `LOCALE_STIMEFORMAT`, `LOCALE_IFIRSTDAYOFWEEK` and `LOCALE_IMEASURE`; on Linux the regions of `LC_TIME` (times, weeks) and `LC_MEASUREMENT` (units), with the settings portal's `clock-format` (`org.gnome.desktop.interface`, live) over the hour cycle. The time zone (`localeSettings()`'s `timeZone`) as the native backends name it: on Windows the setting's zone (`GetDynamicTimeZoneInformation`) by its IANA name from the ICU Windows ships (loaded at run time), elsewhere the zone `TZ` names when it names one (`GMT`, `Europe/Berlin`; a POSIX rule such as `JST-9` names none: `TimeZone::posix`), else the zone `/etc/localtime` links to (else `/etc/timezone`); read again whenever a window becomes the active one (GPUI reports no change of it). |
-| Window chrome (`nsh/desktop`) | `chrome.rs` | Windows open with a transparent title bar (macOS, Windows) so both styles can be drawn later: a title row drawn above the app, or the hidden style with the traffic lights / caption buttons over the app (`WindowControlArea` on Windows); Linux uses the window manager's decorations, or client-side ones when asked and granted. The application menu is GPUI's native menu bar on macOS, a menu bar drawn above the app elsewhere (always, or with `Menu.setMenuBar("autoHide")` only after Alt alone, and while one of its menus is open); its shortcuts are matched on key downs after `nsh`'s bindings and before the focused field (`chrome::shortcut`), except an item whose `when` leaves the field the key (`MenuAction::fires_while_editing`); context menus are popups drawn over the window with keyboard access. A menu item's `icon` (`menus.rs`: not the bar's titles) draws in those rows, in a column of its own that moves a level's labels; it loads when its level first shows and comes in with a redraw, an SVG painted in the row's text color and a bitmap as it is. GPUI's native menu bar on macOS shows none, as `gpui::MenuItem` has no image |
+| Window chrome (`nsh/desktop`) | `chrome.rs` | Windows open with a transparent title bar (macOS, Windows) so both styles can be drawn later: a title row drawn above the app, or the hidden style with the traffic lights / caption buttons over the app (`WindowControlArea` on Windows); Linux uses the window manager's decorations, or client-side ones when asked and granted. The application menu is GPUI's native menu bar on macOS, a menu bar drawn above the app elsewhere (always, or with `Menu.setMenuBar("autoHide")` only after Alt alone, and while one of its menus is open); its shortcuts are matched on key downs after `nsh`'s bindings and before the focused field (`chrome::shortcut`), except an item whose `when` leaves the field the key (`MenuAction::fires_while_editing`); context menus are popups drawn over the window with keyboard access. A level's rows leave out the check mark's column unless one of its items is checked, as the system's menus do (`menus.rs`). A menu item's `icon` (not the bar's titles) draws in those rows, in a column of its own that moves a level's labels; it loads when its level first shows and comes in with a redraw, an SVG painted in the row's text color and a bitmap as it is. GPUI's native menu bar on macOS shows none, as `gpui::MenuItem` has no image |
 | Clipboard | `system.rs` | GPUI's (`write_to_clipboard` / `read_from_clipboard`): text, `ClipboardEntry::Image` (a format other than PNG, JPEG, GIF, BMP or WebP, such as TIFF, is made PNG on a worker thread) and `ExternalPaths` (files). GPUI reads one kind per item, preferring files, then text, then images, so an item with text and an image (a browser's copied image with its address) gives the text |
 | File drops | `file_drop.rs` | GPUI makes a drag from another application an internal drag of `ExternalPaths` that only its own elements hear, and the surface's hitbox blocks the mouse for those behind it: while a drag is active the `AppView` lays a layer over the surface whose drag moves and drop pick the destination (the closest `onFileDrop` listener under the pointer, within its modal: `input::file_drop_target`) and deliver absolute paths as `file:` URLs on entry as well as drop; moving between destinations leaves one and enters the next, and leaving the window, dropping, removal or disablement clear it. The first report after a drag enters is the platform's next move (the layer comes with the drag's frame) |
 | Networking | `nsh_engine::net` | ureq, the stack Windows and Linux use |
-| Dev | `dev.rs` | `AppView::connect_dev_server` (also what `AppSource::DevServer` runs): the dev client on its own thread (reconnecting with a backoff); its events, runtime errors and the reload key drained by a foreground task of the view, which ends when the view connects again; the status line and the error overlay are GPUI elements over the surface; the surface reports errors to the overlay and to the embedding app's `on_error` alike |
+| Dev | `dev.rs` | `AppView::connect_dev_server` (also what `AppSource::DevServer` runs): the dev client on its own thread (reconnecting with a backoff); its events, runtime errors and the reload key drained by a foreground task of the view, which ends when the view connects again; the status line and the error overlay are GPUI elements over the surface; the surface reports errors to the overlay and to the embedding app's `on_error` alike; logs reach the dev server through `DevLogger` (`init_logging`) or `dev::forward`, which an embedding app's own logger calls (both send to the latest connection) |
 
 ## Frame statistics: `--fps`
 
@@ -440,18 +540,20 @@ and Windows.
 
 ### Windows
 
-The main window is the one the surface fills (`chrome.rs`): the window protocol's attributes and requests on the
-root node act on it when the surface is standalone (`open_app_window`, `run_app`, `AppView::own_window`); an
-embedded view leaves its host's window alone. Runners read the app's `window` options (`bundle.main_window`) before
-they open it, so its first frame has them, and open it where it was kept with `restoreBounds`. With `defaultVisible:
-false` they open it with GPUI's `show` and `focus` off, and `run_app` leaves the app inactive; GPUI applies a mode
-as it opens a window, which would show it, so a hidden window opens in the normal mode and takes the mode it opens in
-(`Chrome::opening_mode`) as the app first shows or focuses it, unless the app set a mode or placement of its own
-before. The main window's state
+GPUI has not been migrated to the hidden host: the host window is still the one the surface fills (`chrome.rs`), and
+this section describes that old model. The window protocol's attributes and requests on the root node act on it when
+the surface is standalone (`open_app_window`, `run_app`, `AppView::own_window`); an embedded view leaves its host's
+window alone. Runners read the app's `window` options (`bundle.main_window`) before they open it, so its first frame
+has them, and open it where it was kept with `restoreBounds`. They open it with GPUI's `show` and `focus` off, as the
+shared launch policy reports the host hidden (`defaultVisible` no longer selects it), and `run_app` leaves the app
+inactive; GPUI applies a mode as it opens a window, which would
+show it, so a hidden window opens in the normal mode and takes the mode it opens in (`Chrome::opening_mode`) as the
+app first shows or focuses it, unless the app set a mode or placement of its own before. The main window's state
 reads its visibility from the native window (`native::visible`) and is reported after each request on it too, as a
 hidden window draws no frame. The development host opens its window hidden until the first app came (`dev.rs`,
-`DevSession::held`), then shows it unless the app's `defaultVisible` says hidden, at the host's size and in the
-normal mode, as every app's window (the other launch options apply where a runner opens the window); an error shows
+`DevSession::held`) and, on macOS and Windows, keeps it hidden with the app, as the shared launch policy reports the
+host hidden (`defaultVisible` no longer shows it), at the host's size and in the normal mode, as every app's window
+(the other launch options apply where a runner opens the window); an error shows
 it while it is hidden (held, or hidden by the app: a tray app whose startup failed), so it is seen. GPUI shows a
 window as it opens on Linux, so there the main window shows. On macOS a window with a parent is AppKit's child window
 of it (`native::set_parent`), which AppKit orders in with it: a panel or dialog of a hidden main window shows the
@@ -466,7 +568,10 @@ parent's input), `panel` to a floating one, `popup` and `overlay` to a pop-up on
 has calls for go through GPUI; the others go to the native window under it (`window/native.rs`: AppKit's window
 on macOS, the Win32 window on Windows; levels, workspaces, showing and hiding, moving, ownership and the like). The
 close, Escape and blur policies are answered on the main thread; states, close presses and title bar areas are
-reported per window, moves and resizes once they settle. A hidden title bar gets the main window's drawn controls
+reported per window, moves and resizes once they settle. `pointerEvents: "box-none"` asks the input's picking
+(`input::takes_pointer`, the root aside) where the window takes the pointer, or for its rectangles
+(`input::pointer_rects`) where the system takes an input shape; `window/box_none.rs` lets the pointer through
+elsewhere on each desktop. A host's window an embedded surface draws in is left as it is. A hidden title bar gets the main window's drawn controls
 on Windows and Linux. Views with `windowDrag`, `windowControl` and `windowResize` act as the title bar, the system's
 buttons and the frame's edges.
 

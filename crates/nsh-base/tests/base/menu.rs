@@ -11,7 +11,11 @@
 //! from the keyboard (Shift+F10 on its focused trigger, in the browser
 //! and on Linux) focuses its first enabled item, one opened by the secondary button
 //! none, until an arrow key. One the app opens (`open` set true) goes below
-//! its trigger at its first enabled item, as from the keyboard.
+//! its trigger at its first enabled item, as from the keyboard. Only Return
+//! or Space on the focused item is typed ahead of a key move: a tap (one
+//! that focuses its item first too) or an assistive technology's activation
+//! chooses the item it is on, also while the focus the keys asked for has
+//! not come (an iPad's).
 
 use std::{
     collections::HashMap,
@@ -20,9 +24,10 @@ use std::{
 
 use nsh_base::{
     ContextMenuEvents, MenuButtonItem, MenuEvent, context_menu, dialog, input, menu, menu_item,
+    submenu,
 };
 use nsh_core::{
-    Checked, MountItem, NodeId, Size,
+    Checked, Command, MountItem, NodeId, Size,
     element::Root,
     platform::{CONTEXT_MENU_COMPONENT, Idiom, Os},
     prelude::*,
@@ -86,7 +91,7 @@ impl App {
 }
 
 fn start() -> App {
-    start_with(Root::of::<ViewMenu>())
+    start_with(nsh_testing::windowed_root::<ViewMenu>())
 }
 
 fn start_with(root: Root) -> App {
@@ -371,6 +376,69 @@ fn toggling_one_item_sends_only_what_it_shows() {
     );
 }
 
+/// The color an item's `data-destructive:` class gives it.
+const DESTRUCTIVE: u32 = 0x0101_01ff;
+
+/// An Edit menu: Rename, and Delete marked `destructive` while the app
+/// says so. Both items carry the same `data-destructive:` class; a third
+/// item, which keeps the menu open, turns Delete's flag off and on.
+#[component]
+fn EditMenu() -> impl IntoElement {
+    let destructive = signal(true);
+    let item = move |label: &'static str, test_id: &'static str, on: bool| {
+        menu_item()
+            .accessibility_label(label)
+            .destructive(move || on && destructive.get())
+            .app_class(Some(SharedString::from("data-destructive:bg-[#010101]")))
+            .child(view().test_id(test_id).child(text(label)))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("edit")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Edit")),
+                )
+                .child(item("Rename", "rename", false))
+                .child(item("Delete", "delete", true))
+                .child(
+                    menu_item()
+                        .accessibility_label("Toggle")
+                        .close_on_select(false)
+                        .on_select(move || destructive.set(!destructive.get_untracked()))
+                        .child(text("Toggle")),
+                ),
+        )
+        .child(text(move || format!("destructive:{}", destructive.get())))
+}
+
+#[test]
+fn a_destructive_item_takes_its_data_destructive_classes() {
+    let mut app = start_with(nsh_testing::windowed_root::<EditMenu>());
+    app.app.press("id:edit").unwrap();
+    app.app.wait_for("Delete").unwrap();
+    assert_eq!(app.background(app.around("delete")), Some(DESTRUCTIVE));
+    assert_ne!(
+        app.background(app.around("rename")),
+        Some(DESTRUCTIVE),
+        "a plain item has no data-destructive"
+    );
+    assert_eq!(
+        app.app.screen().count("role:menuitem"),
+        Ok(3),
+        "still a menu item to screen readers"
+    );
+    // The app turns the flag off: the item loses the class.
+    app.app.press("text:Toggle").unwrap();
+    app.app.wait_for("text:destructive:false").unwrap();
+    assert_ne!(app.background(app.around("delete")), Some(DESTRUCTIVE));
+}
+
 /// A File menu whose first item is disabled: New (disabled), Open, Save,
 /// Quit. The text says the item chosen last.
 #[component]
@@ -403,10 +471,113 @@ fn FileMenu() -> impl IntoElement {
         .child(text(move || format!("chose:{}", chose.get())))
 }
 
+/// A search field over the File menu: the field edits while the pointer
+/// opens the menu. The text says the item chosen last.
+#[component]
+fn FieldAndMenu() -> impl IntoElement {
+    let chose = signal("none");
+    let item = move |label: &'static str| {
+        menu_item()
+            .accessibility_label(label)
+            .on_select(move || chose.set(label))
+            .child(text(label))
+    };
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .gap(px(8.0))
+        .child(input().test_id("search").w(px(160.0)).h(px(28.0)))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(item("Open"))
+                .child(item("Save")),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+}
+
+#[test]
+fn a_menu_the_pointer_opens_over_an_editing_field_takes_the_arrows() {
+    let mut app = start_with(nsh_testing::windowed_root::<FieldAndMenu>());
+    app.app.type_text("id:search", "ab").unwrap();
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    // Down focuses the first item, not the field's caret; Return chooses it.
+    app.app.press_key("down").unwrap();
+    app.app.press_key("down").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Save").unwrap();
+    assert_eq!(
+        app.app.screen().input_text("id:search").unwrap(),
+        Some("ab")
+    );
+    // Letters still go to the field while the menu is open; Home goes in.
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.type_text("id:search", "c").unwrap();
+    assert_eq!(
+        app.app.screen().input_text("id:search").unwrap(),
+        Some("abc")
+    );
+    app.app.press_key("home").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+/// A menu with a filter field of its own above its items.
+#[component]
+fn FilteredMenu() -> impl IntoElement {
+    let chose = signal("none");
+    let item = move |label: &'static str| {
+        menu_item()
+            .accessibility_label(label)
+            .on_select(move || chose.set(label))
+            .child(text(label))
+    };
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(input().test_id("filter").w(px(120.0)).h(px(28.0)))
+                .child(item("Open"))
+                .child(item("Save")),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+}
+
+#[test]
+fn a_field_in_the_menu_keeps_its_arrows() {
+    let mut app = start_with(nsh_testing::windowed_root::<FilteredMenu>());
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.type_text("id:filter", "op").unwrap();
+    // The field's caret takes them: no item gets the focus, so Return
+    // chooses nothing.
+    app.app.press_key("down").unwrap();
+    app.app.press_key("home").unwrap();
+    app.app.press_key("enter").unwrap();
+    assert!(app.app.shows("chose:none"));
+    assert!(app.app.shows("Open"), "still open");
+}
+
 /// Opens the File menu with `key` on its focused trigger, then presses
 /// the item the keyboard focus is on (Space).
 fn open_with_key_and_choose(key: &str) -> App {
-    let mut app = start_with(Root::of::<FileMenu>());
+    let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
     app.app.press_key("tab").unwrap();
     app.app.press_key(key).unwrap();
     app.app.wait_for("Open").unwrap();
@@ -430,9 +601,70 @@ fn up_on_the_trigger_focuses_the_last_item() {
     app.app.wait_for("text:chose:Quit").unwrap();
 }
 
+/// A Share menu whose one item is a submenu, Mail, with one item. The text
+/// says the item chosen last.
+#[component]
+fn ShareMenu() -> impl IntoElement {
+    let chose = signal("none");
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("share")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Share")),
+                )
+                .child(
+                    submenu().trigger(text("Mail")).child(
+                        menu_item()
+                            .accessibility_label("To a contact")
+                            .on_select(move || chose.set("contact"))
+                            .child(text("To a contact")),
+                    ),
+                ),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+}
+
+/// With no plain item among them, a submenu's trigger takes the focus an
+/// opening from the keyboard asks for, once it is laid out: the menu's
+/// items are made after the opening, when nothing is there to focus yet.
+/// On a desktop and in a terminal, which draws the trigger as a row of its
+/// own.
+#[test]
+fn opening_from_the_keyboard_focuses_a_submenu_trigger_as_an_item() {
+    for idiom in [Idiom::Desktop, Idiom::Terminal] {
+        for key in ["enter", "space", "down", "up"] {
+            let mut config = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                ..EngineConfig::new(nsh_testing::windowed_root::<ShareMenu>())
+            };
+            config.environment.os = Os::Linux;
+            config.environment.idiom = idiom;
+            let mut app = Headless::start(config).expect("the engine starts");
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key(key).unwrap();
+            app.wait_for("Mail").unwrap();
+            // Right opens the submenu of the trigger with the focus, at its
+            // item.
+            app.press_key("right").unwrap();
+            app.wait_for("To a contact")
+                .unwrap_or_else(|e| panic!("{idiom:?} {key}: {e}"));
+            app.press_key("space").unwrap();
+            app.wait_for("text:chose:contact")
+                .unwrap_or_else(|e| panic!("{idiom:?} {key}: {e}"));
+        }
+    }
+}
+
 #[test]
 fn escape_and_a_choice_give_the_focus_back_to_the_trigger() {
-    let mut app = start_with(Root::of::<FileMenu>());
+    let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
     app.app.press_key("tab").unwrap();
     app.app.press_key("enter").unwrap();
     app.app.wait_for("Open").unwrap();
@@ -456,7 +688,7 @@ fn escape_and_a_choice_give_the_focus_back_to_the_trigger() {
 
 #[test]
 fn a_press_on_the_trigger_focuses_no_item() {
-    let mut app = start_with(Root::of::<FileMenu>());
+    let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
     app.app.press_key("space").unwrap();
@@ -477,7 +709,7 @@ fn after_a_press_the_arrows_home_and_end_focus_an_end_of_the_enabled_items() {
         (&["up", "up"][..], "Save"),
         (&["end", "home"][..], "Open"),
     ] {
-        let mut app = start_with(Root::of::<FileMenu>());
+        let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
         app.app.press("id:file").unwrap();
         app.app.wait_for("Open").unwrap();
         for key in keys {
@@ -491,8 +723,42 @@ fn after_a_press_the_arrows_home_and_end_focus_an_end_of_the_enabled_items() {
 }
 
 #[test]
-fn after_a_press_and_an_arrow_escape_gives_the_focus_to_the_trigger() {
-    let mut app = start_with(Root::of::<FileMenu>());
+fn after_a_press_and_an_arrow_escape_leaves_the_focus_where_it_was() {
+    let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.press_key("down").unwrap();
+    app.app.press_key("escape").unwrap();
+    app.app
+        .wait_for_gone("Open", std::time::Duration::from_secs(2))
+        .unwrap();
+    // A press opened it, so the trigger never had the focus and does not
+    // get it now: the arrows are not the trigger's, Up opens nothing.
+    app.app.press_key("up").unwrap();
+    assert!(!app.app.shows("Quit"));
+}
+
+#[test]
+fn on_windows_after_a_press_and_an_arrow_escape_gives_the_focus_to_the_trigger() {
+    // A press focuses a button there, as native buttons do: the trigger
+    // takes the focus back, so its arrows open the menu again.
+    let mut app = start_on(nsh_testing::windowed_root::<FileMenu>(), Os::Windows);
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.press_key("down").unwrap();
+    app.app.press_key("escape").unwrap();
+    app.app
+        .wait_for_gone("Open", std::time::Duration::from_secs(2))
+        .unwrap();
+    app.app.press_key("up").unwrap();
+    app.app.wait_for("Quit").unwrap();
+}
+
+#[test]
+fn after_a_press_on_the_focused_trigger_escape_gives_it_the_focus_back() {
+    let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
+    // Tab gave the trigger the focus before the press: it gets it back.
+    app.app.press_key("tab").unwrap();
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
     app.app.press_key("down").unwrap();
@@ -589,7 +855,10 @@ fn a_choice_that_moves_the_focus_out_of_the_menu_keeps_it_there() {
     ] {
         let case = format!("controlled {controlled}, input {input}, {os:?}");
         let mut app = start_on(
-            Root::new::<RenameMenu>(move || RenameMenuProps { controlled, input }),
+            nsh_testing::windowed_root_with::<RenameMenu>(move || RenameMenuProps {
+                controlled,
+                input,
+            }),
             os,
         );
         app.app.press_key("tab").unwrap();
@@ -669,7 +938,7 @@ fn DeleteMenu() -> impl IntoElement {
 
 #[test]
 fn return_confirms_a_dialog_a_keyboard_menu_opened() {
-    let mut app = start_with(Root::of::<DeleteMenu>());
+    let mut app = start_with(nsh_testing::windowed_root::<DeleteMenu>());
     app.app.press_key("tab").unwrap();
     app.app.press_key("enter").unwrap();
     app.app.wait_for("Delete").unwrap();
@@ -698,7 +967,7 @@ fn a_choice_typed_ahead_of_a_key_move_still_gives_the_focus_back_to_the_trigger(
     // trigger, not to an item on its way out.
     for controlled in [false, true] {
         let mut app = start_on(
-            Root::new::<RenameMenu>(move || RenameMenuProps {
+            nsh_testing::windowed_root_with::<RenameMenu>(move || RenameMenuProps {
                 controlled,
                 input: false,
             }),
@@ -730,7 +999,7 @@ fn page_down_and_page_up_go_to_the_last_and_first_enabled_items_and_stop() {
         (&["end", "pageup"][..], "Open"),
         (&["pageup", "pageup"][..], "Open"),
     ] {
-        let mut app = start_with(Root::of::<FileMenu>());
+        let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
         app.app.press("id:file").unwrap();
         app.app.wait_for("Open").unwrap();
         for key in keys {
@@ -748,7 +1017,7 @@ fn the_keys_start_at_the_item_the_pointer_is_on() {
     // The pointer on Save, the third item: Down goes on to Quit, Up back
     // to Open, Space chooses Save itself.
     for (key, chosen) in [("down", "Quit"), ("up", "Open"), ("space", "Save")] {
-        let mut app = start_with(Root::of::<FileMenu>());
+        let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
         app.app.press("id:file").unwrap();
         app.app.wait_for("Open").unwrap();
         app.app.hover("label:Save").unwrap();
@@ -766,7 +1035,7 @@ fn the_keys_start_at_the_item_the_pointer_is_on() {
 fn the_pointer_moves_on_from_the_item_the_keys_reached() {
     // Down three times reaches Quit; the pointer then on Open: Down is
     // Save, the item after Open.
-    let mut app = start_with(Root::of::<FileMenu>());
+    let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
     app.app.press_key("down").unwrap();
@@ -782,11 +1051,71 @@ fn the_pointer_moves_on_from_the_item_the_keys_reached() {
 fn the_pointer_leaving_the_items_leaves_none_for_the_keys() {
     // The pointer on Save, then off the menu: the item it left is no
     // longer the keys' start, so Down goes to the first enabled item.
-    let mut app = start_with(Root::of::<FileMenu>());
+    let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
     app.app.press("id:file").unwrap();
     app.app.wait_for("Open").unwrap();
     app.app.hover("label:Save").unwrap();
     app.app.hover("id:file").unwrap();
+    app.app.press_key("down").unwrap();
+    app.app.press_key("space").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+/// A menu whose middle item, Refresh, keeps it open and makes itself
+/// again when chosen: Open, Refresh, Quit. The texts say the item chosen
+/// last and how often Refresh was made.
+#[component]
+fn RefreshMenu() -> impl IntoElement {
+    let (chose, made) = (signal("none"), signal(0u32));
+    let item = move |label: &'static str| {
+        menu_item()
+            .accessibility_label(label)
+            .on_select(move || chose.set(label))
+            .child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(item("Open"))
+                .child(dynamic(move || {
+                    made.get();
+                    vec![
+                        menu_item()
+                            .accessibility_label("Refresh")
+                            .close_on_select(false)
+                            .on_select(move || made.update(|n| *n += 1))
+                            .child(text("Refresh"))
+                            .into_element(),
+                    ]
+                }))
+                .child(item("Quit")),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+        .child(text(move || format!("made:{}", made.get())))
+}
+
+#[test]
+fn an_item_made_again_under_a_still_pointer_leaves_the_keys_a_start() {
+    // The pointer on Refresh, which is made again when chosen: the item
+    // the pointer moved over is gone and the pointer has not moved, so
+    // Down starts from none and goes to the first enabled item, not
+    // nowhere.
+    let mut app = start_with(nsh_testing::windowed_root::<RefreshMenu>());
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.hover("label:Refresh").unwrap();
+    app.app.press("label:Refresh").unwrap();
+    app.app.wait_for("text:made:1").unwrap();
+    assert!(app.app.shows("Refresh"), "still open");
     app.app.press_key("down").unwrap();
     app.app.press_key("space").unwrap();
     app.app.wait_for("text:chose:Open").unwrap();
@@ -845,7 +1174,7 @@ fn DocumentMenu() -> impl IntoElement {
 #[test]
 fn shift_f10_opens_a_context_menu_at_its_first_enabled_item() {
     for os in [Os::Web, Os::Linux] {
-        let mut app = start_on(Root::of::<DocumentMenu>(), os);
+        let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), os);
         app.app.press_key("tab").unwrap();
         app.app.press_key("shift+f10").unwrap();
         app.app.wait_for("Rename").unwrap();
@@ -866,7 +1195,7 @@ fn the_arrow_keys_move_between_enabled_items_and_wrap_around() {
             (&["end", "home"][..], "Rename"),
             (&["end"][..], "Delete"),
         ] {
-            let mut app = start_on(Root::of::<DocumentMenu>(), os);
+            let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), os);
             app.app.press_key("tab").unwrap();
             app.app.press_key("shift+f10").unwrap();
             app.app.wait_for("Rename").unwrap();
@@ -882,7 +1211,7 @@ fn the_arrow_keys_move_between_enabled_items_and_wrap_around() {
 #[test]
 fn escape_gives_the_focus_back_to_a_context_menus_trigger() {
     for os in [Os::Web, Os::Linux] {
-        let mut app = start_on(Root::of::<DocumentMenu>(), os);
+        let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), os);
         app.app.press_key("tab").unwrap();
         app.app.press_key("shift+f10").unwrap();
         app.app.wait_for("Rename").unwrap();
@@ -898,7 +1227,7 @@ fn escape_gives_the_focus_back_to_a_context_menus_trigger() {
 
 #[test]
 fn a_secondary_click_opens_a_context_menu_with_no_item_focused() {
-    let mut app = start_on(Root::of::<DocumentMenu>(), Os::Web);
+    let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), Os::Web);
     app.app.right_click("id:doc").unwrap();
     app.app.wait_for("Rename").unwrap();
     app.app.press_key("space").unwrap();
@@ -909,7 +1238,7 @@ fn a_secondary_click_opens_a_context_menu_with_no_item_focused() {
 #[test]
 fn after_a_secondary_click_down_focuses_the_first_enabled_item() {
     for (key, chosen) in [("down", "Rename"), ("up", "Delete")] {
-        let mut app = start_on(Root::of::<DocumentMenu>(), Os::Web);
+        let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), Os::Web);
         app.app.right_click("id:doc").unwrap();
         app.app.wait_for("Rename").unwrap();
         app.app.press_key(key).unwrap();
@@ -922,7 +1251,7 @@ fn after_a_secondary_click_down_focuses_the_first_enabled_item() {
 
 #[test]
 fn the_keyboard_asks_for_a_menu_at_the_bottom_start_corner_with_no_pointer() {
-    let mut app = start_on(Root::of::<DocumentMenu>(), Os::Web);
+    let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), Os::Web);
     app.app.right_click("id:plain").unwrap();
     app.app.wait_for("text:asked:mouse 30 10").unwrap();
     // Tab: the document, then the plain view.
@@ -937,7 +1266,7 @@ fn shift_f10_opens_no_context_menu_elsewhere() {
     // macOS has no such key; Windows asks for a view's context menu
     // through UI Automation only.
     for os in [Os::MacOs, Os::Windows] {
-        let mut app = start_on(Root::of::<DocumentMenu>(), os);
+        let mut app = start_on(nsh_testing::windowed_root::<DocumentMenu>(), os);
         app.app.press_key("tab").unwrap();
         app.app.press_key("tab").unwrap();
         app.app.press_key("shift+f10").unwrap();
@@ -976,7 +1305,7 @@ fn PressableRow() -> impl IntoElement {
 
 #[test]
 fn a_held_finger_opens_the_menu_and_presses_nothing() {
-    let mut app = start_on(Root::of::<PressableRow>(), Os::Web);
+    let mut app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Web);
     // The menu opens as the finger holds; lifting it reports no press or
     // release, while the app's own long press is still heard.
     app.app.long_press("id:row").unwrap();
@@ -986,7 +1315,7 @@ fn a_held_finger_opens_the_menu_and_presses_nothing() {
 
 #[test]
 fn a_tap_after_a_held_finger_presses_again() {
-    let mut app = start_on(Root::of::<PressableRow>(), Os::Web);
+    let mut app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Web);
     app.app.long_press("id:row").unwrap();
     app.app.wait_for("Rename").unwrap();
     app.app.press_key("escape").unwrap();
@@ -999,7 +1328,7 @@ fn a_tap_after_a_held_finger_presses_again() {
 
 #[test]
 fn a_tap_on_a_context_menus_trigger_still_presses() {
-    let mut app = start_on(Root::of::<PressableRow>(), Os::Web);
+    let mut app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Web);
     app.app.press("id:row").unwrap();
     app.app.wait_for("text:p1 u1 l0").unwrap();
     assert!(!app.app.shows("Rename"), "a tap opens no menu");
@@ -1029,6 +1358,9 @@ fn hold_row(app: &mut App, pointer_type: nsh_core::PointerType) {
                 pressure: 0.5,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
             }],
             modifiers: Default::default(),
             activated: None,
@@ -1047,7 +1379,7 @@ fn hold_row(app: &mut App, pointer_type: nsh_core::PointerType) {
 fn a_held_mouse_button_opens_no_context_menu() {
     // Desktops report the mouse as a touch too: holding its button still
     // is a slow click or the start of a drag, not a request for a menu.
-    let mut app = start_on(Root::of::<PressableRow>(), Os::Windows);
+    let mut app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Windows);
     hold_row(&mut app, nsh_core::PointerType::Mouse);
     assert!(
         !app.app.shows("Rename"),
@@ -1058,7 +1390,7 @@ fn a_held_mouse_button_opens_no_context_menu() {
 #[test]
 fn a_held_finger_or_pen_reported_as_a_touch_opens_the_menu() {
     for pointer_type in [nsh_core::PointerType::Touch, nsh_core::PointerType::Pen] {
-        let mut app = start_on(Root::of::<PressableRow>(), Os::Windows);
+        let mut app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Windows);
         hold_row(&mut app, pointer_type);
         app.app.wait_for("Rename").unwrap();
     }
@@ -1155,29 +1487,26 @@ fn other() -> Point<Points> {
 }
 
 #[test]
-fn a_secondary_click_on_the_trigger_of_an_open_context_menu_opens_it_there() {
+fn a_secondary_click_on_the_trigger_of_an_open_context_menu_only_closes_it() {
     for controlled in [false, true] {
         let mut app = start_on(
-            Root::new::<RowMenu>(move || RowMenuProps { controlled }),
+            nsh_testing::windowed_root_with::<RowMenu>(move || RowMenuProps { controlled }),
             Os::MacOs,
         );
         right_click_at(&mut app, "row", row(), point(px(50.0), px(110.0)));
         app.app.wait_for("Rename").unwrap();
         app.app.wait_for("text:at:50 110").unwrap();
-        // Again on the row, somewhere else: the menu goes there, open.
+        // Again on the row, somewhere else: the click closes the menu and
+        // opens none, as a click outside a platform's menu does.
+        right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
+        app.app
+            .wait_for_gone("Rename", std::time::Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("controlled {controlled}: {e}"));
+        app.app.wait_for("text:changes:oc").unwrap();
+        // The next one opens it there.
         right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
         app.app.wait_for("text:at:200 130").unwrap();
-        assert!(
-            app.app.shows("Rename"),
-            "controlled {controlled}: still open"
-        );
-        // And again on the same spot.
-        right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
-        app.app.idle(std::time::Duration::from_millis(300)).unwrap();
-        assert!(
-            app.app.shows("Rename"),
-            "controlled {controlled}: still open"
-        );
+        app.app.wait_for("text:changes:oco").unwrap();
         assert_eq!(
             app.app.screen().count("Rename").unwrap(),
             1,
@@ -1190,7 +1519,7 @@ fn a_secondary_click_on_the_trigger_of_an_open_context_menu_opens_it_there() {
 fn a_secondary_click_or_a_press_outside_an_open_context_menu_closes_it() {
     for controlled in [false, true] {
         let mut app = start_on(
-            Root::new::<RowMenu>(move || RowMenuProps { controlled }),
+            nsh_testing::windowed_root_with::<RowMenu>(move || RowMenuProps { controlled }),
             Os::MacOs,
         );
         right_click_at(&mut app, "row", row(), point(px(50.0), px(110.0)));
@@ -1270,7 +1599,7 @@ fn ShownMenu() -> impl IntoElement {
 #[test]
 fn a_context_menu_the_app_opens_is_below_its_trigger_at_its_first_enabled_item() {
     for os in [Os::MacOs, Os::Linux, Os::Windows, Os::Web] {
-        let mut app = start_on(Root::of::<ShownMenu>(), os);
+        let mut app = start_on(nsh_testing::windowed_root::<ShownMenu>(), os);
         app.app.press("id:show").unwrap();
         app.app.wait_for("Rename").unwrap();
         // The row's bottom-left corner, not the window's top-left one.
@@ -1286,7 +1615,7 @@ fn a_context_menu_the_app_opens_is_below_its_trigger_at_its_first_enabled_item()
 
 #[test]
 fn escape_gives_the_focus_to_the_trigger_of_a_context_menu_the_app_opened() {
-    let mut app = start_on(Root::of::<ShownMenu>(), Os::Linux);
+    let mut app = start_on(nsh_testing::windowed_root::<ShownMenu>(), Os::Linux);
     app.app.press("id:show").unwrap();
     app.app.wait_for("Rename").unwrap();
     app.app.press_key("escape").unwrap();
@@ -1299,8 +1628,31 @@ fn escape_gives_the_focus_to_the_trigger_of_a_context_menu_the_app_opened() {
 }
 
 #[test]
+fn escape_leaves_the_focus_where_it_was_after_a_context_menu_opened_by_a_press_on_a_mac() {
+    let mut app = start_on(nsh_testing::windowed_root::<ShownMenu>(), Os::MacOs);
+    app.app.press("id:show").unwrap();
+    app.app.wait_for("Rename").unwrap();
+    let focus = |app: &App| {
+        let screen = app.app.screen();
+        screen
+            .commands()
+            .iter()
+            .filter(|(_, c)| *c == Command::Focus)
+            .count()
+    };
+    let before = focus(&app);
+    app.app.press_key("escape").unwrap();
+    app.app
+        .wait_for_gone("Rename", std::time::Duration::from_secs(5))
+        .unwrap();
+    // Nothing had the focus as the press opened it, as AppKit leaves it:
+    // the row does not get it.
+    assert_eq!(focus(&app), before, "no view takes the focus");
+}
+
+#[test]
 fn a_secondary_click_moves_a_context_menu_the_app_opened_to_the_pointer() {
-    let mut app = start_on(Root::of::<ShownMenu>(), Os::MacOs);
+    let mut app = start_on(nsh_testing::windowed_root::<ShownMenu>(), Os::MacOs);
     app.app.press("id:show").unwrap();
     app.app.wait_for("text:at:40 140").unwrap();
     right_click_at(&mut app, "row", row(), point(px(50.0), px(110.0)));
@@ -1313,6 +1665,75 @@ fn a_secondary_click_moves_a_context_menu_the_app_opened_to_the_pointer() {
         .unwrap();
     app.app.press("id:show").unwrap();
     app.app.wait_for("text:at:40 140").unwrap();
+}
+
+/// [`ShownMenu`] on an iPad whose window is regular in width, where the
+/// menu is a popup at its trigger. The harness moves the keyboard focus to
+/// no view on iOS: the focus the menu asks for on its first enabled item
+/// never comes, as on the iPad in #3013.
+fn shown_menu_on_an_ipad() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(834.0), px(1194.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ShownMenu>())
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Pad;
+    config.environment.horizontal_size_class = Some(SizeClass::Regular);
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app
+}
+
+/// The view a press on the Delete item goes to.
+fn delete_item(app: &Headless) -> NodeId {
+    app.screen()
+        .press_target("label:Delete")
+        .unwrap()
+        .expect("Delete takes presses")
+}
+
+#[test]
+fn a_tap_chooses_its_item_while_the_focus_the_keys_asked_for_has_not_come() {
+    // Opened by the app, the menu asks for the focus on Rename, as an
+    // opening from the keyboard does. A tap on Delete is no Return typed
+    // ahead of that focus: it chooses Delete.
+    let mut app = shown_menu_on_an_ipad();
+    app.press("id:show").unwrap();
+    app.wait_for("Rename").unwrap();
+    app.press("label:Delete").unwrap();
+    app.wait_for("text:chose:Delete").unwrap();
+}
+
+#[test]
+fn an_assistive_technologys_activation_chooses_its_item_while_the_focus_has_not_come() {
+    // VoiceOver activates the item it is on with a press from no pointer,
+    // as Return presses the focused one, but the keyboard focus is not on
+    // Delete: it is no key typed ahead either.
+    let mut app = shown_menu_on_an_ipad();
+    app.press("id:show").unwrap();
+    app.wait_for("Rename").unwrap();
+    let delete = delete_item(&app);
+    app.engine()
+        .control()
+        .dispatch_event(delete, EventKind::Press, EventPayload::None);
+    app.wait_for("text:chose:Delete").unwrap();
+}
+
+#[test]
+fn a_tap_that_focuses_its_item_first_still_chooses_it() {
+    // A press that gives its item the keyboard focus before pressing it,
+    // as a press focuses a control on Windows, a stop in a terminal and,
+    // before #2783, a button on iOS: Delete has the focus as its press
+    // comes, but the press is a finger's, no Return typed ahead.
+    let mut app = shown_menu_on_an_ipad();
+    app.press("id:show").unwrap();
+    app.wait_for("Rename").unwrap();
+    let delete = delete_item(&app);
+    app.engine()
+        .control()
+        .dispatch_event(delete, EventKind::Focus, EventPayload::None);
+    app.press("label:Delete").unwrap();
+    app.wait_for("text:chose:Delete").unwrap();
 }
 
 /// A `flex-1` canvas-like view as a context menu's trigger, in a column
@@ -1328,7 +1749,7 @@ fn FillingTrigger() -> impl IntoElement {
 
 #[test]
 fn a_flex_1_trigger_fills_its_parent_as_without_the_menu() {
-    let app = start_with(Root::of::<FillingTrigger>());
+    let app = start_with(nsh_testing::windowed_root::<FillingTrigger>());
     let fill = app
         .app
         .screen()
@@ -1401,7 +1822,7 @@ fn system_menu_event(app: &mut App, name: &str, data: serde_json::Value) {
 
 #[test]
 fn with_items_ios_shows_the_systems_context_menu_and_draws_none() {
-    let mut app = start_on(Root::of::<SystemMenuRow>(), Os::Ios);
+    let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), Os::Ios);
     {
         let seen = app.seen.lock().unwrap();
         let id = seen.components[CONTEXT_MENU_COMPONENT];
@@ -1444,7 +1865,7 @@ fn with_items_ios_shows_the_systems_context_menu_and_draws_none() {
 
 #[test]
 fn a_system_menus_choice_told_after_its_dismissal_still_reaches_the_app() {
-    let mut app = start_on(Root::of::<SystemMenuRow>(), Os::Ios);
+    let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), Os::Ios);
     system_menu_event(&mut app, "open", serde_json::json!("touch"));
     app.app.wait_for("text:heard: true:LongPress open").unwrap();
     // The platform tells a choice before its dismissal; one it could only
@@ -1516,7 +1937,7 @@ fn AppClosedSystemMenu() -> impl IntoElement {
 
 #[test]
 fn a_system_menu_the_app_closes_reports_only_its_closing() {
-    let mut app = start_on(Root::of::<AppClosedSystemMenu>(), Os::Ios);
+    let mut app = start_on(nsh_testing::windowed_root::<AppClosedSystemMenu>(), Os::Ios);
     system_menu_event(&mut app, "open", serde_json::json!("touch"));
     app.app.wait_for("text:heard: true:LongPress").unwrap();
     // The app closes it: the platform dismisses the menu and tells.
@@ -1539,7 +1960,7 @@ fn system_menu_prop(app: &App, name: &str) -> Option<serde_json::Value> {
 
 #[test]
 fn with_items_android_opens_the_systems_popup_menu_where_the_finger_held() {
-    let mut app = start_on(Root::of::<SystemMenuRow>(), Os::Android);
+    let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), Os::Android);
     assert_eq!(
         system_menu_prop(&app, "items"),
         Some(serde_json::json!([
@@ -1586,7 +2007,10 @@ fn with_items_android_opens_the_systems_popup_menu_where_the_finger_held() {
 
 #[test]
 fn an_android_system_menu_the_app_opens_drops_below_the_trigger() {
-    let mut app = start_on(Root::of::<AppClosedSystemMenu>(), Os::Android);
+    let mut app = start_on(
+        nsh_testing::windowed_root::<AppClosedSystemMenu>(),
+        Os::Android,
+    );
     app.app.press("text:Open it").unwrap();
     app.app.settle();
     // No finger asked for it: no point, the menu goes below the trigger.
@@ -1599,7 +2023,7 @@ fn an_android_system_menu_the_app_opens_drops_below_the_trigger() {
 
 #[test]
 fn an_android_system_menu_that_never_showed_does_not_stay_open() {
-    let mut app = start_on(Root::of::<SystemMenuRow>(), Os::Android);
+    let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), Os::Android);
     hold_row(&mut app, PointerType::Touch);
     app.app.wait_for("text:heard: true:LongPress").unwrap();
     // The platform could not show it (the row left the window before the
@@ -1626,7 +2050,7 @@ fn an_android_system_menu_that_never_showed_does_not_stay_open() {
 
 #[test]
 fn on_the_web_a_context_menus_items_are_not_used() {
-    let mut app = start_on(Root::of::<SystemMenuRow>(), Os::Web);
+    let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), Os::Web);
     assert!(
         !app.seen
             .lock()
@@ -1702,6 +2126,9 @@ fn touch_row(app: &mut App, phase: nsh_core::TouchPhase) {
             pressure: 0.5,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
         }],
         modifiers: Default::default(),
         activated: None,
@@ -1725,7 +2152,7 @@ fn preview_size(app: &App) -> Option<(f32, f32)> {
 
 #[test]
 fn a_system_menus_preview_is_made_under_a_finger_and_kept_while_the_menu_is_up() {
-    let mut app = start_on(Root::of::<PreviewMenuRow>(), Os::Ios);
+    let mut app = start_on(nsh_testing::windowed_root::<PreviewMenuRow>(), Os::Ios);
     {
         let seen = app.seen.lock().unwrap();
         let id = seen.components[CONTEXT_MENU_COMPONENT];
@@ -1757,7 +2184,7 @@ fn a_system_menus_preview_is_made_under_a_finger_and_kept_while_the_menu_is_up()
 
 #[test]
 fn a_system_menus_preview_goes_after_a_tap_that_opened_no_menu() {
-    let mut app = start_on(Root::of::<PreviewMenuRow>(), Os::Ios);
+    let mut app = start_on(nsh_testing::windowed_root::<PreviewMenuRow>(), Os::Ios);
     touch_row(&mut app, nsh_core::TouchPhase::Start);
     touch_row(&mut app, nsh_core::TouchPhase::End);
     assert!(preview_size(&app).is_some(), "kept a moment");
@@ -1776,7 +2203,7 @@ fn a_system_menus_preview_goes_after_a_tap_that_opened_no_menu() {
 
 #[test]
 fn without_a_preview_a_system_menu_makes_none() {
-    let mut app = start_on(Root::of::<SystemMenuRow>(), Os::Ios);
+    let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), Os::Ios);
     {
         let seen = app.seen.lock().unwrap();
         let id = seen.components[CONTEXT_MENU_COMPONENT];
@@ -1813,7 +2240,7 @@ fn without_items_ios_mounts_what_the_other_platforms_do() {
     // listeners, the drawn menu), with no system menu, as it renders and
     // as a held finger opens it.
     let mounted = |os| {
-        let mut app = start_on(Root::of::<DrawnOnlyRow>(), os);
+        let mut app = start_on(nsh_testing::windowed_root::<DrawnOnlyRow>(), os);
         hold_row(&mut app, PointerType::Touch);
         app.app.wait_for("Drawn rename").unwrap();
         let seen = app.seen.lock().unwrap();
@@ -1823,4 +2250,76 @@ fn without_items_ios_mounts_what_the_other_platforms_do() {
     let ios = mounted(Os::Ios);
     assert!(!ios.is_empty());
     assert_eq!(ios, mounted(Os::Android));
+}
+
+/// A row with a context menu, and a chip inside it with its own.
+#[component]
+fn NestedMenus() -> impl IntoElement {
+    view().pt(px(100.0)).child(
+        context_menu()
+            .trigger(
+                view().test_id("row").w(px(300.0)).h(px(80.0)).child(
+                    context_menu()
+                        .trigger(
+                            view()
+                                .test_id("chip")
+                                .w(px(100.0))
+                                .h(px(30.0))
+                                .child(text("Chip")),
+                        )
+                        .child(menu_item().child(text("Chip item"))),
+                ),
+            )
+            .child(menu_item().child(text("Row item"))),
+    )
+}
+
+/// Holds a finger on `target`, whose touch path is `path` (innermost
+/// first).
+fn hold_on(app: &mut App, path: Vec<nsh_core::NodeId>) {
+    let event = nsh_core::TouchEvent {
+        phase: nsh_core::TouchPhase::Start,
+        timestamp: 0.0,
+        points: vec![nsh_core::TouchPoint {
+            id: 1,
+            target: path[0],
+            path,
+            page: point(px(10.0), px(110.0)),
+            location: point(px(10.0), px(10.0)),
+            changed: true,
+            pointer_type: PointerType::Touch,
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+        }],
+        modifiers: Default::default(),
+        activated: None,
+    };
+    app.app.engine().control().dispatch_event(
+        nsh_core::ROOT_ID,
+        EventKind::Touch,
+        EventPayload::Touch(Box::new(event)),
+    );
+    app.app.wait(std::time::Duration::from_millis(600)).unwrap();
+}
+
+#[test]
+fn a_held_finger_on_a_nested_trigger_opens_the_inner_menu_alone() {
+    let mut app = start_on(nsh_testing::windowed_root::<NestedMenus>(), Os::Windows);
+    let (row, chip) = {
+        let seen = app.seen.lock().unwrap();
+        (seen.test_ids["row"], seen.test_ids["chip"])
+    };
+    hold_on(&mut app, vec![chip, row]);
+    app.app.wait_for("Chip item").unwrap();
+    assert!(!app.app.shows("Row item"), "the outer menu stays shut");
+
+    // A hold on the row outside the chip still opens the row's menu.
+    let mut app = start_on(nsh_testing::windowed_root::<NestedMenus>(), Os::Windows);
+    hold_on(&mut app, vec![row]);
+    app.app.wait_for("Row item").unwrap();
+    assert!(!app.app.shows("Chip item"));
 }

@@ -1941,7 +1941,7 @@
 //#endregion
 //#region ../nsh-platform-web/web/browser/standard.js
 	const { Buffer: Buffer$1 } = buffer_exports;
-	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(value);
+	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
@@ -1974,7 +1974,7 @@
 			size(offset);
 			size(count);
 			if (offset + count > target.byteLength) throw new RangeError("random fill exceeds buffer");
-			const view = new Uint8Array(target.buffer, target.byteOffset + offset, count);
+			const view = new Uint8Array(target.buffer ?? target, (target.byteOffset ?? 0) + offset, count);
 			for (let at = 0; at < view.length; at += 65536) nativeCrypto.getRandomValues(view.subarray(at, at + 65536));
 			return target;
 		};
@@ -1992,10 +1992,17 @@
 				cb(null, result);
 			});
 		};
+		const randomUUID = () => {
+			const value = nativeCrypto.getRandomValues(/* @__PURE__ */ new Uint8Array(16));
+			value[6] = value[6] & 15 | 64;
+			value[8] = value[8] & 63 | 128;
+			const hex = Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+			return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+		};
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID(),
+			randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2175,10 +2182,12 @@
 			const read = () => value();
 			finalizers.register(read, id);
 			let refetching = false;
+			let controller;
 			const settle = (run, ok, result) => {
 				if (!live()) return;
 				const next = invoke(ok ? 804 : 805, [id, run]);
 				if (next === void 0) return;
+				controller = void 0;
 				reactive.batch(() => {
 					if (ok) value.set(result);
 					error.set(ok ? void 0 : result);
@@ -2207,7 +2216,6 @@
 			reactive.renderEffect(() => {
 				trigger();
 				const key = sourced ? typeof source === "function" ? source() : source : void 0;
-				let controller;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();
@@ -2310,8 +2318,18 @@
 				const next = props.each ?? [], old = previous ?? [];
 				if (old.length && old !== next) {
 					let start = 0, end = old.length, nextEnd = next.length;
-					while (start < end && start < nextEnd && old[start] === next[start]) start++;
-					while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) {
+					const keyed = typeof props.keyExtractor === "function";
+					const same = (i, j) => {
+						if (old[i] === next[j]) return true;
+						if (!keyed) return false;
+						try {
+							return props.keyExtractor(old[i], i) === props.keyExtractor(next[j], j);
+						} catch {
+							return false;
+						}
+					};
+					while (start < end && start < nextEnd && same(start, start)) start++;
+					while (end > start && nextEnd > start && same(end - 1, nextEnd - 1)) {
 						end--;
 						nextEnd--;
 					}
@@ -2377,7 +2395,7 @@
 			if ("empty" in props) {
 				let empty;
 				reactive.renderEffect(() => {
-					if (!props.each?.length) {
+					if (!state.items()?.length) {
 						if (!empty) {
 							empty = extra("empty");
 							state.extras.push(empty);
@@ -2396,7 +2414,7 @@
 					const [first, last] = state.latest, [before, after] = state.reported;
 					if (first === before && last === after) return;
 					state.reported = state.latest;
-					const each = props.each ?? [], viewableItems = [], changed = [];
+					const each = state.items() ?? [], viewableItems = [], changed = [];
 					const token = (index, isViewable) => {
 						const item = each[index];
 						return {
@@ -2456,6 +2474,7 @@
 								existing.index.set(first);
 								continue;
 							}
+							if (first >= reactive.untracked(() => state.items().length)) continue;
 							const entry = reactive.runWithOwner(state.owner, () => reactive.root((dispose) => {
 								const index = reactive.signal(first);
 								let previous;
@@ -2473,7 +2492,7 @@
 										let separator, made = false;
 										const owner = reactive.getOwner();
 										rt.insert(cell, () => {
-											if (index() >= (state.props.each?.length ?? 0) - 1) return content;
+											if (index() >= (state.items()?.length ?? 0) - 1) return content;
 											if (!made) {
 												separator = reactive.runWithOwner(owner, () => slot(state.props.separator));
 												made = true;
@@ -2543,6 +2562,7 @@
 				generation: 0
 			}));
 			this.freeSlots = [];
+			this.resting = [];
 			this.closed = false;
 			this.error = null;
 			this.hasError = false;
@@ -2597,12 +2617,13 @@
 		}
 		slot(id) {
 			if (this.closed) throw new Error("the app was disposed");
+			id >>>= 0;
 			const slot = this.slots[id & INDEX_MASK];
 			if (!slot || slot.refs === 0 || slot.generation !== id >>> INDEX_BITS) throw new ReferenceError("a browser value was released");
 			return slot;
 		}
 		get(id) {
-			const slot = this.slot(id >>> 0);
+			const slot = this.slot(id);
 			const value = slot.weak ? slot.weak.deref() : slot.value;
 			if (slot.weak && value === void 0) throw new ReferenceError("a browser value was collected");
 			return value;
@@ -2679,6 +2700,10 @@
 				this.mirrors = mirrors;
 				this.edges = null;
 			} finally {
+				if (this.resting.length) {
+					this.freeSlots.push(...this.resting);
+					this.resting.length = 0;
+				}
 				this.depth--;
 				this.lastCollectCost = pageNow() - this.lastCollect;
 			}
@@ -2691,10 +2716,12 @@
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
 		}
 		retain(id) {
+			id >>>= 0;
 			this.slot(id).refs++;
 			return id;
 		}
 		release(id) {
+			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
 			if (--slot.refs !== 0) return;
@@ -2705,6 +2732,9 @@
 			if (slot.generation < MAX_GENERATION) {
 				slot.generation++;
 				this.freeSlots.push(id & INDEX_MASK);
+			} else {
+				slot.generation = 0;
+				this.resting.push(id & INDEX_MASK);
 			}
 		}
 		with(values, body) {
@@ -2736,6 +2766,7 @@
 			this.collectTimer = 0;
 			this.slots.length = 0;
 			this.freeSlots.length = 0;
+			this.resting.length = 0;
 			this.nodes.clear();
 			this.classPeers.clear();
 			this.accessors.clear();
@@ -2757,7 +2788,7 @@
 		imports(memory) {
 			const encoder = new TextEncoder();
 			const decoder = new TextDecoder();
-			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
@@ -2809,6 +2840,9 @@
 				return at;
 			};
 			return { value: (op, a, b, c, number) => {
+				a >>>= 0;
+				b >>>= 0;
+				c >>>= 0;
 				try {
 					switch (op) {
 						case 0: {
@@ -2947,6 +2981,7 @@
 							lastModified: Number.isNaN(number) ? Date.now() : number
 						}));
 						case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
+						case 52: return this.put(this.rustSignal(this.get(a)));
 						case 43: return this.put(String(this.get(a)));
 						case 45: return Number(this.hasError);
 						case 46:
@@ -3054,6 +3089,14 @@
 			values?.reconcile();
 			return read;
 		};
+		if (values) values.rustSignal = (handle) => {
+			const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
+			return [read, (value) => {
+				if (!live() || !values.accessors.get(key)?.deref()) return false;
+				call(102, handle, value);
+				return true;
+			}];
+		};
 		const signal = (value, options) => {
 			const handle = call(100, value, options?.equals);
 			const read = accessor(handle);
@@ -3094,6 +3137,7 @@
 		}));
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
+		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
 			const read = () => call(112, key, fallback.value);
@@ -3103,14 +3147,13 @@
 				return root((dispose) => {
 					if (parent) runWithOwner(parent, () => cleanup(dispose));
 					call(113, key, props.value);
-					return props.children;
+					return untracked(() => memoize(props.children));
 				});
 			};
 			return read;
 		};
 		const ErrorBoundary = (props) => {
 			const failed = signal(void 0);
-			const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
 			return computed(() => {
 				const state = failed();
 				if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(void 0)) : props.fallback);
@@ -3364,6 +3407,7 @@
 		"ios",
 		"android",
 		"macos",
+		"windows",
 		"desktop",
 		"web"
 	]);
@@ -3374,6 +3418,8 @@
 		for (const name of [
 			"focus",
 			"blur",
+			"clearSelection",
+			"selectAll",
 			"scrollTo",
 			"zoomTo",
 			"scrollToIndex",
@@ -3489,7 +3535,7 @@
 		const prop = (node, name, value) => {
 			if (name === "children") return;
 			if (touches?.isProp(name)) {
-				touches.set(node, name, value);
+				touches.set(node, name, value, owners.get(node));
 				return;
 			}
 			if (name === "panActivation") touches?.gate(node, value);
@@ -3535,18 +3581,21 @@
 			const previous = heldProps.get(node)?.get(name);
 			hold(node, name, value);
 			if (!(name === "desktop" ? platform?.desktop : name === platform?.os)) return;
+			const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
 			const next = value !== null && typeof value === "object" ? value : {};
 			if (previous !== null && typeof previous === "object") {
-				for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) prop(node, key, void 0);
+				for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, void 0);
 			}
-			for (const key of Object.keys(next)) prop(node, key, next[key]);
+			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
-		const itemMemo = (fn) => reactive.computed(() => {
-			const value = fn();
-			return typeof value === "function" ? itemMemo(value) : value;
-		});
-		const memoize = (items) => items.length > 1 && items.some((item) => typeof item === "function") ? items.map((item) => typeof item === "function" ? itemMemo(item) : item) : items;
+		const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+		const memoize = (value, depth = 0) => {
+			if (typeof value === "function") return itemMemo(value);
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
+			return value;
+		};
+		const itemMemo = (fn) => reactive.computed(() => memoize(fn()), { equals: itemEquals });
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
@@ -3847,7 +3896,7 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, func) {
+			render(id, prop, key, value, spread, func) {
 				const current = state(id);
 				if (!current) return;
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
@@ -3861,7 +3910,7 @@
 						const holder = dom.rt.element("view");
 						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
 						try {
-							dom.rt.insert(holder, reactive.untracked(() => render(signal ? propsOf(signal) : value)));
+							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
 							dom.rt.append(current.node, holder);
 						} catch (error) {
 							dispose();
@@ -3914,7 +3963,7 @@
 			...questions.map((n) => n + "Capture"),
 			...responderNames
 		]);
-		const handlers = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
 		let responder = null, blocks = false, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
@@ -3940,7 +3989,8 @@
 		const node = (id) => values.nodes.get(id)?.deref();
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
-			return handler(id, name)?.(...args);
+			const fn = handler(id, name);
+			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
 		};
 		const command = (id, name, value) => call(314, [
 			id,
@@ -3984,7 +4034,7 @@
 			}
 		};
 		const point = (p) => {
-			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY } = p;
+			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced } = p;
 			return {
 				identifier,
 				target,
@@ -3996,7 +4046,10 @@
 				pointerType,
 				pressure,
 				tiltX,
-				tiltY
+				tiltY,
+				eraser,
+				barrel,
+				coalesced
 			};
 		};
 		const dispatch = (touch) => reactive.batch(() => reactive.untracked(() => {
@@ -4123,11 +4176,13 @@
 				if (value == null) gated.delete(node);
 				else gated.add(node);
 			},
-			set(node, name, value) {
+			set(node, name, value, owner) {
 				let map = handlers.get(node);
 				if (!map) handlers.set(node, map = /* @__PURE__ */ new Map());
-				if (typeof value === "function") map.set(name, value);
-				else map.delete(name);
+				if (typeof value === "function") {
+					map.set(name, value);
+					owners.set(node, owner);
+				} else map.delete(name);
 				dom.listen(node, "onTouch", map.size ? () => {} : void 0);
 			},
 			dispatch
@@ -4386,7 +4441,8 @@
 				record(this, 30, [dash]);
 			},
 			getLineDash() {
-				return [...data(this).state.lineDash ?? []];
+				const dash = [...data(this).state.lineDash ?? []];
+				return dash.length % 2 ? [...dash, ...dash] : dash;
 			},
 			fill(first, rule) {
 				fillLike(this, 18, first, rule);
@@ -4417,7 +4473,7 @@
 				return { width: call(603, [
 					this.font,
 					this.fontVariantNumeric,
-					typeof text === "string" ? text : ""
+					String(text)
 				]) };
 			},
 			isPointInPath(...args) {
@@ -4820,7 +4876,7 @@
 				ms
 			}, []),
 			stagger(ms, list, options) {
-				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [this.delay(Number(ms) * call(506, [
+				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [Animated.delay(Number(ms) * call(506, [
 					options,
 					index,
 					list.length
@@ -4943,7 +4999,7 @@
 					}, channels.map((channel) => motion[channel]));
 				},
 				play(value, config) {
-					return rejecting(() => this.animation(value, config).start());
+					return rejecting(() => motion.animation(value, config).start());
 				},
 				stop() {
 					for (const channel of channels) send(5, idOf(motion[channel]));
@@ -5162,10 +5218,12 @@
 					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
 					return page;
 				};
-				return typeof rendered === "function" ? computed(() => {
-					const value = rendered();
+				if (typeof rendered !== "function") return screenFor(rendered);
+				return computed(() => {
+					let value = rendered();
+					while (typeof value === "function") value = value();
 					return untracked(() => screenFor(value));
-				}) : screenFor(rendered);
+				});
 			});
 			rt.insert(node, rows);
 			return node;
@@ -5227,6 +5285,8 @@
 						rt.bindProp(view, "style", () => props.backdropStyle);
 						rt.bindProp(view, "testID", () => props.backdropTestID);
 						rt.prop(view, "onPress", () => close("backdropPress"));
+						rt.prop(view, "focusable", false);
+						rt.prop(view, "accessibilityElementsHidden", true);
 						return view;
 					});
 					const popup = rt.element("view");
@@ -5278,7 +5338,8 @@
 			e.when,
 			e.repeat,
 			e.passThrough,
-			e.forFocus
+			e.forFocus,
+			e.overFocused
 		]), !!platform.appleKeyboard]);
 		dom.rootProp("onKeyCommand", (id) => {
 			const entry = entries.find((entry) => entry.id === id);
@@ -5298,8 +5359,9 @@
 					pairs = [[String(first), handler]];
 				}
 				if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
-				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus;
+				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus, overFocused = options?.overFocused === "pointer" ? "pointer" : !!options?.overFocused;
 				if (when !== void 0 && when !== "always" && when !== "notEditing") throw new TypeError("keymap.bind: when must be always or notEditing");
+				if (typeof options?.overFocused === "string" && overFocused !== "pointer") throw new TypeError("keymap.bind: overFocused must be a boolean or pointer");
 				const added = pairs.map(([text, handler]) => {
 					if (typeof handler !== "function") throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(text)} is not a function`);
 					if (next >= 4294967295) throw new RangeError("shortcut IDs exhausted");
@@ -5310,7 +5372,8 @@
 						when,
 						repeat,
 						passThrough,
-						forFocus
+						forFocus,
+						overFocused
 					};
 				});
 				const updated = [...entries, ...added];
@@ -5370,6 +5433,7 @@
 				bottom: 0,
 				left: 0
 			},
+			reservedRegions: [],
 			titleBar: {
 				height: 0,
 				left: 0,
@@ -5389,6 +5453,13 @@
 			lifecycle: "active",
 			shaders: true,
 			wakeCount: 0,
+			network: {
+				online: true,
+				kind: "unknown",
+				expensive: false,
+				constrained: false,
+				cellularData: "unknown"
+			},
 			horizontalSizeClass: "compact",
 			verticalSizeClass: "compact",
 			localeSettings: {
@@ -5401,6 +5472,7 @@
 			}
 		}).map(([name, value]) => [name, reactive.signal(value)]));
 		const tokens = reactive.signal(0);
+		const inputModality = reactive.signal(null);
 		const insets = reactive.context(() => fields.safeArea());
 		const platform = {
 			name: "web",
@@ -5411,9 +5483,9 @@
 			catalyst: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
-				const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-				keys.push(this.desktop ? "desktop" : "mobile");
-				if (this.os !== "web") keys.push("native");
+				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+				keys.push(platform.desktop ? "desktop" : "mobile");
+				if (platform.os !== "web") keys.push("native");
 				keys.push("default");
 				for (const key of keys) {
 					const value = spec[key];
@@ -5438,6 +5510,7 @@
 			windowSize: () => fields.window(),
 			colorScheme: () => fields.colorScheme(),
 			setColorScheme,
+			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
@@ -5446,8 +5519,10 @@
 			platform,
 			shadersAvailable: () => fields.shaders(),
 			wakeCount: () => fields.wakeCount(),
+			network: () => fields.network(),
 			fpsEnabled: () => false,
-			perfStats: () => null
+			perfStats: () => null,
+			inputModality: () => inputModality()
 		};
 		const accessibility = {
 			reduceMotion: () => fields.reduceMotion(),
@@ -5489,13 +5564,16 @@
 				reactive.batch(() => {
 					for (const [name, signal] of Object.entries(fields)) {
 						const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-						if (!same(value, reactive.untracked(signal), 2)) signal.set(value);
+						if (!same(value, reactive.untracked(signal), 4)) signal.set(value);
 					}
 				});
 				dom.rootProp("layoutDirectionRtl", next.rtl);
 			},
 			changedTokens() {
 				tokens.update((value) => value + 1);
+			},
+			setInputModality(modality) {
+				if (reactive.untracked(inputModality) !== modality) inputModality.set(modality);
 			},
 			showLocale(tag) {
 				reactive.batch(() => {
@@ -5530,20 +5608,22 @@
 /** `nsh/i18n` in the browser, as nsh-js's (`src/i18n.rs`): the bundle's
 	* translations (`nsh:rt`'s `i18n`, run before the app's modules), `t`
 	* looking a key up as rust-i18n does in the first of the user's languages
-	* the app has, and `setLocale`. The engine gets
-	* both too (ops 407 and 408), for the core's components and the language
+	* the app has, `setLocale`, and `addTranslations`. The engine gets
+	* them too (ops 407, 408 and 409), for the core's components and the language
 	* it reports. The browser's own `Intl` formats every language, so the
 	* bundle's language data stays unused here. */
 	function createI18n(reactive, invoke, env) {
-		let translations = {};
+		let translations = Object.create(null);
 		const version = reactive.signal(0);
 		/** `key`'s text in `locale`, each shorter tag, then English. */
 		const lookup = (locale, key) => {
 			for (let tag = locale; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") {
-				const text = translations[tag]?.[key];
+				const table = Object.hasOwn(translations, tag) ? translations[tag] : void 0;
+				const text = table && Object.hasOwn(table, key) ? table[key] : void 0;
 				if (typeof text === "string") return text;
 			}
-			return locale === "en" ? void 0 : translations.en?.[key];
+			const en = Object.hasOwn(translations, "en") ? translations.en : void 0;
+			return locale === "en" ? void 0 : en && Object.hasOwn(en, key) ? en[key] : void 0;
 		};
 		/** Whether the translations have `tag` or a shorter tag of it. */
 		const has = (tag) => {
@@ -5560,7 +5640,7 @@
 					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
 					const text = lookup(String(locale), key);
 					if (text === void 0) return `${locale}.${key}`;
-					return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {
@@ -5580,14 +5660,50 @@
 				availableLocales: () => {
 					version();
 					return Object.keys(translations).sort();
+				},
+				addTranslations(map) {
+					if (!map || typeof map !== "object" || Array.isArray(map)) throw new TypeError("addTranslations: expected an object of { [locale]: { [key]: string } }");
+					const entries = [];
+					for (const [locale, table] of Object.entries(map)) {
+						if (!table || typeof table !== "object" || Array.isArray(table)) throw new TypeError("addTranslations: expected an object of translations for each locale");
+						const texts = Object.create(null);
+						for (const [key, value] of Object.entries(table)) {
+							if (typeof value !== "string") throw new TypeError("addTranslations: expected string translation values");
+							texts[key] = value;
+						}
+						entries.push([locale, texts]);
+					}
+					if (!entries.length) return;
+					const next = Object.create(null);
+					for (const [locale, table] of Object.entries(translations)) next[locale] = table;
+					const added = Object.create(null);
+					for (const [locale, texts] of entries) {
+						const merged = Object.create(null);
+						if (Object.hasOwn(next, locale)) Object.assign(merged, next[locale]);
+						Object.assign(merged, texts);
+						next[locale] = merged;
+						added[locale] = texts;
+					}
+					translations = next;
+					version.update((value) => value + 1);
+					invoke(409, [JSON.stringify(added)]);
 				}
 			},
 			setup(json) {
+				let parsed;
 				try {
-					translations = JSON.parse(json).translations ?? {};
+					parsed = JSON.parse(json).translations ?? {};
 				} catch {
 					return;
 				}
+				const next = Object.create(null);
+				for (const [locale, table] of Object.entries(parsed)) {
+					if (!table || typeof table !== "object") continue;
+					const texts = Object.create(null);
+					for (const [key, value] of Object.entries(table)) if (typeof value === "string") texts[key] = value;
+					next[locale] = texts;
+				}
+				translations = next;
 				version.update((value) => value + 1);
 				invoke(407, [json]);
 			}
@@ -5946,7 +6062,8 @@
 					url,
 					headers,
 					body,
-					request.redirect === "follow"
+					request.redirect === "follow",
+					request.cache
 				]);
 				const entry = {
 					resolve,
@@ -6328,42 +6445,28 @@
 			if (process.default) process.default.nextTick = nsh.nextTick;
 		}
 		const desktop = modules.exports.get("nsh/desktop");
-		const main = Object.freeze({
-			id: "main",
-			main: true,
-			parent: null,
-			state: () => null,
-			titleBar: env.titleBar,
-			set(attributes) {
-				if (typeof attributes?.title === "string") page.setWindowTitle?.(attributes.title);
-			},
-			show() {},
-			hide() {},
-			focus() {},
-			close() {},
-			minimize() {},
-			restore() {},
-			setMode() {},
-			setBounds() {},
-			setPlacement() {},
-			center() {},
-			requestAttention() {},
-			on: () => () => {}
-		});
-		const Window = Object.assign(() => null, {
+		const windowOpen = (props) => {
+			const open = props.open;
+			return open === void 0 || open === null ? props.defaultOpen !== false : Boolean(open);
+		};
+		const Window = Object.assign((props) => () => windowOpen(props) ? props.children : null, {
 			open() {
 				const error = /* @__PURE__ */ new Error("Window.open: windows of the app's own open on the desktops (`isAvailable`)");
 				error.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
 				throw error;
 			},
-			get: (id) => id === "main" ? main : null
+			get: () => null
 		});
 		if (desktop) Object.assign(desktop, {
 			isAvailable: false,
 			titleBar: env.titleBar,
 			Window,
-			currentWindow: () => main,
-			windows: () => [main],
+			currentWindow() {
+				const error = /* @__PURE__ */ new Error("currentWindow(): there is no window here: on iOS, Android, the web and the terminal a <Window> renders its content in the app's one surface");
+				error.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+				throw error;
+			},
+			windows: () => [],
 			focusedWindow: () => null,
 			windowState: () => null,
 			displays: () => [],

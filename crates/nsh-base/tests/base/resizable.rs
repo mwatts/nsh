@@ -8,12 +8,11 @@ use nsh_base::{
 };
 use nsh_core::{
     Bounds, Size,
-    element::Root,
     geometry::{Along, Axis, point},
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless};
 
 /// The sizes, rounded, as the app shows them.
 fn shown(sizes: &[Points]) -> String {
@@ -83,7 +82,7 @@ where
 {
     Headless::start(EngineConfig {
         viewport: Size::new(px(400.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     })
     .expect("the engine starts")
 }
@@ -97,21 +96,33 @@ fn a_drag_resizes_the_panels_and_reports_once_it_ends() {
     // One handle: the third panel is hidden.
     assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
 
-    app.drag("role:adjustable", point(px(30.0), px(5.0)))
-        .unwrap();
+    app.drag(
+        "role:adjustable",
+        point(px(30.0), px(5.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Widths 180 220 0").unwrap();
     app.wait_for("Reported 180, 220").unwrap();
     app.wait_for("Sidebar 180").unwrap();
 
     // Past its maximum, it stops at 200; the handle follows the boundary.
-    app.drag("role:adjustable", point(px(60.0), px(0.0)))
-        .unwrap();
+    app.drag(
+        "role:adjustable",
+        point(px(60.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Widths 200 200 0").unwrap();
     app.wait_for("Reported 200, 200").unwrap();
 
     // Below its minimum, it stops at 100.
-    app.drag("role:adjustable", point(px(-150.0), px(0.0)))
-        .unwrap();
+    app.drag(
+        "role:adjustable",
+        point(px(-150.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Widths 100 300 0").unwrap();
     app.wait_for("Reported 100, 300").unwrap();
     app.wait_for("Sidebar 100").unwrap();
@@ -128,8 +139,12 @@ fn a_panel_shown_takes_its_space_from_the_others_and_gives_it_back() {
     assert_eq!(app.screen().count("role:adjustable").unwrap(), 2);
 
     // The second handle moves the space between the middle and the third.
-    app.drag("role:adjustable >> nth=1", point(px(-40.0), px(0.0)))
-        .unwrap();
+    app.drag(
+        "role:adjustable >> nth=1",
+        point(px(-40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Widths 150 110 140").unwrap();
     app.wait_for("Reported 150, 110, 140").unwrap();
 
@@ -235,8 +250,12 @@ fn a_vertical_group_shares_its_height_and_resizes_up_and_down() {
     let mut app = start::<Rows>();
     // Neither has a size: flex shares the height.
     app.wait_for("Heights 150 150").unwrap();
-    app.drag("role:adjustable", point(px(0.0), px(50.0)))
-        .unwrap();
+    app.drag(
+        "role:adjustable",
+        point(px(0.0), px(50.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Heights 200 100").unwrap();
     app.wait_for("Reported 200, 100").unwrap();
 }
@@ -247,8 +266,12 @@ fn a_panel_shown_again_comes_back_at_its_size() {
     app.wait_for("Widths 150 250 0").unwrap();
     app.press("id:third").unwrap();
     app.wait_for("Widths 150 150 100").unwrap();
-    app.drag("role:adjustable >> nth=1", point(px(-40.0), px(0.0)))
-        .unwrap();
+    app.drag(
+        "role:adjustable >> nth=1",
+        point(px(-40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Widths 150 110 140").unwrap();
     app.press("id:third").unwrap();
     app.wait_for("Widths 150 250 0").unwrap();
@@ -297,8 +320,12 @@ fn a_new_size_from_the_app_resizes_the_panel_without_a_report() {
     app.wait_for("Widths 250 150").unwrap();
     assert!(app.shows("Resizes 0"));
     // A drag reports, and the size passed back changes nothing more.
-    app.drag("role:adjustable", point(px(-50.0), px(0.0)))
-        .unwrap();
+    app.drag(
+        "role:adjustable",
+        point(px(-50.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Widths 200 200").unwrap();
     app.wait_for("Resizes 1").unwrap();
     // Fixed: the window growing goes to the other panel.
@@ -340,13 +367,21 @@ fn Sidebar() -> impl IntoElement {
 fn a_resize_handle_reports_the_drag_of_the_edge_it_hugs() {
     let mut app = start::<Sidebar>();
     app.wait_for("Width 200").unwrap();
-    app.drag("label:Sidebar edge", point(px(40.0), px(0.0)))
-        .unwrap();
+    app.drag(
+        "label:Sidebar edge",
+        point(px(40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Width 240").unwrap();
     app.wait_for("States [Pressed, Dragging, Idle]").unwrap();
     // Hugging the edge: the band is inside the sidebar, at its end.
-    app.drag("label:Sidebar edge", point(px(-60.0), px(0.0)))
-        .unwrap();
+    app.drag(
+        "label:Sidebar edge",
+        point(px(-60.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Width 180").unwrap();
 }
 
@@ -474,4 +509,135 @@ fn panels_in_a_group_too_short_for_their_minimums_share_it() {
     // 200 of minimums in 150: each may go down to 75, and the sidebar
     // gives way to the other's.
     app.wait_for("Widths 75 75").unwrap();
+}
+
+/// A full-viewport horizontal group whose handle renders its state and
+/// counts every `onResize` report.
+#[component]
+fn ViewportGroup() -> impl IntoElement {
+    let axis = signal(Axis::Horizontal);
+    let (a, b) = (signal(0.0_f32), signal(0.0_f32));
+    let reports = signal(Vec::<String>::new());
+    let panel_reports = signal(Vec::<String>::new());
+    view()
+        .size_full()
+        .child(
+            view().flex_1().child(
+                h_resizable()
+                    .axis(move || axis.get())
+                    .handle_class("w-px")
+                    .render_handle(|h| text(format!("Handle {:?}", h.state)))
+                    .on_resize(move |sizes: &Vec<Points>| {
+                        reports.update(|r| r.push(shown(sizes)));
+                    })
+                    .child(
+                        resizable_panel()
+                            .size(px(150.0))
+                            .size_range(px(100.0)..px(300.0))
+                            .on_resize(move |size: &Points| {
+                                panel_reports.update(|r| r.push(shown(&[*size])));
+                            })
+                            .child(content(a, Axis::Horizontal)),
+                    )
+                    .child(resizable_panel().child(content(b, Axis::Horizontal))),
+            ),
+        )
+        .child(text(move || format!("Widths {} {}", a.get(), b.get())))
+        .child(text(move || {
+            format!(
+                "Reports {} [{}]",
+                reports.with(Vec::len),
+                reports.get().join("; ")
+            )
+        }))
+        .child(text(move || {
+            format!("PanelReports {}", panel_reports.with(Vec::len))
+        }))
+        .child(view().test_id("flip-axis").h(px(20.0)).on_press(move || {
+            axis.set(match axis.get_untracked() {
+                Axis::Horizontal => Axis::Vertical,
+                Axis::Vertical => Axis::Horizontal,
+            });
+        }))
+}
+
+#[test]
+fn main_axis_resize_ends_active_drag_and_resets_handle_while_cross_axis_keeps_it() {
+    let mut app = start::<ViewportGroup>();
+    app.wait_for("Widths 150 250").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.wait_for("Reports 0 []").unwrap();
+
+    // Start dragging and hold mid-drag (+40px -> 190 / 210).
+    app.drag_and_hold(
+        "role:adjustable",
+        point(px(40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Widths 190 210").unwrap();
+    app.wait_for("Handle Dragging").unwrap();
+    assert!(app.shows("Reports 0 []"));
+
+    // Cross-axis resize (height only) must keep the drag active and not report.
+    app.set_viewport(Size::new(px(400.0), px(600.0))).unwrap();
+    app.wait_for("Handle Dragging").unwrap();
+    assert!(app.shows("Reports 0 []"));
+
+    // Main-axis resize interrupts the drag: handle resets to Idle and emits once
+    // with the drag's last applied sizes (190, 210).
+    app.set_viewport(Size::new(px(500.0), px(600.0))).unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.wait_for("Reports 1 [190, 210]").unwrap();
+    app.wait_for("PanelReports 1").unwrap();
+
+    // Releasing the pointer afterwards must not double-report.
+    app.drop_held().unwrap();
+    app.wait_for("Widths 190 310").unwrap();
+    assert!(app.shows("Reports 1 [190, 210]"));
+    assert!(app.shows("PanelReports 1"));
+
+    // A zero-delta press interrupted by a main-axis resize still resets the
+    // handle to Idle without emitting a redundant resize report.
+    app.drag_and_hold(
+        "role:adjustable",
+        point(px(0.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Handle Pressed").unwrap();
+    app.set_viewport(Size::new(px(420.0), px(600.0))).unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.drop_held().unwrap();
+    assert!(app.shows("Reports 1 [190, 210]"));
+    assert!(app.shows("PanelReports 1"));
+}
+
+#[test]
+fn switching_axis_mid_drag_drops_stale_handle_and_does_not_report_old_axis_sizes() {
+    let mut app = start::<ViewportGroup>();
+    app.wait_for("Widths 150 250").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+
+    // Hold a horizontal drag (+40px -> 190 / 210).
+    app.drag_and_hold(
+        "role:adjustable",
+        point(px(40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Widths 190 210").unwrap();
+    app.wait_for("Handle Dragging").unwrap();
+
+    // Switch axis from Horizontal to Vertical with the same panels in the same
+    // order (unmounting the old horizontal handle), then change the group's height.
+    app.press("id:flip-axis").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    app.set_viewport(Size::new(px(400.0), px(600.0))).unwrap();
+    app.wait_for("Handle Idle").unwrap();
+
+    // Must neither panic on the disposed handle signal nor emit the old
+    // horizontal widths as vertical heights.
+    assert!(app.shows("Reports 0 []"));
+    assert!(app.shows("PanelReports 0"));
 }

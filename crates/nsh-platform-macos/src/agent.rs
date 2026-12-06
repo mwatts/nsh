@@ -233,11 +233,11 @@ fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
     };
     match kind {
         NSEventType::LeftMouseDown => {
-            let focused = window
+            let focused = crate::popup::focus_window(window)
                 .firstResponder()
                 .is_some_and(|f| std::ptr::eq(Retained::as_ptr(&f).cast(), Retained::as_ptr(&web)));
             if !focused {
-                window.makeFirstResponder(Some(&web));
+                crate::popup::make_first_responder(window, Some(&web));
             }
             web.mouseDown(&event);
         }
@@ -270,13 +270,26 @@ fn web_view_at(window: &NSWindow, event: &NSEvent) -> Option<Retained<NSView>> {
 }
 
 /// Which of the surface's windows a call acts in.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Which {
     Main,
     /// A window by its root node (the main one's is the root).
     Target(NodeId),
     /// The window that has the keyboard.
     Key,
+}
+
+/// The window the app shows that a call about the app's window acts in
+/// (a screenshot, a resize), with the agent targeting `target`: that
+/// window, else the key one (the frontmost of the app's own). In window
+/// model v2 the surface's own window is a host that never shows, and the
+/// app's `<Window>`s are windows of their own.
+fn shown(target: NodeId) -> Which {
+    if target == ROOT_ID {
+        Which::Key
+    } else {
+        Which::Target(target)
+    }
 }
 
 /// `rect` of view `ns` in its window's content, from its top left; `None`
@@ -286,9 +299,14 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
     if ns.isHiddenOrHasHiddenAncestor() {
         return None;
     }
-    // Window coordinates (from the bottom left), as the content view's are.
-    let rect = ns.convertRect_toView(rect, None);
-    let height = window.contentView()?.frame().size.height;
+    // Window coordinates (from the bottom left), as the content view's are;
+    // a view of an overlay's panel, in its window's ([`crate::popup`]).
+    let mut rect = ns.convertRect_toView(rect, None);
+    let owner = crate::popup::key_window(window.clone());
+    if owner != window {
+        rect = owner.convertRectFromScreen(window.convertRectToScreen(rect));
+    }
+    let height = owner.contentView()?.frame().size.height;
     Some(Bounds::new(
         point(
             Points(rect.origin.x as f32),
@@ -310,7 +328,18 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
 /// its middle.
 fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
     crate::scroll::commit_ancestors(view);
-    let plain = in_window(view.ns(), rect)?;
+    // A leaf (#2066) is in no window: measure it in its parent's container.
+    let plain = match view.parent_view().filter(|_| view.is_leaf_layer()) {
+        Some(parent) => {
+            let o = view.ns().frame().origin;
+            let at = NSRect::new(
+                NSPoint::new(o.x + rect.origin.x, o.y + rect.origin.y),
+                rect.size,
+            );
+            in_window(&parent.container(), at)?
+        }
+        None => in_window(view.ns(), rect)?,
+    };
     let (x0, y0) = (rect.origin.x as f32, rect.origin.y as f32);
     let (w, h) = (rect.size.width as f32, rect.size.height as f32);
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -424,7 +453,13 @@ impl Native for MacNative {
         gesture(0, 0, 4);
     }
 
-    fn drag(&self, from: Point<Points>, to: Point<Points>) {
+    fn drag(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("drag", options)?;
         self.activate();
         let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
         let clicks = self
@@ -447,6 +482,7 @@ impl Native for MacNative {
         }
         let (x, y) = (f64::from(last.x.0), f64::from(last.y.0));
         self.on_target(move |_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
+        Ok(())
     }
 
     fn type_text(&self, text: &str) {
@@ -609,15 +645,20 @@ impl Native for MacNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // Escape, as a user goes back: in a focused field it only leaves
-        // it, so then once more.
+        // Escape, as a user goes back: in a focused field of a window without
+        // `closeOnEscape`, the first Escape only leaves the field, so send a
+        // second one if—and only if—the first actually ended editing (not when
+        // IME composition or a key binding consumed Escape and kept focus).
         self.on_key(|surface, window| {
             // The field of the window the keys go to: the input's window is
             // where the pointer last was (a hover elsewhere included).
-            if crate::text_input::editing_in(&crate::input::root_in(surface, window)) {
+            let root = crate::input::root_in(surface, window);
+            let blur_only = crate::text_input::editing_in(&root)
+                && !crate::window::closes_on_escape(surface, &root);
+            synth::key(surface, window, "Escape");
+            if blur_only && !crate::text_input::editing_in(&root) {
                 synth::key(surface, window, "Escape");
             }
-            synth::key(surface, window, "Escape");
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
@@ -633,17 +674,25 @@ impl Native for MacNative {
             .unwrap_or(false)
     }
 
+    fn opening(&self) -> bool {
+        self.on_main(|surface, _| crate::window::opening(surface))
+            .unwrap_or(false)
+    }
+
     fn screenshot(&self) -> Result<Vec<u8>, String> {
         // The window server shows a commit a frame or two after it is
         // made: let it show the last one before taking its picture.
         self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
         std::thread::sleep(PRESENT);
-        self.on_main(|_, window| synth::shot(window))
+        self.on_window(shown(self.target()), |_, window| synth::shot(window))
             .unwrap_or_else(|| Err("the window is gone".into()))
     }
 
     fn resize(&self, width: Points, height: Points) -> Result<(), String> {
-        self.on_main(|_, window| {
+        // `setViewport` resizes the window the app shows, not the hidden
+        // host: the targeted window, else the key one (the frontmost of the
+        // app's own windows).
+        self.on_window(shown(self.target()), |_, window| {
             let content = NSSize::new(f64::from(width.0), f64::from(height.0));
             let old = window.frame();
             let size = window
@@ -688,6 +737,10 @@ impl Native for MacNative {
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
+        // As with the main window: the window server shows a commit a
+        // frame or two after it is made.
+        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
+        std::thread::sleep(PRESENT);
         self.on_main(move |surface, _| {
             let window =
                 crate::window::window_of(surface, window).ok_or("no such window is open")?;
@@ -719,5 +772,18 @@ impl Native for MacNative {
 
     fn quit(&self) {
         self.on_main(|_, window| window.close());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screenshot_is_of_the_window_the_app_shows() {
+        // The surface's own window is a host that never shows: without a
+        // target, the window with the keyboard (the frontmost shown one).
+        assert_eq!(shown(ROOT_ID), Which::Key);
+        assert_eq!(shown(7), Which::Target(7));
     }
 }

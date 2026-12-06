@@ -11,8 +11,10 @@ fn start_any(doc: Value) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         // Made in the engine, as `start`'s.
-        ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps {
-            session: Some(session(doc.clone())),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            HarnessProps {
+                session: Some(session(doc.clone())),
+            }
         }))
     };
     config.environment.os = Os::Linux;
@@ -27,8 +29,10 @@ fn start_manual(doc: Value) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
-        ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps {
-            session: Some(session(doc.clone())),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            HarnessProps {
+                session: Some(session(doc.clone())),
+            }
         }))
     };
     config.environment.os = Os::Linux;
@@ -61,6 +65,90 @@ fn paste(app: &mut Headless, text: &str) {
     let mut paste = PasteEvent::default();
     paste.text = text.into();
     app.paste("id:editor", &paste).unwrap();
+}
+
+#[component]
+fn LimitedFilePaste() -> impl IntoElement {
+    use nsh_base::rich_editor::view::RichEditorPastedFiles;
+    let session = session(paragraphs(&["original"]));
+    let document = session.clone();
+    let result = signal(String::new());
+    view()
+        .child(
+            rich_editor()
+                .test_id("editor")
+                .h(px(100.0))
+                .editor(session)
+                .paste_max_size(2)
+                .on_paste_files(move |files: &RichEditorPastedFiles| {
+                    let read: Vec<_> = files.files.iter().map(|f| (&f.name, &f.data)).collect();
+                    let over: Vec<_> = files
+                        .too_large
+                        .iter()
+                        .map(|f| (&f.name, &f.mime, f.size))
+                        .collect();
+                    let state = document.state();
+                    result.set(format!(
+                        "doc={:?} caret={} read={read:?} over={over:?} uris={:?} text={:?} html={:?}",
+                        doc_text(state.doc()),
+                        state.selection().from(),
+                        files.uris,
+                        files.text,
+                        files.html
+                    ));
+                }),
+        )
+        .child(text(move || result.get()))
+}
+
+#[test]
+fn files_over_the_paste_limit_are_reported_without_inserting_their_text() {
+    use nsh_core::PastedFile;
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LimitedFilePaste,
+    >()))
+    .unwrap();
+    let mut paste = PasteEvent::new("large.pdf");
+    paste.files.push(PastedFile::new(
+        "large.pdf",
+        "application/pdf",
+        vec![1, 2, 3],
+    ));
+    app.wait_for("original").unwrap();
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[] over=[("large.pdf", "application/pdf", 3)] uris=[] text="large.pdf" html="""#,
+    )
+    .unwrap();
+    paste
+        .files
+        .push(PastedFile::new("ok", "text/plain", vec![4, 5]));
+    paste.uris.push("file:///note".into());
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[("ok", [4, 5])] over=[("large.pdf", "application/pdf", 3)] uris=["file:///note"] text="large.pdf" html="""#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn text_pasted_with_files_reaches_the_app() {
+    use nsh_core::PastedFile;
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LimitedFilePaste,
+    >()))
+    .unwrap();
+    let mut paste = PasteEvent::new("A1\tB1");
+    paste.html = "<table><tr><td>A1</td><td>B1</td></tr></table>".into();
+    paste
+        .files
+        .push(PastedFile::new("image.png", "image/png", vec![7]));
+    app.wait_for("original").unwrap();
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[("image.png", [7])] over=[] uris=[] text="A1\tB1" html="<table><tr><td>A1</td><td>B1</td></tr></table>""#,
+    )
+    .unwrap();
 }
 
 // Marks.
@@ -230,19 +318,34 @@ fn delimiters_typed_around_text_make_marks() {
 
 #[test]
 fn backspace_right_after_a_rule_restores_the_typed_text() {
+    // A paragraph follows, so no trailing paragraph is appended after the
+    // rule and it stays undoable.
+    let mut app = start(paragraphs(&["", "x"]));
+    typed(&mut app, "# ");
+    see(&mut app, "Types heading,paragraph");
+    keys(&mut app, &["backspace"]);
+    tree(&mut app, r##"doc(paragraph("# "), paragraph("x"))"##);
+    see(&mut app, "Sel 3-3");
+
+    let mut app = start(paragraphs(&["", "x"]));
+    typed(&mut app, "- ");
+    see(&mut app, "Types bulletList,paragraph");
+    keys(&mut app, &["backspace"]);
+    tree(&mut app, r##"doc(paragraph("- "), paragraph("x"))"##);
+    see(&mut app, "Sel 3-3");
+}
+
+#[test]
+fn a_trailing_paragraph_appended_after_a_rule_ends_its_undo() {
+    // As Tiptap's input rules plugin: any later change to the document,
+    // the trailing node's appended paragraph too, forgets the rule, and
+    // Backspace at the start of the heading turns it into a paragraph.
     let mut app = start(paragraphs(&[""]));
     typed(&mut app, "# ");
     see(&mut app, "Types heading,paragraph");
     keys(&mut app, &["backspace"]);
-    tree(&mut app, r##"doc(paragraph("# "), paragraph)"##);
-    see(&mut app, "Sel 3-3");
-
-    let mut app = start(paragraphs(&[""]));
-    typed(&mut app, "- ");
-    see(&mut app, "Types bulletList,paragraph");
-    keys(&mut app, &["backspace"]);
-    tree(&mut app, r##"doc(paragraph("- "), paragraph)"##);
-    see(&mut app, "Sel 3-3");
+    tree(&mut app, "doc(paragraph, paragraph)");
+    see(&mut app, "Sel 1-1");
 }
 
 // The clipboard.
@@ -295,6 +398,25 @@ fn paste_html(app: &mut Headless, text: &str, html: &str) {
     paste.text = text.into();
     paste.html = html.into();
     app.paste("id:editor", &paste).unwrap();
+}
+
+#[test]
+fn dropped_text_goes_in_where_it_is_let_go() {
+    let mut app = start(paragraphs(&[""]));
+    app.drop_text("id:editor", "dropped", "").unwrap();
+    tree(&mut app, r#"doc(paragraph("dropped"))"#);
+}
+
+#[test]
+fn dropped_html_keeps_its_formatting() {
+    let mut app = start(paragraphs(&[""]));
+    app.drop_text(
+        "id:editor",
+        "some bold",
+        "<p>some <strong>bold</strong></p>",
+    )
+    .unwrap();
+    tree(&mut app, r#"doc(paragraph("some ", bold("bold")))"#);
 }
 
 #[test]

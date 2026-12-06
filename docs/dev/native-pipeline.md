@@ -4,9 +4,11 @@ An app is TSX importing NSH's modules. The bundler compiles each module with NSH
 them into one ES module holding only the app's code (split into chunks loaded on demand for the web: "Split bundles"): imports of NSH's modules stay imports, and `nsh-js` serves them
 natively. The reactive graph, the renderer and every API apps import are Rust; nothing of NSH is JS. Apps cannot
 import `solid-js` (the bundler refuses it, pointing to `nsh`'s `signal` / `computed` / `effect` / ...), nor a module named as
-NSH's that NSH does not have (`nsh/list`: the bundler refuses it, naming NSH's modules). It also refuses a named import a
-native module does not export, as the names `nsh-js` serves say (`native_module_exports`), when the code uses it as a
-value (types need no `type` keyword), with the place in the source and the closest export's name. Since those imports
+NSH's that NSH does not have (`nsh/list`: the bundler refuses it, naming NSH's modules). It also refuses a named import or a
+re-export (`export { … } from`) of a name a native module does not export, as the names `nsh-js` serves say
+(`native_module_exports`), in every module of the app: an import when the code uses it as a value (types need no `type`
+keyword), a re-export always (a type is re-exported with `export type`), with the place in the source and the closest
+export's name. Since those imports
 stay in the output, the bundle also says what the app uses of each native module (`Bundle::native_use`, `natives.rs`):
 the exports it imports by name across every chunk, the members it reads off a namespace import by names it spells
 (`base.EmojiPicker`, `base["Tabs"]`; resolved through Oxc's scopes, so a shadowing binding is another
@@ -111,7 +113,9 @@ module:
   argument to `setup` is the default as a JSON string, or `null` to leave the status bar alone. Before any other
   import, the entry imports `virtual:nsh-app`, whose `setup(null, null, null, null, app)` hands over what `appInfo()`
   reports (`nsh.json`'s id, name, version and build, the package's `--version` and `--build`, and whether the build is
-  a development one), so a module reads it at its top level; a runtime that predates the fifth argument ignores it. A font import
+  a development one), so a module reads it at its top level; a runtime that predates the fifth argument ignores it. A
+  bundle run from a verified package reports its header's id, name, version and build instead: the engine hands them
+  to the VM before evaluation, and the header wins over what the bundle carries. A font import
   (`import Inter from "./Inter.ttf"`) compiles to `nsh:rt`'s `font(uri, family)`: its family, registered by the host
   before the first frame.
 
@@ -132,7 +136,7 @@ module:
   `ErrorBoundary` is above it, which then shows `fallback(error, reset)`; what fails in the fallback goes to the
   boundary above. A handler's exception goes to the boundary of the owner its node was made under
   (`dom::catch_listener_failure`). Without a boundary nothing changes.
-- Platform-only props (`ios={{…}}`, `android={{…}}`, `macos={{…}}`, `desktop={{…}}`, `web={{…}}`): only the current platform's object
+- Platform-only props (`ios={{…}}`, `android={{…}}`, `macos={{…}}`, `windows={{…}}`, `desktop={{…}}`, `web={{…}}`): only the current platform's object
   is sent, each key as a prop of its own (`platform_props`; the browser runtime's renderer has its own, `platformProps`
   in `nsh-platform-web`'s `browser/dom.js`).
 - The reactive graph and the renderer share one per-context state (`state.rs`).

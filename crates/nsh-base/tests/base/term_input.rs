@@ -12,8 +12,7 @@ use std::{
 
 use nsh_base::{TerminalEmulator, TerminalEmulatorFactory, VtEmulator, terminal};
 use nsh_core::{
-    EventKind, EventPayload, NodeId, PayloadValue, Size, ViewKind,
-    element::{Root, measure_text},
+    EventKind, EventPayload, NodeId, PayloadValue, Size, ViewKind, element::measure_text,
     prelude::*,
 };
 use nsh_engine::EngineConfig;
@@ -61,8 +60,10 @@ fn start(output: &str) -> Headless {
     let output = output.to_owned();
     let config = EngineConfig {
         viewport: Size::new(px(400.0), px(400.0)),
-        ..EngineConfig::new(Root::new::<Harness>(move || HarnessProps {
-            output: output.clone(),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            HarnessProps {
+                output: output.clone(),
+            }
         }))
     };
     let mut app = Headless::start(config).expect("the engine starts");
@@ -361,4 +362,59 @@ fn typing_sends_each_character_and_a_composition_without_a_commit_nothing() {
     assert_eq!(sent(&mut app), record(&["l", "s"]));
     app.type_text("label:Shell", " -a").unwrap();
     assert_eq!(sent(&mut app), record(&["l", "s", " ", "-", "a"]));
+}
+
+/// A software keyboard's return submits the hidden input (Android's editor
+/// action, iOS's return key) instead of pressing Enter: the program gets
+/// its Enter, as from the key.
+#[test]
+fn a_software_keyboards_return_is_the_programs_enter() {
+    let mut app = start("$ abc");
+    app.type_text("label:Shell", "ls").unwrap();
+    let mut sink = Sink::of(&app);
+    sink.count += 2;
+    app.engine().control().dispatch_event(
+        sink.id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "ls".to_owned(),
+            count: sink.count,
+        },
+    );
+    assert_eq!(sent(&mut app), record(&["l", "s", "\r"]));
+    // Enter on a hardware keyboard is the key binding's, once.
+    app.press_key("enter").unwrap();
+    assert_eq!(sent(&mut app), record(&["l", "s", "\r", "\r"]));
+}
+
+/// A software keyboard's Delete edits the hidden input's text (no key the
+/// terminal binds): the program gets a backspace for each character taken
+/// off. On an empty input it changes nothing and is reported as a key.
+#[test]
+fn a_software_keyboards_delete_is_the_programs_backspace() {
+    let mut app = start("$ abc");
+    let mut sink = Sink::of(&app);
+    sink.change(&mut app, "ab");
+    sink.change(&mut app, "a");
+    sink.change(&mut app, "");
+    app.engine().control().dispatch_event(
+        sink.id,
+        EventKind::KeyPress,
+        EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".to_owned()))]),
+    );
+    assert_eq!(
+        sent(&mut app),
+        record(&["ab", "\u{7f}", "\u{7f}", "\u{7f}"])
+    );
+}
+
+/// A hardware Backspace is the key binding's, sent once, also on an
+/// empty input.
+#[test]
+fn a_hardware_backspace_is_sent_once() {
+    let mut app = start("$ abc");
+    app.type_text("label:Shell", "l").unwrap();
+    app.press_key("backspace").unwrap();
+    app.press_key("backspace").unwrap();
+    assert_eq!(sent(&mut app), record(&["l", "\u{7f}", "\u{7f}"]));
 }

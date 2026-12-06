@@ -51,6 +51,12 @@ pub struct SheetProps {
     /// On iOS, a scroll inside it hands the same drag over at its top.
     #[prop(default)]
     pub close_on_swipe: Prop<bool>,
+    /// Opening it gives the keyboard focus to the first control in its
+    /// panel (default true; desktops and the web). With `false` no control
+    /// in it has the focus until Tab moves it in; Tab still goes round the
+    /// panel, and closing gives the focus back as before.
+    #[prop(default = true)]
+    pub auto_focus: Prop<bool>,
     /// The heights a bottom sheet rests at (none by default: as tall as
     /// its content). The panel is as tall as the largest and stands lower
     /// for a smaller one; a drag moves it between them, following the
@@ -85,6 +91,8 @@ pub struct SheetProps {
     /// The inline style of the grabber, over its classes.
     #[prop(default)]
     pub grabber_style: Prop<Style>,
+    /// Decoration inside the grabber, separate from its touch and accessibility frame.
+    pub grabber_content: Prop<Option<Slot>>,
     /// What screen readers call the grabber.
     pub grabber_accessibility_label: Prop<Option<SharedString>>,
     /// What shows at the bottom of the panel, after the content (an input
@@ -201,7 +209,8 @@ fn action(name: &str) -> AccessibilityActionDef {
 ///
 /// It is a modal dialog, as [`crate::dialog`] is, on every platform: screen
 /// readers hear a dialog named by `accessibilityLabel` and keep to it, the
-/// keyboard focus leaves what is under it and Tab goes round its stops
+/// keyboard focus goes to the first control in its panel on the desktops
+/// and the web (unless `autoFocus` is false), Tab goes round its stops
 /// (where the keyboard moves between views), and the focus goes back where
 /// it was as it goes.
 #[component]
@@ -263,7 +272,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&fade)
+                // The pointer's alone: no stop of Tab, and nothing for
+                // assistive technologies (an unnamed button), which close
+                // the sheet with Escape, a swipe or its own controls.
                 .focusable(false)
+                .accessibility_elements_hidden(true)
                 .app_class(props.backdrop_class)
                 .inline_style(props.backdrop_style)
                 .on_press(move || {
@@ -279,6 +292,9 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 // presented surface may be taller than the window), or its
                 // largest detent's.
                 .style_with(move |s| {
+                    // The same on every platform: the modal root the sheet
+                    // owns keeps the window's whole height (Android's too,
+                    // since #3154), and the panel stands on the keyboard.
                     let lift = keyboard_lift();
                     let above = Length::from(lift);
                     let s = match props.side.get() {
@@ -287,7 +303,7 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                             .right_0()
                             .bottom(above)
                             .max_h(bottom_panel_max_height()),
-                        Placement::Bottom => s.left_0().right_0().bottom_0(),
+                        Placement::Bottom => s.left_0().right_0().bottom(above),
                         Placement::Top => s.left_0().right_0().top_0(),
                         Placement::Left => s.top_0().bottom(above).left_0(),
                         Placement::Right => s.top_0().bottom(above).right_0(),
@@ -298,7 +314,22 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                     }
                 })
                 .app_class(props.popup_class)
-                .inline_style(props.popup_style)
+                // The app's height gives way to the room above the keyboard
+                // while it lifts the panel (`maxHeight: "92%"` would put its
+                // top under the status bar), and comes back with it down.
+                .inline_style(move || {
+                    let style = props.popup_style.get();
+                    let lift = keyboard_lift();
+                    if props.side.get() != Placement::Bottom || lift <= Points::ZERO {
+                        return style;
+                    }
+                    let screen = window().height;
+                    style.max_height_at_most(screen - safe_area().top - lift, screen)
+                })
+                // Standing on the keyboard already, what the app pads by
+                // `env(keyboard-inset-height)` in it reads 0: one sheet
+                // works on every platform, and is never lifted twice.
+                .clears_keyboard(move || props.side.get() != Placement::Top)
                 .bind_translate_x(&motion.x)
                 .on_layout(move |frame: &Bounds<Points>| {
                     panel_height.replace(frame.size.height.max(Points(1.0)));
@@ -396,6 +427,7 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .animation(nsh_core::ModalAnimation::None)
                 .close_on_escape(false)
                 .close_on_swipe(false)
+                .auto_focus(props.auto_focus)
                 .on_cancel(move || {
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_escape.get_untracked() {
@@ -417,6 +449,7 @@ struct Detents {
     detent: Prop<Option<SheetDetent>>,
     grabber_class: Prop<Option<SharedString>>,
     grabber_style: Prop<Style>,
+    grabber_content: Prop<Option<Slot>>,
     grabber_label: Prop<Option<SharedString>>,
     cx: Scope<SheetEvent>,
     motion: SheetMotion,
@@ -489,6 +522,7 @@ impl Detents {
             detent,
             grabber_class: props.grabber_class,
             grabber_style: props.grabber_style,
+            grabber_content: props.grabber_content,
             grabber_label: props.grabber_accessibility_label,
             cx,
             motion,
@@ -831,6 +865,7 @@ impl Detents {
                 _ => {}
             })
             .on_press(move || self.cycle())
+            .child(self.grabber_content.place(|content| content))
     }
 }
 

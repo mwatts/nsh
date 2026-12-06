@@ -22,6 +22,59 @@ The look and the content are the app's, and so is the convenience of showing a t
 own `toast(...)` on these, as the gallery does (`examples/gallery/toast.tsx`) and as GPUI Kit's notifications are
 built on `gpui-base`'s toasts.
 
+Place them as the device expects. With a pointer, toasts are cards in a bottom corner that come up from below and are
+swiped sideways. On a phone or tablet, show them as capsules across the width at the bottom of the safe area, just above
+the bottom toolbar (`placement="bottomCenter"`, the overlay at `bottom` with `safeArea().bottom` plus the toolbar's
+height): fully round ends, a light glass background with a soft shadow, the kind's icon and the title on the left and
+the action (an Undo) on the right. They rise in, the next one peeks behind the newest, and a swipe down dismisses one
+(`swipeDirection="down"`). The gallery and the
+demo on this page switch on `platform.desktop`.
+
+```tsx tabs
+import { Overlay, signal, Text, safeArea } from "nsh";
+import { Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
+
+const manager = new ToastManager();
+const shown = signal<ToastEntry[]>([]);
+const expanded = signal(false);
+const sync = () => shown.set(manager.visible(3));
+// Advance the lifecycle on a timer, paused while the stack is expanded.
+setInterval(() => {
+  if (manager.advance(expanded()).changed) sync();
+}, 50);
+
+export function toast(title: string) {
+  manager.push(crypto.randomUUID(), { title }, { timeout: 5000 });
+  sync();
+}
+
+export function Toaster() {
+  return (
+    <Overlay class="inset-x-0 bottom-0 items-center p-4" style={{ paddingBottom: safeArea().bottom + 16 }}>
+      <ToastStack placement="bottomCenter" class="w-80" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
+        const newest = shown().filter((t) => t.status !== "ending").at(-1);
+        if (newest) { manager.dismiss(newest.id); sync(); }
+      }}>
+        <Each of={shown()} key={(t: ToastEntry) => t.id}>
+          {(t) => (
+            <Toast
+              transitionStatus={t().status}
+              accessibilityLabel={(t().value as { title: string }).title}
+              onDismissRequest={() => { manager.dismiss(t().id); sync(); }}
+              class="rounded-xl bg-card px-4 py-3 shadow-lg transition-all duration-200"
+              startingClass="opacity-0 translate-y-4"
+              endingClass="opacity-0 scale-95"
+            >
+              <Text class="font-semibold text-card-foreground">{(t().value as { title: string }).title}</Text>
+            </Toast>
+          )}
+        </Each>
+      </ToastStack>
+    </Overlay>
+  );
+}
+```
+
 ```rust tabs
 use std::time::Duration;
 
@@ -86,51 +139,6 @@ fn toasts() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { Overlay, signal, Text, safeArea } from "nsh";
-import { Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
-
-const manager = new ToastManager();
-const shown = signal<ToastEntry[]>([]);
-const expanded = signal(false);
-const sync = () => shown.set(manager.visible(3));
-// Advance the lifecycle on a timer, paused while the stack is expanded.
-setInterval(() => {
-  if (manager.advance(expanded()).changed) sync();
-}, 50);
-
-export function toast(title: string) {
-  manager.push(crypto.randomUUID(), { title }, { timeout: 5000 });
-  sync();
-}
-
-export function Toaster() {
-  return (
-    <Overlay class="inset-x-0 bottom-0 items-center p-4" style={{ paddingBottom: safeArea().bottom + 16 }}>
-      <ToastStack placement="bottomCenter" class="w-80" onExpandedChange={(e) => expanded.set(e.expanded)} onCancel={() => {
-        const newest = shown().filter((t) => t.status !== "ending").at(-1);
-        if (newest) { manager.dismiss(newest.id); sync(); }
-      }}>
-        <Each of={shown()} key={(t: ToastEntry) => t.id}>
-          {(t) => (
-            <Toast
-              transitionStatus={t().status}
-              accessibilityLabel={(t().value as { title: string }).title}
-              onDismissRequest={() => { manager.dismiss(t().id); sync(); }}
-              class="rounded-xl bg-card px-4 py-3 shadow-lg transition-all duration-200"
-              startingClass="opacity-0 translate-y-4"
-              endingClass="opacity-0 scale-95"
-            >
-              <Text class="font-semibold text-card-foreground">{(t().value as { title: string }).title}</Text>
-            </Toast>
-          )}
-        </Each>
-      </ToastStack>
-    </Overlay>
-  );
-}
-```
-
 `Toast`, `ToastStack` and `ToastManager` come from [`nsh/base`](../modules/nsh-base.md). In Rust they are
 `nsh_base`'s `toast`, `toast_stack` and `ToastManager`.
 
@@ -178,7 +186,9 @@ from it (Tailwind's `starting:`, CSS's `@starting-style`); `endingClass` while `
 A finger or the mouse dragged toward `swipeDirection` (`"right"` by default; `null` turns swiping off) moves it, once
 the pointer has moved, so its buttons stay buttons; let go past `swipeThreshold` points (50) or flicked, it moves on
 out and asks to be dismissed (`onDismissRequest`), short of it, it goes back. The screen reader reads its
-`accessibilityLabel` as it shows.
+`accessibilityLabel` as it shows, once: a toast the app moves to another parent (rebuilds there, such as a stack drawn
+in the topmost modal while one is open) is not read again. A toast mounted in the same update that takes down a toast
+with the same label is that toast moved; any other toast is read, whatever its `transitionStatus`.
 
 ## Toast props
 

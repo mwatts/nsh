@@ -7,7 +7,30 @@ demo: el-popover
 
 # Popover
 
-弹出框把内容显示在触发元素旁边、其他一切之上：详情、一个小表单、一个取色器。按下触发元素会打开和关闭它；外部按压、Escape、Android 返回键和 VoiceOver 的退出手势会关闭它。它放在触发元素的某一侧，空间不够时换到另一侧，始终位于安全区之内，并在触发元素滚动时跟随它。它自己不绘制任何东西：弹出层和其中的内容都属于应用。
+弹出框把内容显示在触发元素旁边、其他一切之上：详情、一个小表单、一个取色器。按下触发元素会打开和关闭它；外部按压、Escape、Android 返回键和 VoiceOver 的退出手势会关闭它。它放在触发元素的某一侧，空间不够时换到另一侧，始终位于安全区之内、软键盘之上，并在触发元素滚动时跟随它。它自己不绘制任何东西：弹出层和其中的内容都属于应用。
+
+```tsx tabs
+import { Text, View } from "nsh";
+import { Popover } from "nsh/base";
+
+function Details() {
+  return (
+    <Popover
+      offset={6}
+      margin={8}
+      popupClass="w-60 gap-1 rounded-lg bg-white p-3 shadow-lg"
+      trigger={
+        <View class="rounded-md bg-gray-200 px-3 py-2">
+          <Text>Details</Text>
+        </View>
+      }
+    >
+      <Text class="font-semibold">Order #1024</Text>
+      <Text>Shipped yesterday, arriving Friday.</Text>
+    </Popover>
+  );
+}
+```
 
 ```rust tabs
 use nsh_base::{OpenChangeReason, PopoverEvent, popover};
@@ -37,29 +60,6 @@ fn details() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { Text, View } from "nsh";
-import { Popover } from "nsh/base";
-
-function Details() {
-  return (
-    <Popover
-      offset={6}
-      margin={8}
-      popupClass="w-60 gap-1 rounded-lg bg-white p-3 shadow-lg"
-      trigger={
-        <View class="rounded-md bg-gray-200 px-3 py-2">
-          <Text>Details</Text>
-        </View>
-      }
-    >
-      <Text class="font-semibold">Order #1024</Text>
-      <Text>Shipped yesterday, arriving Friday.</Text>
-    </Popover>
-  );
-}
-```
-
 `Popover` 来自 [`nsh/base`](../modules/nsh-base.md)。它的内容在每次打开时创建，所以其中的状态每次都从头开始。
 
 <a id="open-state"></a>
@@ -82,16 +82,7 @@ const open = signal(false);
 
 ## 键盘焦点
 
-弹出框打开时不移动键盘焦点。要让弹出框像一个小的非模态对话框那样接住焦点，就在 `onOpen` 中聚焦它的内容：`onOpen` 在内容渲染之后才触发，此时内容里的 ref 已经指向各自的视图。给这个视图加上 `focusable`（或一个按压处理函数），它才能持有焦点。焦点在弹出框内时，弹出框因 Escape 或被应用关闭，焦点会在桌面平台上于它开始离开时回到触发元素，离开途中按下的键归触发元素；外部按压则让焦点留在按压所在的位置；应用在关闭它的同一轮里对弹出框外的视图调用 `focus()` 也一样，焦点留在那里。
-
-```rust tabs
-let panel = element_ref();
-
-popover()
-    .on_open(move || panel.focus())
-    .trigger(text("Filters"))
-    .child(view().element_ref(&panel).focusable(true).child(filter_form()))
-```
+弹出框打开时不移动键盘焦点。要让弹出框像一个小的非模态对话框那样接住焦点，就在 `onOpen` 中聚焦它的内容：`onOpen` 在内容渲染之后才触发，此时内容里的 ref 已经指向各自的视图。给这个视图加上 `focusable`（或一个按压处理函数），它才能持有焦点。焦点在弹出框内时，弹出框因 Escape 或被应用关闭，焦点会在桌面平台上于它开始离开时回到触发元素，离开途中按下的键归触发元素（在 macOS 上由指针打开时，焦点回到弹出框打开之前的位置，因为那里的按压不会把焦点交给触发元素）；外部按压则让焦点留在按压所在的位置；应用在关闭它的同一轮里对弹出框外的视图调用 `focus()` 也一样，焦点留在那里。
 
 ```tsx tabs
 let panel!: ViewRef;
@@ -100,6 +91,15 @@ let panel!: ViewRef;
     <FilterForm />
   </View>
 </Popover>;
+```
+
+```rust tabs
+let panel = element_ref();
+
+popover()
+    .on_open(move || panel.focus())
+    .trigger(text("Filters"))
+    .child(view().element_ref(&panel).focusable(true).child(filter_form()))
 ```
 
 <a id="phones-and-desktops"></a>
@@ -150,7 +150,8 @@ let panel!: ViewRef;
 | `popupClass`、`popupStyle` | `popup_class`、`popup_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层（装着内容的盒子）的外观。 |
 | `popupStartingClass`、`popupStartingStyle` | `popup_starting_class`、`popup_starting_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层第一帧的外观，叠加在它自己的外观之上：它的过渡从这里开始。 |
 | `popupEndingClass`、`popupEndingStyle` | `popup_ending_class`、`popup_ending_style` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层关闭后的外观，叠加在它自己的外观之上：过渡播放期间它会保留。 |
-| `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 打开它的元素；它相对这个元素放置。弹出层打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
+| `anchor` | `.anchor(..)` | `ViewRef` | 无 | 同一个根视图中的外部锚点元素，用于替代 `trigger` 作为弹出层的定位参考。仅控制定位；触发元素既有的焦点恢复与外部点击规则保持不变。 |
+| `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 打开它的元素；未设 `anchor` 时相对这个元素放置。弹出层打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 内容。 |
 
 <a id="events"></a>

@@ -1,6 +1,6 @@
 ---
 title: 性能报告
-description: NSH 应用的实测数据：NSH 基线中的提交与帧开销，以及 gallery 在 Linux、macOS、Windows 和 iOS 上逐页的帧率、CPU 和内存，并附复现方法。
+description: NSH 应用的实测数据：NSH 基线中的提交与帧开销，与原生 AppKit 窗口对比的启动、内存和体积，macOS 与 Linux 的引擎基准，gallery 在 Linux、macOS、Windows 和 iOS 上逐页的帧率、CPU 和内存，以及它在 Android 上的帧、启动时间和内存，并附复现方法。
 order: 62.5
 group: tools
 ---
@@ -8,6 +8,7 @@ group: tools
 # 性能报告
 
 NSH 应用的实测开销。NSH 如何保持高速、如何测量你自己的应用，见[性能](./performance.md)。
+NSH 与其他 GUI 框架（Slint、Qt、Flutter、Tauri 及各 Rust GUI 框架）用同一个应用、在真实输入下的对比，见 [GUI Bench](https://huacnlee.github.io/gui-bench/)。
 
 ## 基线
 
@@ -22,6 +23,123 @@ NSH 应用的实测开销。NSH 如何保持高速、如何测量你自己的应
 | 滚动照片列表，Android 模拟器（arm64，release） | 重新绑定一行 ~0.3–0.4 ms（JS ~60 µs） |
 | 引擎启动（release） | ~75–155 µs；全局 API（`fetch`、`URL` 等）在首次使用前没有任何开销，首次使用后 ~90 µs |
 | 热重载 | 从保存文件到新版本运行 ~120 ms；应用更新 0.2–0.5 ms |
+
+## 和原生窗口比：启动、内存与 CPU
+
+这一节看 NSH 应用和直接用 AppKit 写的窗口差多少。测量机器是 Mac mini（Apple M6，12 核，32 GB，屏幕锁定），NSH 0.8.1：
+`v0.8.1` 标签里的 `examples/counter` 用 `nsh build --release` 构建，由发布版的预编译运行时加载。对照组是只用 Swift 和 AppKit 写的计数器窗口。
+
+*窗口上屏*指从启动进程到它的第一个窗口出现在屏幕上，文件已在磁盘缓存里。*Footprint* 是 macOS 记在进程名下的内存，也就是活动监视器里显示的数字。
+
+<div class="data-table">
+
+| 指标 | NSH 计数器，完整运行时 | NSH 计数器，只含 `js` 和 `svg` 的运行时 | AppKit 窗口（对照） |
+|---|---|---|---|
+| 窗口上屏 | 146–165 ms | — | 132–139 ms |
+| 可执行文件新副本的第一次启动 | 0.63–0.91 s | — | 0.34–0.68 s |
+| 空闲时 Footprint | 26.4–26.5 MB | — | 18.7–18.8 MB |
+| 空闲时常驻内存（RSS） | 108 MB | — | 80 MB |
+| 空闲时 CPU | 0% | — | 0% |
+| 可执行文件（strip 后） | 43.7 MB | — | 0.06 MB |
+
+</div>
+
+每项启动六次；每个进程的第一次启动（NSH 772 ms，AppKit 624 ms）要从磁盘读文件，不计入。*新副本的第一次启动*在三次启动前各把可执行文件复制成一个新文件，让 macOS 把它当新文件校验。只含 `js` 和 `svg` 的运行时没有为 0.8.1 重新构建；在 MacBook Air（Apple M3）上用 2026-12-01 的 nightly 时，它 178–217 ms 上屏、占 22–23 MB、大小 25.4 MB，当时完整运行时是 180–193 ms、23–24 MB、54.6 MB。
+
+- **启动**：NSH 应用比 AppKit 窗口晚 10–30 ms 上屏。约 100 ms 花在 AppKit 自己身上：`NSApplication`、菜单和窗口。
+  NSH 自己的工作约占 5 ms：执行应用字节码约 0.5 ms，无界面下首次 commit 约 1 ms，其余是文字排版和创建视图。
+- **新副本的第一次启动**：新的可执行文件第一次运行时（比如刚下载后），macOS 要校验它。文件越大，这一步越久。
+- **内存**：0.8.1 空闲时 NSH 应用比 AppKit 窗口多约 8 MB（MacBook Air 上 2026-12-01 的 nightly 是 4–5 MB）。
+- **CPU**：应用空闲时不画帧，也不运行 JS。
+- **体积**：完整运行时带上了所有模块，供不打包直接运行的应用使用。`nsh package` 只编译应用用到的模块，打包后的应用更小，见 [macOS 的应用体积](#应用体积-1)。
+
+## 引擎基准：macOS 与 Linux
+
+`examples/bench` 里的同一组基准，在两台机器上用 release 构建运行：
+
+- **macOS**：Mac mini（Apple M6，12 核，32 GB），用 NSH 0.8.1 重测（发布版 `nsh` 及其预编译运行时、`v0.8.1` 的示例），每项跑三次。测量时屏幕锁定，显示刷新约 39–46 Hz。
+- **Linux**：台式机（Intel Core Ultra 7 270K Plus，24 线程，Hyprland、Wayland），4K 显示器，60 Hz。无界面一列用 NSH 0.8.1
+  重测（发布版 `nsh` 和 `v0.8.1` 的示例），每项跑三次。
+
+### 无界面
+
+`nsh test --trace` 不开窗口，测的是引擎、响应式图和布局，这部分代码各平台共用。一次 *commit* 提交一轮 JS 的改动；一个 *mount item* 是发给平台视图的一项改动。
+
+<div class="data-table">
+
+| 基准 | 测什么 | macOS | Linux |
+|---|---|---|---|
+| 计数器（`examples/counter`） | 首次 commit | 0.07 ms（50 个 mount item） | 0.12–0.13 ms |
+| | 点击一次 | 0.04–0.10 ms | 0.02–0.07 ms |
+| `RichEditor`，1,000 段 | 首次 commit | 2.1–2.4 ms（1,658 个 mount item） | 4.2–5.6 ms |
+| | 编辑一次，整轮 | 0.15–0.31 ms | 0.09–0.13 ms |
+| `RichEditorNodeViews`，300 个行内节点视图 | 编辑一次，整轮 | 1.0–2.1 ms（305 个 mount item） | 1.2–1.4 ms |
+| `RichEditorLongDocument`，5,000 行 | 首次 commit | 9.1–9.3 ms | 19.1–21.4 ms |
+| `MarkdownDefinitions`，40 KB 文档 | 首次 commit | 25.9–27.1 ms | 53.8–57.9 ms |
+| | 替换一次 | 0.69–1.8 ms | 0.40–0.67 ms |
+| `TextViewStream` | 首次 commit | 7.2 ms | 17.1–17.6 ms |
+| | 流入一段 | 0.19–0.95 ms | 0.19–0.29 ms |
+| `link-hints`，2,000 个链接（21,008 个节点） | 首次 commit | 43.2–44.4 ms | 84.9–86.2 ms |
+| | 更新一次 | 0.02–0.03 ms | 0.05–0.11 ms |
+| `Inputs`，10,000 项的 `Select` | 在搜索框输入一个字符 | 0.30–0.64 ms | 0.54–0.94 ms |
+| `data-table`，100,000 行 × 20 列 | 首次 commit | 2.9–3.1 ms | 8.8–9.1 ms |
+| | 滚动一步 | 0.09–0.12 ms | 0.13–0.21 ms |
+
+</div>
+
+`MarkdownDefinitions` 的替换现在只读改动附近的块和文档里的定义（[#3833](https://github.com/longbridge/nsh/pull/3833)）。macOS 上从 6.7–8.5 ms 降到 0.55–1.4 ms；连续六次替换里第一次是 5.0–5.8 ms（之前 26–32 ms）。两列都来自 0.8.1，已包含这项改动；macOS 上 0.8.1 的第一次替换是 4.3–4.4 ms，其余五次 0.69–1.8 ms。
+
+`RichEditor` 编辑一次现在只遍历改动到的顶层块，在行内节点视图前面编辑也会保留这些视图、不再重建（[#3826](https://github.com/longbridge/nsh/pull/3826)）。与 `c1e362b` 在同一台机器上对比，取连续八次编辑的后四次：`RichEditor` 每轮从 0.71–0.92 ms 降到 0.39–0.65 ms；`RichEditorNodeViews` 从 2,105 个 mount item、每轮 1.8–2.5 ms 降到 305 个、1.3–2.4 ms（单看 commit 从 1.3–1.9 ms 降到 0.69–1.1 ms）。首次 commit 方面，`RichEditor` 从 4.6–4.7 ms 降到 2.5–3.9 ms，`RichEditorLongDocument` 从 17.1–17.6 ms 降到 11.8–12.0 ms。两列都来自 0.8.1，已包含这项改动。
+
+Linux 机器上的首次 commit 慢 70–210%。两边跑的是同一份代码，差别来自这台 x86_64 的单核速度低于 Apple silicon。点击、编辑、更新这类单步操作，两台机器互有快慢，差距在三倍以内。
+
+与此前的 macOS 一列（同一台 Mac mini 上 2026-12-01 的 nightly 和那一周的 `main` 构建）相比，0.8.1 大多数行更快或持平。有三行变慢：`link-hints` 的首次 commit（40.0 → 43.2–44.4 ms）、`MarkdownDefinitions` 替换一次（0.55–1.4 → 0.69–1.8 ms）和 `TextViewStream` 流入一段（0.16–0.29 → 0.19–0.95 ms）。流入一段取 40 段的 p5–p95：最初几段要 1.9–2.4 ms，二十段以后稳定在约 0.2 ms。单步取八次里的后四次（计数器、`RichEditor`、`RichEditorNodeViews`、`link-hints`）、六次替换里的后五次、两次按键，以及全部滚动步和流入段的 p5–p95。计数器的点击和 `link-hints` 的更新只取 commit，其余单步取整轮耗时。
+
+### 真实窗口
+
+`examples/bench/jank/jank.py` 会打开真实窗口，跑动画、滚动，并读取每一帧。每项跑三次：
+
+<div class="data-table">
+
+| 场景 | macOS | Linux |
+|---|---|---|
+| 动画，帧 p95 / 最大 | 0.17 / 0.24 ms | 1.54 / 1.89 ms |
+| 滚动 10,000 行的 `List`，帧 p95 / 最大 | 1.26 / 2.44 ms | 2.11 / 2.83 ms |
+| 从测试开始到首屏 | 580 ms（568–1,322 ms） | 559 ms |
+
+</div>
+
+macOS 上显示刷新为 39–46 Hz（屏幕锁定），两个场景都没有超过一次刷新的帧。三次启动里第一次 1,322 ms，是刚解压的宿主第一次运行；表中取中位数。*从测试开始到首屏*包括启动测试宿主和打包应用，不是用户感受到的启动时间。用户看到的启动时间见上一节。
+
+在真实窗口里滚动 `examples/bench/data-table`（`nsh test --target macos --fps`、`--target linux`），100,000 行、20 列：
+
+<div class="data-table">
+
+| 指标 | macOS | Linux |
+|---|---|---|
+| 帧 p95 | 2.7–4.4 ms（第一秒 6.4–7.3 ms） | 2.0–2.6 ms |
+| 超过 8.3 ms 的帧 | 三次里有一次在第一秒内出现 1 帧 | 没有 |
+| CPU | 17–24% | 13–18% |
+| 每个滚轮事件的 commit 数 | 2（2026-12-01 的 nightly，未重测） | 2 |
+
+</div>
+
+macOS 上在主线程外绘制的文字，现在复用同尺寸的 surface，不再给每个回收的单元格新建一个（[#3829](https://github.com/longbridge/nsh/pull/3829)）。用这项改动之前的 nightly，帧 p95 是 5.8–6.5 ms，CPU 40–50%。macOS 一列是 0.8.1 在锁屏下每秒 24–34 帧的数据；显示刷新更快时帧数更多，CPU 也会更高。
+
+在 macOS 上来回滚动两分钟（2026-12-01 的 nightly）：前 45 秒进程从 65 MB 涨到约 90 MB，这是字形、文字和图层缓存在填充；之后 75 秒只再涨 1.7 MB。用 0.8.1 时，测试滚动的 11 秒里进程从 65 MB 涨到 128 MB，最后 4 秒基本不变。JS 堆始终是 0.6 MB，表格始终保持 1,014 个节点。
+
+复现：
+
+```sh
+echo 'for (let i = 0; i < 8; i++) await app.press("+1");' | nsh test examples/counter/App.tsx --trace
+echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditor.tsx --trace
+echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditorNodeViews.tsx --trace
+nsh test examples/bench/RichEditorLongDocument.tsx --trace
+echo 'await app.wait(100); for (let i = 0; i < 6; i++) await app.press("id:replace"); await app.wait(100);' | nsh test examples/bench/MarkdownDefinitions.tsx --trace
+nsh test examples/bench/data-table/scroll.test.tsx --trace
+nsh test examples/bench/data-table/scroll.test.tsx --target macos --fps -v
+python3 examples/bench/jank/jank.py
+```
 
 ## Linux（GTK 4）
 
@@ -222,9 +340,10 @@ TSX 运行器包含 QuickJS 运行时、原生模块和渲染器；应用自己�
 
 ## macOS（AppKit）
 
-测量环境：MacBook Pro（Apple M3，24 GB）的内置 120 Hz ProMotion 显示屏，release 构建，gallery 运行在 1200 × 800 的窗口里，
-所有读数都由 `examples/gallery/tools/perf.py` 自动采集（`nsh test --target macos --fps`，每秒一行；CPU 指整个进程，以单核的百分比计，
-GPU 是它占用 GPU 的比例）。阶段是主线程每帧的开销：*tick*（display link 上的原生动画）和 *canvas*（重放绘制）。
+测量环境：NSH 0.8.1（发布版 `nsh` 及其预编译运行时、`v0.8.1` 的 gallery），Mac mini（Apple M6，12 核，32 GB），屏幕锁定，显示刷新约 52 Hz。
+gallery 运行在 1200 × 800 的窗口里，所有读数都由 `examples/gallery/tools/perf.py` 自动采集（`nsh test --target macos --fps`，每秒一行；CPU 指整个进程，
+以单核的百分比计，GPU 是它占用 GPU 的比例）。阶段是主线程每帧的开销：*tick*（display link 上的原生动画）和 *canvas*（重放绘制）。
+这一节此前的数字来自 MacBook Pro（Apple M3）的内置 120 Hz ProMotion 显示屏和旧版 gallery；在 52 Hz 下，FPS 一列反映的是锁屏显示的刷新率，不是 NSH 能画多快。
 
 ### 动画演示
 
@@ -232,77 +351,126 @@ GPU 是它占用 GPU 的比例）。阶段是主线程每帧的开销：*tick*�
 
 | 演示 | FPS | 帧 p95 | CPU | GPU |
 |---|---|---|---|---|
-| Stocks：22 条实时走势线、分时图、盘口、逐笔成交 | 120 | 2.7–3.7 ms | 33–36% | 18–22% |
-| Canvas：仪表盘、时钟、点阵 | 119–120 | 0.6–0.7 ms | 4–7% | 0% |
-| Animations：三个原生循环、弹簧、序列 | 119–120 | 0.3–1.6 ms | 5–8% | 0% |
+| Stocks：22 条实时走势线、分时图、盘口、逐笔成交 | 36–38 | 15.0–15.7 ms | 57–60% | 0% |
+| Canvas：仪表盘、时钟、点阵 | 51 | 12.2 ms | 6% | 0% |
+| Animations：三个原生循环、弹簧、序列 | 51 | 0.7–1.3 ms | 6–7% | 0% |
 
 </div>
 
-Stocks 上一帧的主线程时间约 1.6 ms 用于 tick，其中约 0.45 ms 重放 canvas 中的动画部分；每个 canvas 的其余部分由 Core Animation
-在自己的线程上绘制。
+Stocks 比以前慢。在 MacBook Pro 上它每秒画满 120 帧，帧 p95 2.7–3.7 ms，CPU 33–36%；这里显示每秒 52 次刷新，它只画 36–38 帧，主线程每帧在 tick 上花 8.0–8.7 ms（其中 2.5 ms 在重放 canvas），GPU 一列为 0%。gallery 的第一页显示同类实时数据，读数相同（每秒 31–33 帧，帧 p95 14.9–15.8 ms，CPU 53–54%）。原因是 0.8.1 还是这台机器锁屏，目前还不知道，需要在 MacBook Pro 上重测。
 
 ### 每个页面
 
-gallery 的每个页面，打开时以及测试滚动它时，同样在 1200 × 800 的窗口里。与 Linux 一样，*FPS* 是有东西在动时的速率（每个相邻绘制帧间隔的中位数一帧）；
-达到显示器的 120 时，动画或滚动的每一帧都在上一帧之后的下一次刷新到来。*超过一次刷新*是耗时超过一次刷新（8.3 ms）的帧所占的比例。
-静止的页面不绘制帧，CPU 为 2–5%。图片的 GIF 和 WebP 由 Core Animation 播放，视频由 AVFoundation 播放，按各自的帧率。
+`v0.8.1` gallery 的每个页面，打开时和测试滚动它时，同样在 1200 × 800 的窗口里。和 Linux 一样，*FPS* 是有东西在动时的帧率（以相邻帧间隔的中位数换算）；在这台显示器的 52 Hz 下，滚动的每一帧都紧接上一次刷新。*超过一次刷新*是耗时超过 8.3 ms 的帧所占比例。没有东西在动的页面不画帧，CPU 1–2%，表中不列。有三个页面没有测到：测试分不清 Command 页的入口和页面里同名的控件（`label:Command` 匹配到两个视图），又在 Keyboard 页停住，所以 Keyboard 和 Standard APIs 没有读数。DataTable 页滚动时没有画出测试能读到的帧（滚动了 404 秒，CPU 25–41%），也不列。
 
 <div class="data-table">
 
 | 页面 | 帧的来源 | FPS | 帧 p95 | 超过一次刷新 | CPU |
 |---|---|---|---|---|---|
-| Stocks | 实时数据、原生循环 | 120 | 3.2 ms | 0% | 35% |
-| Stocks，滚动中 | 实时数据、滚动 | 120 | 3.5 ms | 0% | 36% |
-| AI Chat，滚动中 | 滚动 | 120 | 2.4 ms | 1% | 5% |
-| Photos，滚动中 | 滚动 | 120 | 1.4 ms | 0% | 10% |
-| Lists，滚动中 | 滚动 | 120 | 1.6 ms | 0% | 8% |
-| Scrolling，滚动中 | 滚动 | 120 | 2.7 ms | 0% | 6% |
-| Navigation，滚动中 | 滚动 | 120 | 0.2 ms | 0% | 4% |
-| Form，滚动中 | 滚动 | 120 | 0.6 ms | 0% | 5% |
-| Resizable，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 4% |
-| Dock，滚动中 | 滚动 | 120 | 0.3 ms | 1% | 5% |
-| Gestures | 弹簧、脉动的圆环 | 120 | 0.4 ms | 0% | 4% |
-| Physics，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 4% |
-| Animations | 原生循环 | 120 | 0.3 ms | 0% | 5% |
-| Canvas，滚动中 | 滚动、原生循环 | 120 | 1.2 ms | 0% | 7% |
-| Styles，滚动中 | 滚动、摆动的变换 | 120 | 1.0 ms | 0% | 6% |
-| Tailwind | `animate-*` 工具类 | 120 | 0.5 ms | 0% | 4% |
-| Text，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 5% |
-| Text View，滚动中 | 滚动 | 120 | 0.7 ms | 0% | 5% |
-| Images，滚动中 | 滚动 | 120 | 0.4 ms | 0% | 5% |
-| Components，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 5% |
-| Overlays，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 4% |
-| Menus，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 5% |
-| Controls | 过渡 | 120 | 0.3 ms | 0% | 4% |
-| Web and video，滚动中 | 滚动 | 120 | 0.2 ms | 0% | 6% |
-| System | `requestAnimationFrame`、定时器 | 120 | 0.2 ms | 0% | 3% |
-| Standard APIs，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 5% |
-| Storage，滚动中 | 滚动 | 120 | 0.3 ms | 0% | 5% |
+| Home | 静止时也在动 | 31 | 14.9 ms | 0% | 53% |
+| Home，滚动 | 滚动 | 33 | 14.9 ms | 0% | 54% |
+| Text，滚动 | 滚动 | 52 | 0.8 ms | 0% | 4% |
+| Image，滚动 | 滚动 | 53 | 0.4 ms | 0% | 5% |
+| Scroll，滚动 | 滚动 | 52 | 0.7 ms | 1% | 6% |
+| List，滚动 | 滚动 | 52 | 5.4 ms | 1% | 7% |
+| Canvas | 静止时也在动 | 51 | 12.2 ms | 0% | 6% |
+| Canvas，滚动 | 滚动 | 52 | 0.8 ms | 0% | 6% |
+| Shader | 静止时也在动 | 52 | 0.6 ms | 0% | 12% |
+| Shader，滚动 | 滚动 | 52 | 0.8 ms | 0% | 13% |
+| WebView，滚动 | 滚动 | 52 | 0.6 ms | 1% | 4% |
+| Video，滚动 | 滚动 | 52 | 0.3 ms | 0% | 5% |
+| Accordion，滚动 | 滚动 | 53 | 0.2 ms | 0% | 4% |
+| Avatar，滚动 | 滚动 | 53 | 0.2 ms | 0% | 4% |
+| Button，滚动 | 滚动 | 53 | 0.3 ms | 0% | 4% |
+| Carousel | 静止时也在动 | 52 | 0.3 ms | 1% | 2% |
+| Carousel，滚动 | 滚动 | 54 | 0.3 ms | 0% | 3% |
+| Checkbox，滚动 | 滚动 | 53 | 0.2 ms | 1% | 4% |
+| Collapsible，滚动 | 滚动 | 53 | 0.2 ms | 0% | 3% |
+| ColorPicker，滚动 | 滚动 | 52 | 2.5 ms | 1% | 4% |
+| Combobox，滚动 | 滚动 | 52 | 2.4 ms | 1% | 4% |
+| DatePicker，滚动 | 滚动 | 52 | 2.0 ms | 2% | 5% |
+| DiffView，滚动 | 滚动 | 52 | 0.2 ms | 0% | 5% |
+| Dock，滚动 | 滚动 | 52 | 0.3 ms | 1% | 5% |
+| Editor，滚动 | 滚动 | 52 | 0.3 ms | 1% | 5% |
+| EmojiPicker，滚动 | 滚动 | 53 | 0.6 ms | 0% | 4% |
+| HoverCard，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| Input，滚动 | 滚动 | 51 | 3.1 ms | 0% | 7% |
+| Link，滚动 | 滚动 | 52 | 0.4 ms | 0% | 4% |
+| Menu，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| NavStack，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| NumberInput，滚动 | 滚动 | 52 | 3.2 ms | 0% | 5% |
+| OtpInput，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| Pagination，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| Plot | 静止时也在动 | 52 | 0.2 ms | 0% | 4% |
+| Plot，滚动 | 滚动 | 52 | 0.5 ms | 0% | 6% |
+| Popover，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| Progress | 静止时也在动 | 52 | 0.2 ms | 0% | 3% |
+| Progress，滚动 | 滚动 | 52 | 0.4 ms | 0% | 4% |
+| Radio，滚动 | 滚动 | 53 | 0.2 ms | 0% | 4% |
+| Resizable，滚动 | 滚动 | 53 | 0.2 ms | 0% | 4% |
+| RichEditor，滚动 | 滚动 | 52 | 0.2 ms | 0% | 3% |
+| Select，滚动 | 滚动 | 52 | 0.2 ms | 1% | 4% |
+| Sheet，滚动 | 滚动 | 52 | 0.2 ms | 0% | 3% |
+| Slider，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| SplitView，滚动 | 滚动 | 52 | 0.2 ms | 0% | 3% |
+| Switch，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| Tabs，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| Terminal，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| TextView，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| Toast，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| Toggle，滚动 | 滚动 | 52 | 0.4 ms | 0% | 5% |
+| Toolbar，滚动 | 滚动 | 52 | 1.4 ms | 0% | 4% |
+| Tooltip，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| Tree，滚动 | 滚动 | 52 | 0.4 ms | 0% | 5% |
+| Stocks | 静止时也在动 | 38 | 15.0 ms | 0% | 57% |
+| Stocks，滚动 | 滚动 | 37 | 15.7 ms | 0% | 60% |
+| AI Chat，滚动 | 滚动 | 52 | 12.0 ms | 0% | 5% |
+| Photos，滚动 | 滚动 | 52 | 3.8 ms | 0% | 5% |
+| Block editor，滚动 | 滚动 | 52 | 0.3 ms | 0% | 5% |
+| Styles | 静止时也在动 | 52 | 0.3 ms | 0% | 3% |
+| Styles，滚动 | 滚动 | 52 | 1.0 ms | 0% | 6% |
+| Tailwind | 静止时也在动 | 52 | 0.3 ms | 0% | 4% |
+| Tailwind，滚动 | 滚动 | 52 | 0.5 ms | 0% | 5% |
+| Patterns，滚动 | 滚动 | 53 | 0.3 ms | 0% | 4% |
+| Animations | 静止时也在动 | 51 | 0.7 ms | 0% | 6% |
+| Animations，滚动 | 滚动 | 52 | 1.3 ms | 0% | 7% |
+| Gestures | 静止时也在动 | 52 | 0.2 ms | 0% | 2% |
+| Gestures，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| Physics，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| Collapsing header，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| System | 静止时也在动 | 52 | 0.2 ms | 0% | 4% |
+| System，滚动 | 滚动 | 52 | 0.3 ms | 0% | 4% |
+| Storage，滚动 | 滚动 | 52 | 0.9 ms | 1% | 4% |
+| Updater，滚动 | 滚动 | 52 | 0.2 ms | 0% | 3% |
+| Notifications，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| Sound，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| URL scheme，滚动 | 滚动 | 52 | 0.2 ms | 0% | 4% |
+| Windows，滚动 | 滚动 | 52 | 0.2 ms | 0% | 3% |
+| Tray，滚动 | 滚动 | 52 | 0.1 ms | 0% | 3% |
+| Global shortcut，滚动 | 滚动 | 52 | 0.1 ms | 0% | 3% |
 
 </div>
 
 ### 内存
 
-启动 3 秒后的静止内存（release 运行器）。*占用（footprint）*是 macOS 计入这个进程的内存（活动监视器显示的值）；*常驻内存*还包含系统共享库的页面：
+启动 3 秒后的静止内存（release 运行时）。*占用（footprint）*是 macOS 计入这个进程的内存（活动监视器显示的值）；*常驻内存*还包含系统共享库的页面。TSX 计数器和 AppKit 窗口在 Mac mini 上用 0.8.1 重测，Rust 应用没有重测：
 
 <div class="data-table">
 
 | 应用 | 窗口 | 占用 | 常驻内存（RSS） |
 |---|---|---|---|
-| Rust 应用（`nsh init --template rust`） | 1200 × 800 | ~19 MB | ~86 MB |
-| TSX 计数器（`examples/counter`） | 1200 × 800 | ~20 MB | ~89 MB |
-| 只有一个 label 的 AppKit 窗口，作为参照 | 480 × 640 | ~17 MB | ~80 MB |
+| Rust 应用（`nsh init --template rust`），0.8.1 之前 | 1200 × 800 | ~19 MB | ~86 MB |
+| TSX 计数器（`examples/counter`） | 应用自己的窗口 | ~26.5 MB | ~108 MB |
+| 只有一个 label 的 AppKit 窗口，作为参照 | 480 × 640 | ~18.8 MB | ~80 MB |
 
 </div>
 
-浏览 gallery 的过程中，进程在 Canvas 页之前占用 84–230 MB，从 Text View 页起约 350–360 MB，增长的是它有意保留的缓存（解码后的图片，
-上限 128 MB；Text View 页的文档）以及首次使用时加载的框架（网页视图用的 WebKit）；Canvas 页的栅格在三个 canvas 都可见时最多约
-310 MB，离开页面即释放。
+这次浏览分两个进程跑完（第二个从 Command 页之后接着测）。第一个进程在第一页占用 155–270 MB，Text 到 Combobox 各页 190–370 MB；第二个进程 DataTable 到 Tree 各页 200–285 MB，Stocks 页 345–400 MB，之后各页 285–365 MB。增长的是它有意保留的缓存（解码后的图片，上限 128 MB；文档）以及首次使用时加载的框架（网页视图用的 WebKit）。
 
 ### 应用体积
 
 用 `nsh init` 的每种模板生成的 hello world 应用，由 `nsh package --target macos` 为 Apple 芯片（arm64）构建，与 Linux 一样以链接时优化构建并去除符号；以及上面两个应用为 Apple 芯片发布的版本。
-可执行文件是 `.app` 里的运行器；zip 是压缩后的 `.app`（`ditto -c -k`）：
+可执行文件是 `.app` 里的运行器；zip 是压缩后的 `.app`（`ditto -c -k`）。这些体积没有用 0.8.1 重测：
 
 <div class="data-table">
 
@@ -432,7 +600,7 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 
 ## iOS（UIKit）
 
-测量环境：iOS 模拟器（iPhone 18 Pro Max，运行在上面那台 MacBook Pro 上），release 构建，与上面相同的浏览流程（`perf.py --target ios`：
+以下数字测于 0.8.1 之前，尚未用 0.8.1 重测。测量环境：iOS 模拟器（iPhone 18 Pro Max，运行在上面那台 MacBook Pro 上），release 构建，与上面相同的浏览流程（`perf.py --target ios`：
 `nsh test --target ios --fps`，以 UIKit 收到的手指触摸操作）。模拟器以 60 Hz 呈现；在配有 ProMotion 屏幕的 iPhone 上，NSH 的 display link
 以屏幕的 120 Hz 运行（`nsh package` 构建的应用和开发宿主通过 `CADisableMinimumFrameDurationOnPhone` 请求它）。阶段是 *tick*（原生动画）、
 *drain*（应用引擎的批次）和 *scroll*（跟随滚动视图的工作：列表、吸顶单元格、绑定的值）。
@@ -486,6 +654,107 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 Stocks 每秒提交 20 次（每 50 ms 一次行情），每次在引擎线程上耗时 JS 1.5 ms、core 1.4 ms（p95 为 2.2 和 2.0 ms），
 引擎线程的忙碌占比为 4–6%。
 
+## Android（原生 View）
+
+测量设备是 Pixel 10 Pro（Android 17，1080 × 2410）。屏幕最高 120 Hz，画面变化少时系统会降到 60 Hz。gallery 取自
+2026-12-02 的 main（a43442ad3），由 `nsh package --target android` 打成 arm64 的 release 包。Android 上没有
+`nsh test --fps`，所以由 `examples/gallery/tools/android_perf.py` 通过 `adb` 操作 gallery，读取 Android 自己记录的数据：
+帧来自 `dumpsys gfxinfo`，启动时间来自 `am start -W`，内存来自 `dumpsys meminfo`。
+
+### 启动时间、内存和体积
+
+<div class="data-table">
+
+| 项目 | 数值 |
+|---|---|
+| 冷启动到第一帧（`am start -W`，14 次） | 99–114 ms，中位数 103 ms |
+| 刚启动时停在首页的内存（PSS，3 次） | 247–251 MB |
+| 逛完所有页面回到首页的内存（PSS） | 474 MB |
+| APK | 22.3 MB |
+| `libnsh.so`（运行时、QuickJS 和原生模块） | 解压后 45.1 MB，APK 内 20.7 MB |
+
+</div>
+
+刚启动时的 247–251 MB 里，图形内存占 155–159 MB，包括窗口的缓冲区和已绘制内容的 GPU 纹理。其余是 native 堆 51 MB、
+代码 23 MB、Java 堆 10 MB。
+
+### 逐页测量
+
+工具对首页上的每个页面依次做四件事：点开后测 1.5 s（push 动画和最初几帧），静置 3 s，在 2 s 内快速滑动三次，最后返回（1.5 s）。
+每个阶段从 `gfxinfo` 读三个数：
+
+- *卡顿*：Android 判定为迟到的帧所占比例。
+- *丢失 vsync*：错过了 vsync 的帧数。
+- *p90*：帧耗时的第 90 百分位，单位 ms。
+
+表中是同一构建两轮测量的范围。短横表示这个阶段没有画帧：NSH 只在画面有变化时才绘制。
+
+<div class="data-table">
+
+| 页面 | 打开 | 静置 | 滑动 | 返回 |
+|---|---|---|---|---|
+| Styles | 61–80% / 7–10 / 150–450 ms | — | 4–5% / 13–14 / 11–12 ms | 6% / 0 / 9–20 ms |
+| Carousel | 10–15% / 6–7 / 31–32 ms | 3% / 0 / 13–14 ms | 0.3% / 0 / 10 ms | 8–11% / 0–2 / 19–34 ms |
+| Toolbar | 9–10% / 4–5 / 28–31 ms | — | 0.2–0.4% / 0 / 9 ms | 2% / 0 / 9–12 ms |
+| TextView | 6–9% / 3 / 22–26 ms | — | 0.3% / 0 / 8–9 ms | 6–7% / 0 / 11–14 ms |
+| DiffView | 7% / 1 / 26–31 ms | — | — | 3–6% / 0 / 5–6 ms |
+| Editor | 3–7% / 1–2 / 19–30 ms | — | 0% / 0 / 7–8 ms | 6–7% / 0 / 12–16 ms |
+| Animations | 1–2% / 2–3 / 10 ms | 0% / 0 / 10 ms | 6–8% / 7–10 / 25–26 ms | 2–6% / 0 / 15–17 ms |
+| Shader | 0.6–2% / 0–2 / 14–16 ms | 1% / 0 / 15 ms | 2–3% / 1–2 / 15–16 ms | 7% / 0–1 / 17–20 ms |
+| Stocks | 0.5–1% / 0 / 11 ms | 0.5–1% / 0–2 / 13 ms | 0.2% / 0 / 11 ms | 5% / 1 / 13 ms |
+| Canvas | 0.5–2% / 0–2 / 13 ms | 0% / 0 / 9 ms | 0–0.2% / 0–1 / 11 ms | 0–4% / 0 / 11 ms |
+| DataTable | 2–5% / 1–2 / 14–16 ms | 1–10% / 0 / 13–15 ms | 0.3–0.8% / 0 / 10–12 ms | 5% / 0 / 10–15 ms |
+| Photos | 2–3% / 0–1 / 14–22 ms | — | 0–0.3% / 0 / 7–8 ms | 3–8% / 0 / 10–17 ms |
+| Physics | 2–11% / 0–1 / 15–32 ms | — | — | 6% / 0 / 5–6 ms |
+| Collapsing header | 3–13% / 0 / 17–30 ms | — | 0% / 0 / 7 ms | 2–6% / 0 / 7–17 ms |
+| ColorPicker | 2–6% / 1 / 12–28 ms | — | 0.2–0.6% / 0–2 / 9 ms | 2–7% / 0 / 7–11 ms |
+| Scroll | 3% / 1 / 15–31 ms | — | 0–0.5% / 0 / 9 ms | 6% / 0 / 12–14 ms |
+| WebView | 4–5% / 1 / 17–30 ms | 0% / 0 / 8–11 ms | — | 6–7% / 0 / 6–16 ms |
+
+</div>
+
+Physics 和 Collapsing header 打开时各有一次读到 11% 和 13% 的卡顿，另一轮和后来补测的三次都是 2–3%。
+
+其余 53 个页面在两轮中都没有超出下面的范围：
+
+<div class="data-table">
+
+| 阶段 | 卡顿 | 丢失 vsync | p90 |
+|---|---|---|---|
+| 打开 | ≤ 5% | ≤ 2 | ≤ 21 ms |
+| 静置 | ≤ 1% | ≤ 1 | ≤ 12 ms |
+| 滑动 | ≤ 1.2% | 0 | ≤ 10 ms |
+| 返回 | ≤ 15% | ≤ 1 | ≤ 22 ms |
+
+</div>
+
+静置一行没有算 System：它的定时器 3 s 里只画 3–4 帧，其中 2 帧迟到。
+
+多数页面返回时有 5–7% 的卡顿，来自 pop 动画最开始的几帧。Video 返回时最高，为 13–15%。"Keyboard" 和 "Standard APIs"
+不在手机的首页上。
+
+和 2026-11-27（c3978afe4）相比，变化的页面如下：
+
+<div class="data-table">
+
+| 页面 | 阶段 | 2026-11-27 | 2026-12-02 | 期间的修复 |
+|---|---|---|---|---|
+| Shader | 打开 | 52% / 44 / 53 ms | 0.6–2% / 0–2 / 14–16 ms | 只渲染看得见的 shader 视图（#3472），回读帧按整行复制（#3471） |
+| Shader | 静置 | 55% / 87 / 38 ms | 1% / 0 / 15 ms | |
+| Shader | 滑动 | 79% / 64 / 42 ms | 2–3% / 1–2 / 15–16 ms | |
+| Styles | 打开 | 100% / 7 / 1050 ms | 61–80% / 7–10 / 150–450 ms | 减少离屏图层（#3482、#3489、#3597） |
+| Styles | 滑动 | 85% / 24 / 117 ms | 4–5% / 13–14 / 11–12 ms | |
+| Styles | 返回 | 67% / 0 / 900 ms | 6% / 0 / 9–20 ms | |
+| Animations | 滑动 | 12% / 44 / 42 ms | 6–8% / 7–10 / 25–26 ms | 看不见的视图保持动画外观（#3508） |
+
+</div>
+
+除去多次测量之间的波动，没有页面比 2026-11-27 慢。Carousel 打开时的卡顿在 2026-11-27 读到 10%，现在是 10–15%。
+在同一台手机上把 2026-11-27 的 APK 和现在的 APK 交替安装、各测三次，两者读数相同（卡顿 13–15%，丢失 vsync 4–6，
+p90 27–31 ms）。
+
+Styles 打开仍是最慢的阶段，最慢的一帧要 320–500 ms。这一帧里 UI 线程不到 20 ms，渲染线程约 160 ms。
+
 ## 测量应用
 
 用同样的方式测量一个应用，在 `--target linux`、`macos`、`windows` 或 `ios` 上带上 `--fps` 和 `-v` 运行它的测试或步骤：
@@ -494,5 +763,15 @@ Stocks 每秒提交 20 次（每 50 ms 一次行情），每次在引擎线程�
 cargo build --release -p nsh-cli
 python3 examples/gallery/tools/perf.py --target macos --only Stocks,Canvas   # gallery，逐页测量
 echo 'await app.wait(5000)' | nsh -v test App.tsx --target linux --fps        # 任意应用
+```
+
+在 Android 上，安装 release APK，连上设备后运行 `android_perf.py`：
+
+```sh
+nsh package examples/gallery --target android --abi arm64-v8a -o out
+adb install -r out/Gallery.apk
+python3 examples/gallery/tools/android_perf.py --startup 7 --memory --out main.json   # 所有页面
+python3 examples/gallery/tools/android_perf.py --only Styles,Carousel --out new.json
+python3 examples/gallery/tools/android_perf.py --report main.json new.json            # 对比两次测量
 ```
 

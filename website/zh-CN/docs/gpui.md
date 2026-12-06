@@ -1,6 +1,6 @@
 ---
 title: GPUI
-description: 用 AppView 把 Rust 和 TSX 编写的 NSH 应用嵌入 GPUI 或 GPUI Kit 应用，在 macOS、Windows 和 Linux 上由 GPUI 绘制，在 GPUI 开发宿主中试用 TSX 应用，以及 GPUI 后端的不同之处。
+description: 用 AppView 把 TSX 和 Rust 编写的 NSH 应用嵌入 GPUI 或 GPUI Kit 应用，在 macOS、Windows 和 Linux 上由 GPUI 绘制，在 GPUI 开发宿主中试用 TSX 应用，以及 GPUI 后端的不同之处。
 order: 15.5
 group: platforms
 ---
@@ -13,8 +13,9 @@ Windows 和 Linux 上表现一致。它是嵌入 GPUI 和 GPUI Kit 应用的后�
 [Windows](./windows.md)（Win32）和 [Linux](./linux.md)（GTK）。核心、响应式图、渲染器、Taffy 布局以及原生模块与其他所有平台完全相同，因此同一个应用可以在所有
 平台上运行。`os()`（TSX 中的 `platform.os`）是它所运行的操作系统（macOS、Windows 或 Linux），并会应用 TSX 的 `desktop={{…}}` 属性。
 
-[macOS](./macos.md)（AppKit）、[Windows](./windows.md)（Win32）和 [Linux](./linux.md)（GTK）后端的元素和模块它都具备；
-GPUI 用自己方式绘制的地方，见[差异](#差异)。
+这个后端覆盖 NSH 内容在 GPUI 应用里所需的部分：绘制、布局、文字、输入、焦点、无障碍，以及 NSH 用自己的视图构建的组件。应用和窗口层面的功能
+（菜单、Dock、通知、打包、窗口装饰）由嵌入 NSH 的 GPUI 应用负责，这个后端不逐项对齐 [macOS](./macos.md)、[Windows](./windows.md) 和
+[Linux](./linux.md) 后端的功能。它们具备的功能在这里可能不起作用；GPUI 绘制或行为不同的地方，见[差异](#差异)。
 
 ## 工作方式
 
@@ -99,13 +100,20 @@ gpui_platform::application().run(|cx| {
 ```
 
 `Root::tokens` 为根组件设置[主题](./rust.md#主题)（`nsh_base::Theme::from_json(json)?.into_tokens()`，这里也重新导出了
-`Theme`），`Root::app_id` 设置保存其数据所用的 id。`nsh build` 写出的 TSX bundle 也加载到同一种视图中：
+`Theme`），`Root::app_id` 设置保存其数据所用的 id。要加载 `nsh build` 生成的、使用普通 JS 根视图（`mount(App)`）的
+TSX bundle，请从 NSH 项目目录运行宿主，并在窗口的构建闭包中创建内嵌视图：
 
 ```rust
-use nsh_platform_gpui::{App, Bundle};
+use gpui::AppContext;
+use nsh_platform_gpui::{App, AppOptions, AppView, Bundle};
 
-let code = std::fs::read_to_string("app/bundle.js").expect("bundle");
-view.load(App::Js(Bundle::source(code)));
+let options = AppOptions {
+    inline_root: true,
+    ..AppOptions::default()
+};
+let view = cx.new(|cx| AppView::new(options, window, cx));
+let code = std::fs::read_to_string(".nsh/out/bundle.js").expect("bundle");
+view.read(cx).load(App::Js(Bundle::source(code)));
 ```
 
 像其他视图一样把这个 entity 放进元素树（GPUI Kit 的 `Root`、一个面板、一个停靠区）。`AppView::load` 替换正在运行的内容；
@@ -113,19 +121,27 @@ view.load(App::Js(Bundle::source(code)));
 `AssetBase::Http`）。字节码 bundle（`bundle.nshc`）用 `unsafe { Bundle::bytecode(bytes) }`（或同样是 unsafe 的
 `Bundle::read_trusted(path)`）加载：QuickJS 字节码是受信任的输入，只应从你自己应用的文件中加载。
 
-- `open_app_window(source, options, cx)` 在运行中的 GPUI 应用里打开一个带 `AppView` 的窗口，并带上应用 nsh.json
-  中 `window` 的设置。设置了 `"defaultVisible": false` 时，它在 macOS 和 Windows 上以隐藏状态打开，等应用显示它时才显示
-  （[主窗口](../modules/nsh-desktop.md#主窗口)）；在 Linux 上 GPUI 打开窗口时就会显示它。
+将 `AppOptions::inline_root` 设为 `true`，可在视图内绘制普通 JS 根视图，参见 `examples/embed-gpui`。该选项默认为
+`false`，此时普通根视图会在隐式的第一个窗口中显示。应用看到的桌面平台不变，显式声明的 `<Window>` 或通过 `Window.open`
+打开的窗口仍是独立的 GPUI 窗口。无论视图是否接管宿主窗口（`AppView::own_window`），内嵌渲染都有效；`own_window` 可以在
+`load` 之前或之后调用。`open_app_window` 和 `run_app` 会忽略 `inline_root`。
+
+- `open_app_window(source, options, cx)` 在运行中的 GPUI 应用里打开一个带 `AppView` 的宿主窗口，并在第一帧之前应用
+  nsh.json 中 `window` 的设置。普通 JS 根视图会在隐式的第一个窗口中显示（[应用宿主与第一个窗口](../modules/nsh-desktop.md#应用宿主与第一个窗口)）。
+  GPUI 的宿主窗口仍然沿用旧的主窗口模型，不是 v2 的隐藏宿主。在 Linux 上，空白的宿主窗口会先于应用窗口显示。
+  旧的 `"defaultVisible"` 键会被忽略并给出警告。该后端待平台验证。
 - `run_app(source, options)` 启动 GPUI，在一个窗口中运行一个应用直到窗口关闭（开发宿主就是这样做的）。
 - `AppView::register_component(name, factory)` 在加载前注册你自己的原生组件（[原生组件](./native-components.md)）。
 - `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小：`CacheOptions { location, images }`，`CacheLocation::System`（默认）、`Dir(path)` 或 `Off`，`CachePolicy::Default`（256 MiB）、`MaxSize(ByteSize::mib(n))` 或 `Off`。
 - `AppView::host()` 是视图与它运行的应用之间的通道（[`host`](../modules/nsh.md#host)），一个可在任意线程使用的 `HostChannel`：加载前用 `set_params(map)` 给应用启动参数（`host.params`），用 `send(name, data)` 发送事件（`host.on`），用 `handle(name, |call| …)` 回答应用的 `host.call(name, data)` 并接收它的 `host.post`（`call.resolve(json)`、`call.reject(message)`，可以立即回答，也可以稍后在任意线程回答）。处理函数在引擎线程运行：把调用交给你的 GPUI entity（例如通过一个由 `cx.spawn` 任务读取的 channel），在那里回答。macOS、Windows 和 Linux 的 `AppView` 也有同样的 `host()`。它的 `handle_open_url(|request| …)` 在系统之前看到应用打开的 URL（[`openUrl`](../modules/nsh.md#openurl)）：你的应用自己处理了这个 URL 时调用 `request.handled()`，调用 `request.decline()`（或直接丢弃 request）则由系统用 GPUI 的 `open_url` 打开。
 - `AppOptions::limits`（或 `AppView::set_limits`，作用于之后加载的应用）设置 VM 限制：JS 堆、栈、时间预算和节点配额（[沙箱与能力](./sandbox-and-capabilities.md)）。嵌入的应用默认是 `Limits::default()`（256 MB 堆）；开发宿主把应用作为独立应用运行，使用 `Limits::standalone()`。
 - `AppOptions::transparent` 让视图透明：它不绘制窗口背景，`open_app_window` / `run_app` 打开透明窗口，应用没有绘制的地方显示窗口后面的内容（桌面小部件、浮层）。默认为 false。
-- `AppView::connect_dev_server(url, cx)`（feature `dev`）从 `nsh dev` 加载应用，边改边重新加载，错误浮层显示在视图上；`AppView::on_error` 照样收到应用的错误。
+- `AppView::connect_dev_server(url, cx)`（feature `dev`）从 `nsh dev` 加载应用，边改边重新加载，错误浮层显示在视图上；`AppView::on_error` 照样收到应用的错误。应用的日志（`console.*`、未捕获的异常、运行时警告）经 `log` crate 发到 `nsh dev` 的终端：你的应用有自己的 logger，要在它的 `log` 里调用 `nsh_platform_gpui::dev::forward(record)`，并放行 `Info`（它的 `enabled` 和 `log::set_max_level`），否则 `console.log` 到不了它。你的应用用自己的 target 打的警告和错误也会显示在这个终端里。
 - `AppView::on_app_error(|error| …)` 接收应用的错误：`error.kind`（应用加载失败、未捕获的异常、VM 已停止），`error.is_fatal()` 表示该应用不会再执行任何 JS，`error.message`、`error.stack`，以及 `error.package`（它来自的签名包的 id 和 build 号）。`AppView::on_error` 以文本形式收到同样的错误。
 - `AppView::set_locale(locale, cx)` 和 `AppView::set_font_scale(scale, cx)` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
 - `AppView::set_theme_overrides(Some(json), cx)` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。用 `set_theme` / `set_theme_json` 给了整套主题时，覆盖压在那套主题的 token 之上，两者改动其一时另一个保持不变。
+- `AppView::content_height()` 返回逻辑根节点中参与正常布局的子视图的底边位置，单位为表面逻辑点；没有已布局的流内内容时返回 `None`。浮层、模态窗口以及固定或绝对定位的根子视图不计入高度。在 Rust 宿主中监听视图的 GPUI 通知后重新读取：每次提交会一起更新缓存高度和视图，然后才通知观察者。如果应用由你维护，也可以直接用应用根视图的 `.on_layout(..)` 获取它的布局尺寸。它报告当前布局，不进行固有尺寸计算：相对视口的高度和 flex 增长仍取决于宿主提供的视口。
+- 设置宿主主题或主题覆盖时，未指定颜色的文字继承 `foreground` token。
 - `AppView::run_package(&package)` 运行来自 `verify_package` 或 `load_package` 的[签名包](./signed-packages.md)；你的应用判定它健康之后，用 `accept_package` 记录它。
 - `set_ui_sets(sets)` 设置每个引擎提供的 UI 套件：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，由
   `#[native_module]` 生成；[用 Rust 开发](./rust.md)），也用来提供你的应用自己的套件：应用通过

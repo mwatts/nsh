@@ -5,14 +5,14 @@
 //! about (an alert dialog's message), read after the name.
 
 use nsh_base::{button, dialog};
-use nsh_core::{Size, element::Root, prelude::*};
+use nsh_core::{Size, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 fn start<C: Component<Props = ()>>() -> Headless {
     let config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     let mut app = Headless::start(config).unwrap();
     app.first_render().unwrap();
@@ -255,4 +255,46 @@ fn a_page_sheet_opens_at_its_default_detent_else_its_smallest() {
     );
     assert_eq!(screen.sheet_detent("role:dialog[Full screen]"), Ok(None));
     assert_eq!(screen.sheet_grabber("role:dialog[Opens large]"), Ok(false));
+}
+
+/// A panel the page keeps open closes on Escape (its overlay's
+/// `on_cancel`); a dialog opened above it closes first.
+#[component]
+fn DialogOverPanel() -> impl IntoElement {
+    let open = signal(false);
+    let log = signal(String::new());
+    view()
+        .child(
+            overlay()
+                .w(px(0.0))
+                .h(px(0.0))
+                .on_cancel(move || log.set("overlay cancel".into())),
+        )
+        .child(
+            button()
+                .test_id("open")
+                .child(text("Open"))
+                .on_press(move || open.set(true)),
+        )
+        .child(text(move || log.get()))
+        .child(when(open, move || {
+            dialog()
+                .on_cancel(move || {
+                    log.set("dialog cancel".into());
+                    open.set(false);
+                })
+                .child(text("Dialog"))
+        }))
+}
+
+#[test]
+fn escape_closes_a_dialog_before_the_overlay_under_it() {
+    let mut app = start::<DialogOverPanel>();
+    app.press("id:open").unwrap();
+    assert!(app.screen().shows("Dialog"));
+    app.press_key("escape").unwrap();
+    assert!(app.screen().shows("dialog cancel"));
+    assert!(!app.screen().shows("Dialog"), "closed");
+    app.press_key("escape").unwrap();
+    assert!(app.screen().shows("overlay cancel"));
 }

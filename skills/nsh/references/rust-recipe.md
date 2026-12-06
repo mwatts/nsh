@@ -18,7 +18,7 @@ What to notice:
   calling one in a binding tracks it. Listeners read with `get_untracked`: they react to an event, not to a signal.
 - `task_detail` gets an `id`, not a `Task`, and reads the task through a closure: it follows the store, and shows
   nothing wrong once the task is gone.
-- `task_row` keeps no state, because `virtual_list` makes a cell once and gives it other rows as it recycles: all it
+- `task_row` keeps no state, because `list` makes a cell once and gives it other rows as it recycles: all it
   shows is bound to `at.index()`, and `task_at` answers `None` for a row past the end. `.keys` gives the rows their
   identities, since rows are removed from the middle.
 - The draft is a signal of the page that renders it: transient view state stays out of the store. The input is
@@ -63,7 +63,7 @@ workspace = true
 [dependencies]
 env_logger.workspace = true
 nsh-core.workspace = true
-nsh-base.workspace = true
+nsh-base = { workspace = true, features = ["rich-editor"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux.workspace = true
@@ -126,7 +126,7 @@ mod shell;
 mod store;
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{element::desktop::window as app_window, prelude::*};
 
 /// The app's UI set (`nsh.json` `"rust"`).
 #[native_module("tasks/native")]
@@ -134,13 +134,20 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// The app's root: the whole surface, on the theme's background.
+/// The app's root: the whole surface, on the theme's background. On the
+/// desktops it renders in the window it declares; off them the root's view is
+/// the app's screen, as a phone's window is the app.
 #[component]
 pub fn App() -> impl IntoElement {
-    view()
-        .flex_1()
-        .bg(move || theme().background)
-        .child(shell::shell())
+    let content = || {
+        view()
+            .flex_1()
+            .bg(move || theme().background)
+            .child(shell::shell())
+    };
+    // One declaration everywhere: off the desktops `window()` shows its
+    // content in the app's one surface.
+    app_window().id("main").content(content)
 }
 ```
 
@@ -375,13 +382,13 @@ pub(crate) use task_list::task_list;
 
 use nsh_base::{button, input, nav_page, theme};
 use nsh_core::{
-    element::{Position, Screen},
+    element::{NavPage, Position},
     prelude::*,
 };
 
 use crate::{components::header, nav, store};
 
-pub(crate) fn task_list() -> Screen {
+pub(crate) fn task_list() -> NavPage {
     // Transient view state belongs to the page that renders it.
     let draft = signal(String::new());
     let submit = move || {
@@ -427,7 +434,7 @@ pub(crate) fn task_list() -> Screen {
                     ),
             )
             .child(
-                virtual_list(store::task_count, task_row)
+                list(store::task_count, task_row)
                     .keys(store::task_ids)
                     .estimated_item_size(px(48.0))
                     .flex_1(),
@@ -471,11 +478,11 @@ fn task_row(at: Position) -> impl IntoElement {
 //! cannot be undone.
 
 use nsh_base::{alert_dialog, button, nav_page, switch, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::{element::NavPage, prelude::*};
 
 use crate::{components::header, nav, store};
 
-pub(crate) fn task_detail(id: u32) -> Screen {
+pub(crate) fn task_detail(id: u32) -> NavPage {
     // A closure, so the task is read where it is used and follows the store.
     let task = move || store::task_by_id(id);
     nav_page().title("Task").header(header("Task")).child(
@@ -488,6 +495,13 @@ pub(crate) fn task_detail(id: u32) -> Screen {
                 text(move || task().map(|task| task.title).unwrap_or_default())
                     .text_lg()
                     .text_color(move || theme().foreground),
+            )
+            // Made by name: the web build loads its code when the page opens.
+            .child(
+                ComponentElement::<nsh_base::rich_editor::view::RichEditor>::by_name(
+                    Default::default(),
+                )
+                .flex_1(),
             )
             .child(
                 switch()

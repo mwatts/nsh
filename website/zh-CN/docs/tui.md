@@ -1,6 +1,6 @@
 ---
 title: TUI
-description: "在终端里运行 Rust 和 TSX 编写的 NSH 应用：Cell 布局、键盘与鼠标输入、终端的颜色、组件和弹出层在字符网格上的样子、在应用代码中识别终端、测试，以及在 ratatui 应用中嵌入 AppView。"
+description: "在终端里运行 TSX 和 Rust 编写的 NSH 应用：Cell 布局、键盘与鼠标输入、终端的颜色、组件和弹出层在字符网格上的样子、在应用代码中识别终端、测试，以及在 ratatui 应用中嵌入 AppView。"
 order: 16.5
 group: platforms
 ---
@@ -65,7 +65,7 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 
 每个控件都能用键盘到达。Tab 和 Shift+Tab 按文档顺序访问可按下和可编辑的视图，与桌面一致；方向键移到该方向上最近的控件，
 需要时滚动过去。键盘滚动到视野内的控件会在滚动视图中居中。对话框或 Sheet 带着遮罩打开时，Tab 只在它里面移动，关闭后焦点
-回到打开前的控件。Tab 总是移到下一个控件：在 `DataTable` 里它离开表格，列之间用方向键移动。点击会把焦点交给所点的控件
+回到打开前的控件。在 `DataTable` 里，Tab 和方向键在单元格之间移动，与桌面一致；按 Escape 交出键盘后，Tab 移到下一个控件。点击会把焦点交给所点的控件
 或包着它的控件，Tab 从那里继续。
 
 | 按键 | 作用 |
@@ -91,6 +91,7 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 **原始按键事件。** 与桌面一致，获得焦点的自定义视图也能直接听到按键：`onKeyDown` / `onKeyUp`（Rust 视图的
 `on_key_down` / `on_key_up`）收到 `KeyEvent`，其中 `key` 是终端报告的逻辑按键（`a`、`A`、`ArrowLeft`、`Enter`），
 并带有终端报告的 `modifiers` 和 `repeat`。`code` 始终为空：终端不报告硬件按键身份，宿主也绝不根据按键输入的字符推断。
+`timestamp` 是宿主读到按键的时间，与触摸使用同一时钟：终端不随输入发送时间，因此宿主读到之前的延迟仍包含在内。
 `defaultPrevented` 是捕获规则（`capture_keys`）的决定，与应用 keymap 使用同一套规范快捷键匹配；被捕获的按键会被标记，
 不执行终端的默认行为，但监听者仍能听到。应用自己的快捷键保持优先，文本框和 Minibuffer 保留自己的按键。dialog（`Modal`）是
 键盘边界；sheet 是同一窗口内的浮层，其中的按键跟随声明它的视图，门户（overlay）同理，与桌面一致。
@@ -183,11 +184,11 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 | 组件 | 在终端中 |
 |---|---|
 | `Checkbox` | `[✓]`、`[ ]` 或 `[–]`，后接标签 |
-| `Radio` | `(●)` 或 `( )`，后接标签 |
+| `Radio` | `[●]` 或 `[ ]`，后接标签 |
 | `Switch` | 开为 `[✓]`，关为 `[ ]`，与复选框相同 |
 | `Slider` | 一行 `─`，到当前值为止用 `━` 填充，每个滑块一个 `●` |
 | `Progress` | 指示色的粗线 `━`，其后为线条色的细线 `─` |
-| `Select`、`Combobox`、`DatePicker` | 当前值（`Select` 未选中时是 `placeholder`，或应用的 `trigger`），色带右端是 `▾`，它后面留一个空白 Cell，与文字前的一格对称，有值可清除时它前面是 `×`；标识为 muted 色，聚焦或打开时为强调色；列表在它下方展开。应用自己的 `trigger` 在色带末尾留出三个 Cell 给标识（带 `×` 时六个） |
+| `Select`、`Combobox`、`DatePicker` | 当前值（`Select` 未选中时是 `placeholder`，或应用的 `trigger`），色带右端是 `▾`，它后面留一个空白 Cell，与文字前的一格对称，有值可清除时它前面是 `×`；标识为 muted 色，聚焦或打开时为强调色；列表在它下方展开。`Select` 的触发框与 select 同宽，给 select 设的宽会到达应用的色带；应用自己的 `trigger` 在色带末尾留出三个 Cell 给标识（带 `×` 时六个） |
 | `Tabs` | 标签页排成一行，选中的为粗体 |
 | `Calendar`、`DatePicker` | 像 `cal` 的月历：日期数字按列右对齐，今天为粗体，选中的日期显示为色带；选择月份和年份的视图在月历宽度内居中 |
 | `OtpInput` | 各格排成一行，终端光标位于下一个数字所在格的中间；空格显示暗淡的 `·`，遮盖的数字显示 `●`；有边框、无填充的格是一个线框（`┌───┐`），数字居中，下一个格的边线为强调色 |
@@ -215,33 +216,19 @@ Escape 关闭状态行上的 toast，它自己的按钮和超时也会关闭它�
 以及指针在槽上时变为强调色。自己做这样的标识时，用一个可按的 `View`，宽三个 Cell、高一个 Cell（默认尺寸下为 24 × 16 points），字形居中。`NumberInput` 设了 `controlsRight` 时，
 在终端里把步进器并排放，减号在前（` −  + `）。
 
-**媒体元素在布局中保留自己的空间。** 大于图标尺寸的 `Image`、`Video`、`WebView` 或着色器视图保留它的盒子，周围的文本和控件
-停在设计安排的位置；终端显示文字和线条，所以这个盒子是空白的 Cell。图标尺寸（48 × 48 points 及以下）的图片、视频、Web
-视图、着色器和画布把空间让给周围的内容。有 surface 时，图片角色、背景为某种颜色的视图（色块）显示这种颜色。
+**图片显示自己的画面。** 大于图标尺寸的 `Image` 在它的盒子里绘制图片，按 `objectFit` 和 `objectPosition` 适配，并用 `tintColor`
+着色。在 kitty 和 Ghostty 中，图片通过 kitty 图形协议以终端自己的像素显示；其他终端在 256 色及以上时用半块字符（`▀`）显示，每个
+Cell 两个像素，在 tmux 里也一样。任何尺寸的图片都会显示：小的 SVG、logo 或头像照片占据其盒子取整后的 Cell，加载完成前保持透明的图片（如头像）也照常加载。PNG、JPEG、GIF、WebP 和 SVG 文件、资源、远程 URL 以及 `data:` / `blob:` 来源与其他平台一样加载，
+`onLoad`、`onError` 等加载事件照常触发，`Image.getSize` 和 `Image.prefetch` 也会返回结果。动图显示第一帧。只有 16 色或无色时，
+盒子里以暗色显示方括号中的图片标签（如 `[Green mountains]`，没有标签时为 `[Image]`）。
+
+**其他媒体元素在布局中保留自己的空间。** 大于图标尺寸的 `Video`、`WebView` 或着色器视图保留它的盒子，周围的文本和控件停在设计
+安排的位置；这个盒子是空白的 Cell。图标尺寸（48 × 48 points 及以下）的视频、Web 视图、着色器和画布把空间让给周围的内容。
+有 surface 时，图片角色、背景为某种颜色的视图（色块）显示这种颜色。
 
 ## 为终端布局
 
 大多数应用无需改动：桌面行为适用，上面的布局规则会把桌面设计适配到字符网格上。需要为终端单独布局时，用 idiom 判断：
-
-```rust tabs
-use nsh_core::{platform::Idiom, prelude::*};
-
-#[component]
-pub fn Shell() -> impl IntoElement {
-    // 终端使用一列紧凑布局；窗口使用侧边栏。
-    view()
-        .flex_1()
-        .child(if idiom() == Idiom::Terminal { compact_layout() } else { sidebar_layout() })
-}
-
-fn compact_layout() -> AnyElement {
-    view().flex_1().flex_col().into_element()
-}
-
-fn sidebar_layout() -> AnyElement {
-    view().flex_1().flex_row().into_element()
-}
-```
 
 ```tsx tabs
 import { View, platform } from "nsh";
@@ -264,6 +251,26 @@ function SidebarLayout() {
 }
 ```
 
+```rust tabs
+use nsh_core::{platform::Idiom, prelude::*};
+
+#[component]
+pub fn Shell() -> impl IntoElement {
+    // 终端使用一列紧凑布局；窗口使用侧边栏。
+    view()
+        .flex_1()
+        .child(if idiom() == Idiom::Terminal { compact_layout() } else { sidebar_layout() })
+}
+
+fn compact_layout() -> AnyElement {
+    view().flex_1().flex_col().into_element()
+}
+
+fn sidebar_layout() -> AnyElement {
+    view().flex_1().flex_row().into_element()
+}
+```
+
 在终端中 `platform.desktop` 为 `true`，而 `platform.idiom === "desktop"` 匹配窗口和桌面浏览器，所以用 idiom 判断指针和宽窗口的
 代码会让终端走自己的分支。应用为 `nsh/desktop` 自己绘制的窗口装饰（自定义标题栏）在终端里是应用的内容；对
 `platform.idiom === "terminal"` 省略它即可。环境报告减少动态效果：导航和布局过渡直接进入最终状态，应用自己的动画照写法运行。
@@ -279,6 +286,18 @@ nsh test --target tui
 `open(entry, { width, height })` 以 point 设置视口（默认 390 × 844），向上取整为完整 Cell。`app.screenshot("cells.json")`
 以 UTF-8 JSON 返回屏幕内容，每个 Cell 一项，包含字符、颜色和修饰符，测试可以逐字节比较渲染结果
 （[测试](./testing-and-trace.md#在真实平台上运行)）。
+
+## 打包
+
+```sh
+nsh package my-app --target tui
+```
+
+为当前机器的系统和处理器生成终端应用：`.nsh/out/<Name>/` 中有可执行文件（应用名的小写，Windows 上为 `<name>.exe`），
+旁边的 `nsh/` 中有 bundle、资源和 `app.json`；同样内容的 `<Name>.tar.gz` 用于分发。可执行文件就是终端宿主：带 Rust
+crate 的应用（`nsh.json` `"rust"` 或 `"root"`）得到自己的宿主，与这些 crate 一起以优化模式构建，和 `nsh run --target tui`
+运行的一样；TSX 应用使用预构建的宿主。它运行旁边的 bundle（通过符号链接运行，比如放在 `~/.local/bin`，也能找到），
+命令行参数留给应用；`nsh.json` 的 `tui.pointsPerCell` 和 `"dataDir"` 生效。要分发到哪些系统和处理器，就在对应机器上各打一次包。
 
 ## 运行 bundle
 

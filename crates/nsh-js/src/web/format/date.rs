@@ -6,7 +6,7 @@
 
 use super::{
     Part,
-    locale::{Dates, Field, english_names},
+    locale::{Dates, Field, Locale, english_names},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,33 @@ pub(crate) enum Zone {
     Utc,
     /// Minutes east of UTC.
     Offset(i32),
+    /// A zone the app ships (nsh.json `timeZones`), by its index in the
+    /// VM's `Zones`.
+    Named(u16),
+}
+
+/// How `timeZoneName` writes a zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZoneName {
+    Short,
+    Long,
+    ShortOffset,
+    LongOffset,
+    ShortGeneric,
+    LongGeneric,
+}
+
+impl ZoneName {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ZoneName::Short => "short",
+            ZoneName::Long => "long",
+            ZoneName::ShortOffset => "shortOffset",
+            ZoneName::LongOffset => "longOffset",
+            ZoneName::ShortGeneric => "shortGeneric",
+            ZoneName::LongGeneric => "longGeneric",
+        }
+    }
 }
 
 /// Resolved options: the fields to write.
@@ -66,11 +93,12 @@ pub(crate) struct Format {
     pub(crate) hour: Option<Num>,
     pub(crate) minute: Option<Num>,
     pub(crate) second: Option<Num>,
-    /// Digits of the second's fraction (0–3).
+    /// Digits of the second's fraction (0–3), after the language's decimal
+    /// separator.
     pub(crate) fraction: u8,
     /// `None`: the locale's.
     pub(crate) hour_cycle: Option<HourCycle>,
-    pub(crate) zone_name: bool,
+    pub(crate) zone_name: Option<ZoneName>,
 }
 
 impl Format {
@@ -135,36 +163,75 @@ fn num(n: impl Into<i64>, style: Num) -> String {
     }
 }
 
-/// The name of a zone's offset (`UTC`, `GMT+8`, `GMT-5:30`).
-fn zone_name(zone: Zone, offset: i32) -> String {
-    if zone == Zone::Utc {
-        return "UTC".to_owned();
-    }
+/// A zone's offset as browsers write it: `GMT+8` / `GMT-5:30`, and with
+/// `long` the zero-padded `GMT+08:00`.
+fn gmt_name(offset: i32, long: bool) -> String {
     if offset == 0 {
         return "GMT".to_owned();
     }
     let sign = if offset < 0 { '-' } else { '+' };
     let (h, m) = (offset.abs() / 60, offset.abs() % 60);
-    if m == 0 {
+    if long {
+        format!("GMT{sign}{h:02}:{m:02}")
+    } else if m == 0 {
         format!("GMT{sign}{h}")
     } else {
         format!("GMT{sign}{h}:{m:02}")
     }
 }
 
+/// The name `style` writes a zone by: the abbreviation (`EST`) or long name
+/// (`Eastern Standard Time`) the locale writes where it has one, else the
+/// offset (`GMT+5:30`, `GMT+05:30`).
+fn zone_name(
+    zone: Zone,
+    offset: i32,
+    abbr: Option<&str>,
+    long: Option<&str>,
+    style: ZoneName,
+) -> String {
+    if zone == Zone::Utc {
+        return "UTC".to_owned();
+    }
+    match style {
+        ZoneName::Short | ZoneName::ShortGeneric | ZoneName::LongGeneric => abbr
+            .filter(|a| !a.is_empty())
+            .map_or_else(|| gmt_name(offset, false), str::to_owned),
+        ZoneName::Long => long
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| gmt_name(offset, true), str::to_owned),
+        ZoneName::ShortOffset => gmt_name(offset, false),
+        ZoneName::LongOffset => gmt_name(offset, true),
+    }
+}
+
 /// The parts of the time `ms` (milliseconds since the epoch), written
-/// `offset` minutes east of UTC (the zone's offset at that time).
-pub(crate) fn format(ms: f64, offset: i32, zone: Zone, f: &Format, dates: &Dates) -> Vec<Part> {
+/// `offset` minutes east of UTC (the zone's offset at that time), the zone
+/// named by `abbr` where it has one (a named zone's: `EST`) and by `long`
+/// where the data has that (`Eastern Standard Time`). A second's fraction
+/// follows the language's decimal separator, and the digits are the
+/// language's.
+pub(crate) fn format(
+    ms: f64,
+    offset: i32,
+    zone: Zone,
+    abbr: Option<&str>,
+    long: Option<&str>,
+    f: &Format,
+    locale: &Locale,
+) -> Vec<Part> {
+    let (dates, numbers) = (&locale.dates, &locale.numbers);
     let c = civil(ms + f64::from(offset) * 60_000.0);
     let mut parts = Vec::new();
     let date = date_parts(&c, f, dates);
-    let time = time_parts(&c, f, dates, zone, offset);
+    let time = time_parts(&c, f, locale, zone, offset, abbr, long);
     let has_date = !date.is_empty();
     parts.extend(date);
     if has_date && !time.is_empty() {
         literal(&mut parts, &dates.date_time_sep);
     }
     parts.extend(time);
+    numbers.write_digits(&mut parts);
     parts
 }
 
@@ -296,7 +363,16 @@ fn date_parts(c: &Civil, f: &Format, dates: &Dates) -> Vec<Part> {
     parts
 }
 
-fn time_parts(c: &Civil, f: &Format, dates: &Dates, zone: Zone, offset: i32) -> Vec<Part> {
+fn time_parts(
+    c: &Civil,
+    f: &Format,
+    locale: &Locale,
+    zone: Zone,
+    offset: i32,
+    abbr: Option<&str>,
+    long: Option<&str>,
+) -> Vec<Part> {
+    let (dates, numbers) = (&locale.dates, &locale.numbers);
     let mut parts = Vec::new();
     let cycle = f.cycle(dates);
     let twelve = matches!(cycle, HourCycle::H11 | HourCycle::H12);
@@ -342,7 +418,7 @@ fn time_parts(c: &Civil, f: &Format, dates: &Dates, zone: Zone, offset: i32) -> 
     }
     if f.fraction > 0 {
         if !clock.is_empty() {
-            literal(&mut clock, ".");
+            literal(&mut clock, &numbers.decimal);
         }
         let digits = format!("{:03}", c.millisecond);
         field(
@@ -352,8 +428,12 @@ fn time_parts(c: &Civil, f: &Format, dates: &Dates, zone: Zone, offset: i32) -> 
         );
     }
     if clock.is_empty() {
-        if f.zone_name {
-            field(&mut parts, "timeZoneName", zone_name(zone, offset));
+        if let Some(style) = f.zone_name {
+            field(
+                &mut parts,
+                "timeZoneName",
+                zone_name(zone, offset, abbr, long, style),
+            );
         }
         return parts;
     }
@@ -381,9 +461,13 @@ fn time_parts(c: &Civil, f: &Format, dates: &Dates, zone: Zone, offset: i32) -> 
             literal(&mut parts, &dates.hour_suffix);
         }
     }
-    if f.zone_name {
+    if let Some(style) = f.zone_name {
         literal(&mut parts, " ");
-        field(&mut parts, "timeZoneName", zone_name(zone, offset));
+        field(
+            &mut parts,
+            "timeZoneName",
+            zone_name(zone, offset, abbr, long, style),
+        );
     }
     parts
 }
@@ -398,7 +482,7 @@ mod tests {
 
     fn fmt(tag: &str, f: Format) -> String {
         let locale = resolve(&[tag.to_owned()], "en-US");
-        format(T, 0, Zone::Utc, &f, &locale.dates)
+        format(T, 0, Zone::Utc, None, None, &f, &locale)
             .into_iter()
             .map(|p| p.value)
             .collect()
@@ -414,7 +498,7 @@ mod tests {
         second: None,
         fraction: 0,
         hour_cycle: None,
-        zone_name: false,
+        zone_name: None,
     };
 
     const TIME: Format = Format {
@@ -427,7 +511,7 @@ mod tests {
         second: Some(Num::Numeric),
         fraction: 0,
         hour_cycle: None,
-        zone_name: false,
+        zone_name: None,
     };
 
     #[test]
@@ -509,6 +593,152 @@ mod tests {
     }
 
     #[test]
+    fn dates_with_names_in_more_languages() {
+        let long = Format {
+            month: Some(Month::Text(Text::Long)),
+            ..DATE
+        };
+        let short = Format {
+            month: Some(Month::Text(Text::Short)),
+            ..DATE
+        };
+        // As browsers format them, but Russian's year without its " г.".
+        for (tag, long_date, short_date) in [
+            ("tr-TR", "16 Ekim 2026", "16 Eki 2026"),
+            ("ru-RU", "16 октября 2026", "16 окт. 2026"),
+            ("pl-PL", "16 października 2026", "16 paź 2026"),
+            ("sv-SE", "16 oktober 2026", "16 okt. 2026"),
+            ("id-ID", "16 Oktober 2026", "16 Okt 2026"),
+            ("vi-VN", "16 tháng 10 2026", "16 thg 10, 2026"),
+            ("hi-IN", "16 अक्टूबर, 2026", "16 अक्टू॰ 2026"),
+            ("th-TH", "16 ตุลาคม 2026", "16 ต.ค. 2026"),
+        ] {
+            assert_eq!(fmt(tag, long), long_date, "{tag}");
+            assert_eq!(fmt(tag, short), short_date, "{tag}");
+        }
+    }
+
+    #[test]
+    fn turkish_weekdays_follow_the_date() {
+        let long = Format {
+            weekday: Some(Text::Long),
+            month: Some(Month::Text(Text::Long)),
+            ..DATE
+        };
+        assert_eq!(fmt("tr-TR", long), "16 Ekim 2026 Cuma");
+        let short = Format {
+            weekday: Some(Text::Short),
+            month: Some(Month::Text(Text::Short)),
+            ..DATE
+        };
+        assert_eq!(fmt("tr-TR", short), "16 Eki 2026 Cum");
+        let numeric = Format {
+            weekday: Some(Text::Long),
+            ..DATE
+        };
+        assert_eq!(fmt("tr-TR", numeric), "16.10.2026 Cuma");
+    }
+
+    /// Persian as ICU 78 formats it in the Gregorian calendar
+    /// (`fa-IR-u-ca-gregory`): `۲۰۲۶/۱۰/۱۶`, `۱۶ اکتبر ۲۰۲۶`,
+    /// `جمعه ۱۶ اکتبر ۲۰۲۶`, and unpadded 24-hour times, in its own
+    /// digits. Dari writes its month names. Every value is ICU 78's but
+    /// the zone's name, which stays English. Native Shell joins a date
+    /// and a time with the language's one separator, which is ICU's after
+    /// a short month (`both`): ICU writes an ASCII comma after a numeric
+    /// date and `ساعت` after a long month.
+    #[test]
+    fn persian_dates_like_browsers() {
+        assert_eq!(fmt("fa-IR", DATE), "۲۰۲۶/۱۰/۱۶");
+        let two = Format {
+            year: Some(Num::TwoDigit),
+            month: Some(Month::Num(Num::TwoDigit)),
+            day: Some(Num::TwoDigit),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", two), "۲۶/۱۰/۱۶");
+        let month = Format {
+            month: Some(Month::Text(Text::Long)),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", month), "۱۶ اکتبر ۲۰۲۶");
+        assert_eq!(fmt("fa-AF", month), "۱۶ اکتوبر ۲۰۲۶");
+        let long = Format {
+            weekday: Some(Text::Long),
+            ..month
+        };
+        assert_eq!(fmt("fa-IR", long), "جمعه ۱۶ اکتبر ۲۰۲۶");
+        let narrow = Format {
+            weekday: Some(Text::Narrow),
+            month: Some(Month::Text(Text::Narrow)),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", narrow), "ج ۱۶ ا ۲۰۲۶");
+        assert_eq!(fmt("fa-IR", TIME), "۱۵:۰۴:۰۵");
+        let h12 = Format {
+            hour_cycle: Some(HourCycle::H12),
+            second: None,
+            ..TIME
+        };
+        assert_eq!(fmt("fa-IR", h12), "۳:۰۴ ب.ظ.");
+        let both = Format {
+            month: Some(Month::Text(Text::Short)),
+            hour: Some(Num::Numeric),
+            minute: Some(Num::Numeric),
+            second: Some(Num::Numeric),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", both), "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵");
+        // After a long month a browser writes `ساعت` in place of the comma.
+        assert_eq!(
+            fmt(
+                "fa-IR",
+                Format {
+                    month: Some(Month::Text(Text::Long)),
+                    ..both
+                }
+            ),
+            "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵"
+        );
+        let hour = Format {
+            minute: None,
+            second: None,
+            ..TIME
+        };
+        assert_eq!(fmt("fa-IR", hour), "۱۵");
+        let fraction = Format {
+            fraction: 2,
+            ..TIME
+        };
+        assert_eq!(fmt("fa-IR", fraction), "۱۵:۰۴:۰۵٫۶۷");
+        let locale = resolve(&["fa-IR".to_owned()], "en-US");
+        // The morning's day period.
+        let text: String = format(
+            T - 12.0 * 3_600_000.0,
+            0,
+            Zone::Utc,
+            None,
+            None,
+            &h12,
+            &locale,
+        )
+        .into_iter()
+        .map(|p| p.value)
+        .collect();
+        assert_eq!(text, "۳:۰۴ ق.ظ.");
+        // A zone's name keeps its English and takes the digits.
+        let zone = Format {
+            zone_name: Some(ZoneName::LongOffset),
+            ..TIME
+        };
+        let text: String = format(T, 210, Zone::Offset(210), None, None, &zone, &locale)
+            .into_iter()
+            .map(|p| p.value)
+            .collect();
+        assert_eq!(text, "۱۸:۳۴:۰۵ GMT+۰۳:۳۰");
+    }
+
+    #[test]
     fn times_in_12_and_24_hours() {
         assert_eq!(fmt("en-US", TIME), "3:04:05 PM");
         assert_eq!(fmt("en-GB", TIME), "15:04:05");
@@ -542,8 +772,10 @@ mod tests {
             ..TIME
         };
         assert_eq!(fmt("en-US", fraction), "15:04:05.67");
+        // After the language's decimal separator, as browsers write it.
+        assert_eq!(fmt("de-DE", fraction), "15:04:05,67");
         let zone = Format {
-            zone_name: true,
+            zone_name: Some(ZoneName::Short),
             ..TIME
         };
         assert_eq!(fmt("en-US", zone), "3:04:05 PM UTC");
@@ -565,11 +797,13 @@ mod tests {
             T,
             8 * 60,
             Zone::Offset(480),
+            None,
+            None,
             &Format {
-                zone_name: true,
+                zone_name: Some(ZoneName::Short),
                 ..TIME
             },
-            &locale.dates,
+            &locale,
         )
         .into_iter()
         .map(|p| p.value)

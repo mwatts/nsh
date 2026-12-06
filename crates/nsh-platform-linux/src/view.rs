@@ -19,7 +19,7 @@
 //! [`ViewState::natives`]: placed at their own rectangles, after the app's
 //! children.
 
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 
 use gtk4::{self as gtk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 // The scroll position, extent and motion of a `ViewKind::Scroll` view.
@@ -30,6 +30,18 @@ use nsh_core::{
     animation::AnimValues,
     geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
 };
+
+thread_local! {
+    /// How many times views were allocated: a count that moves when GTK
+    /// lays views out again ([`allocations`]).
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A count of views' allocations: unchanged, no view moved, resized or
+/// changed its transform since it was read.
+pub(crate) fn allocations() -> u64 {
+    ALLOCATIONS.get()
+}
 
 /// A native GTK widget a view hosts at `rect` (view coordinates).
 #[derive(Debug, Clone)]
@@ -77,6 +89,8 @@ pub(crate) struct ViewState {
     pub(crate) canvas: Option<crate::canvas::CanvasState>,
     /// What a shader draws under the children ([`crate::shader`]).
     pub(crate) shader: Option<crate::shader::ShaderState>,
+    /// What a GPU view's renderer drew ([`crate::gpu`]).
+    pub(crate) gpu: Option<crate::gpu::GpuState>,
     /// Text field (input views).
     pub(crate) input: Option<std::rc::Rc<crate::text_input::InputState>>,
     /// Hosted GTK widgets.
@@ -110,6 +124,7 @@ impl ViewState {
             image: None,
             canvas: None,
             shader: None,
+            gpu: None,
             input: None,
             natives: Vec::new(),
             overflow: None,
@@ -442,6 +457,18 @@ mod imp {
             }
             // Masked after the filters, as CSS does.
             let masked = crate::decor::push_mask(snapshot, &state);
+            // `clipPath`: everything below is drawn inside it, the view's
+            // shadows, border and children included.
+            let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
+            if let Some((r, radii)) = clip_path {
+                let rect = graphene::Rect::new(
+                    r.origin.x.0,
+                    r.origin.y.0,
+                    r.size.width.0,
+                    r.size.height.0,
+                );
+                snapshot.push_rounded_clip(&rounded(rect, radii.to_array().map(|r| r.0)));
+            }
             let filters = crate::decor::push_filters(snapshot, &state);
             let (phase, changed) = self.damage.get();
             let phase = phase ^ changed;
@@ -452,7 +479,18 @@ mod imp {
             let soft = crate::decor::soft_shadows(obj.upcast_ref(), &state);
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
             let clip = state.clips();
-            if clip {
+            // A continuous-cornered clip is drawn in pieces from a node of
+            // what it clips ([`crate::decor::append_clipped`]), not as a
+            // path mask over all of it.
+            let piecewise = if clip {
+                crate::decor::piecewise_clip(obj.upcast_ref(), &state)
+            } else {
+                None
+            };
+            let outer = snapshot;
+            let inner = piecewise.as_ref().map(|_| gtk::Snapshot::new());
+            let snapshot = inner.as_ref().unwrap_or(outer);
+            if clip && piecewise.is_none() {
                 crate::decor::push_clip(snapshot, &state);
             }
             // The view's own content stays inside it, as a UIKit view's
@@ -467,6 +505,7 @@ mod imp {
                 ));
             }
             crate::shader::draw(snapshot, &state);
+            crate::gpu::draw(snapshot, &state);
             crate::text::draw(snapshot, &state);
             // The surface's own scale, fractional ones included.
             let scale = surface_scale(&*obj) as f64;
@@ -489,13 +528,21 @@ mod imp {
             if !above {
                 crate::scroll::draw_indicator(snapshot, &state);
             }
-            if clip {
+            if let (Some(piecewise), Some(inner)) = (&piecewise, &inner) {
+                if let Some(node) = inner.clone().to_node() {
+                    crate::decor::append_clipped(outer, piecewise, &node);
+                }
+            } else if clip {
                 snapshot.pop();
             }
+            let snapshot = outer;
             if !above {
                 crate::decor::draw_border(snapshot, &state);
             }
             for _ in 0..filters {
+                snapshot.pop();
+            }
+            if clip_path.is_some() {
                 snapshot.pop();
             }
             if masked {
@@ -518,7 +565,8 @@ mod imp {
     impl WidgetImpl for NshView {
         fn focus(&self, direction: gtk::DirectionType) -> bool {
             let view = self.obj();
-            if crate::key_focus::skips_subtree(&view) {
+            if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
+            {
                 return false;
             }
             crate::key_focus::offer(&view);
@@ -533,6 +581,7 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            ALLOCATIONS.set(ALLOCATIONS.get().wrapping_add(1));
             if let Some(resized) = &*self.resized.borrow() {
                 resized(width as f32, height as f32);
             }
@@ -602,8 +651,12 @@ mod imp {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             // The root's snapshot is the whole tree's that changed, which
             // the performance monitor reports ([`crate::fps`]).
-            let started = (self.resized.borrow().is_some() && crate::fps::measuring())
-                .then(nsh_core::time::Instant::now);
+            let root = self.resized.borrow().is_some();
+            if root {
+                // Its window is laid out, and this frame not yet shown.
+                crate::window::root_drawing(&self.obj());
+            }
+            let started = (root && crate::fps::measuring()).then(nsh_core::time::Instant::now);
             self.draw(snapshot);
             if let Some(started) = started {
                 crate::fps::snapshotted(started.elapsed());
@@ -616,10 +669,13 @@ mod imp {
                 return false;
             }
             let h = s.props.hit_slop.map(|v| v.0);
+            let at = nsh_core::geometry::point(Points(x as f32), Points(y as f32));
             x >= -(h.left as f64)
                 && y >= -(h.top as f64)
                 && x < (s.frame.size.width.0 + h.right) as f64
                 && y < (s.frame.size.height.0 + h.bottom) as f64
+                // Outside its clip path, nothing of it is hit.
+                && s.style.clip_path().is_none_or(|c| c.contains(s.frame.size, at))
         }
     }
 }
@@ -763,6 +819,8 @@ impl NshView {
                 // drawn after the view the picture is behind is above it,
                 // as a view would be ([`crate::shader::skipped`]).
                 _ if tracing && crate::shader::past() => {}
+                // An overlay shown in a popup of its own draws there.
+                _ if crate::popup::any_open() && crate::popup::capture(self, &widget) => {}
                 _ => self.snapshot_child(&widget, snapshot),
             }
         }

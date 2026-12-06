@@ -48,7 +48,7 @@ use std::cell::RefCell;
 use nsh_core::{
     EventKind, EventPayload, NodeId, PointerEvents, ViewKind,
     element::SharedString,
-    keymap::{Key, Keystroke},
+    keymap::Keystroke,
 };
 use rustc_hash::FxHashMap;
 #[cfg(test)]
@@ -81,9 +81,9 @@ pub(crate) fn reset(surface: &Surface) {
     surface.keyboard.focus.borrow_mut().clear();
 }
 
-/// Whether Tab stops at `view`: it takes presses or is `focusable`, and
-/// the pointer could reach it. A text field is a stop of its own
-/// ([`crate::text_input`]) and not one of these.
+/// Whether Tab stops at `view`: it takes presses or is `focusable`, it has
+/// an area and the pointer could reach it. A text field is a stop of its
+/// own ([`crate::text_input`]) and not one of these.
 pub(crate) fn is_stop(view: &NshView) -> bool {
     {
         let state = view.state();
@@ -95,7 +95,56 @@ pub(crate) fn is_stop(view: &NshView) -> bool {
             return false;
         }
     }
-    targetable(view)
+    has_area(view) && targetable(view)
+}
+
+/// Whether `view` has an area. `display: none` lays out each view it holds
+/// at no size and hides none of them, so without this Tab would stop at
+/// them and a focused one that hides would keep taking keys (as on macOS,
+/// `seen_by_keys`).
+pub(crate) fn has_area(view: &NshView) -> bool {
+    let size = view.state().frame.size;
+    size.width.0 > 0.0 && size.height.0 > 0.0
+}
+
+/// Whether the keyboard may act on `view`: it has an area and neither it
+/// nor a view around it is `visibility: hidden` (macOS's `seen_by_keys`).
+pub(crate) fn seen(view: &NshView) -> bool {
+    if !has_area(view) {
+        return false;
+    }
+    let mut current = Some(view.clone());
+    while let Some(view) = current {
+        if view.state().style.hidden {
+            return false;
+        }
+        current = view.parent_view();
+    }
+    true
+}
+
+/// A batch is applied: the keyboard focus leaves a custom view, or a text
+/// field, that the batch hid (`display: none` around it lays it out at no
+/// size, or `visibility: hidden`), and its blur is reported, as on macOS
+/// (`release_hidden_focus`). Neither hides a window, so the keys would
+/// still act on what the user cannot see.
+pub(crate) fn release_hidden_focus(surface: &Surface) {
+    if let Some(field) = crate::text_input::focused(surface)
+        && !seen(&field)
+    {
+        crate::text_input::blur(&field);
+    }
+    let hidden: Vec<NodeId> = surface
+        .keyboard
+        .focus
+        .borrow()
+        .iter()
+        .filter(|(_, view)| view.attached() && !seen(view))
+        .map(|(window, _)| *window)
+        .collect();
+    for window in hidden {
+        clear(surface, window);
+    }
 }
 
 /// Whether the pointer may reach `view` (it and its ancestors are shown,
@@ -136,7 +185,12 @@ fn window_root(surface: &Surface, view: &NshView) -> bool {
 /// parents; only this interest/capture walk follows the override.
 fn walk_keyboard(surface: &Surface, view: &NshView, mut f: impl FnMut(&NshView) -> bool) -> bool {
     let window = window_of(surface, view);
-    let mut current = Some(view.clone());
+    let content = view.state().props.key_content;
+    let mut current = Some(
+        content
+            .and_then(|id| surface.view(id))
+            .unwrap_or_else(|| view.clone()),
+    );
     // Bounded: a routing override is core's, but a broken one must not hang
     // the window.
     for _ in 0..1024 {
@@ -335,9 +389,8 @@ fn take_keyboard(surface: &Surface, view: &NshView) {
     }
 }
 
-/// `ref.blur()` on a custom view that has the focus. False when it does
-/// not.
-pub(crate) fn blur(surface: &Surface, view: &NshView) -> bool {
+/// `ref.blur()` on a custom view, when it has the focus.
+pub(crate) fn blur(surface: &Surface, view: &NshView) {
     let window = window_of(surface, view);
     let holds = surface
         .keyboard
@@ -345,12 +398,10 @@ pub(crate) fn blur(surface: &Surface, view: &NshView) -> bool {
         .borrow()
         .get(&window)
         .is_some_and(|held| held == view);
-    if !holds {
-        return false;
+    if holds {
+        surface.keyboard.focus.borrow_mut().remove(&window);
+        blur_view(surface, view);
     }
-    surface.keyboard.focus.borrow_mut().remove(&window);
-    blur_view(surface, view);
-    true
 }
 
 /// Blurs the focused custom view of window `window` (a modal is presented
@@ -459,12 +510,10 @@ fn key_name(event: &KeyEvent) -> SharedString {
         0x2F => Some("Help"),
         0x5D => Some("ContextMenu"),
         0x5F => Some("Sleep"),
-        0x6A => Some("Multiply"),
-        0x6B => Some("Add"),
+        // The keypad's operators and decimal point are named by the
+        // character they type (`+`, `.` or the locale's `,`), as in DOM and
+        // on the other backends; only the separator has no character.
         0x6C => Some("Separator"),
-        0x6D => Some("Subtract"),
-        0x6E => Some("Decimal"),
-        0x6F => Some("Divide"),
         // The Windows, Command/Super key.
         0x5B | 0x5C => Some("Meta"),
         // The modifier keys themselves (the left and right ones too).
@@ -530,6 +579,21 @@ fn logical_char(event: &KeyEvent) -> Option<char> {
         // A virtual key with no character (an arrow, a function key).
         mapped_char(event.vk).filter(|c| !c.is_control())
     })
+}
+
+/// Whether `event` types its character from the layout's AltGr level, as
+/// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
+/// as Left Control plus Right Alt, so Control and Alt are held, Right Alt
+/// is down, and the key translates to a character with them held. A
+/// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
+fn alt_graph(event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    if !(m.ctrl && m.alt) || dead_key(event.vk) {
+        return false;
+    }
+    let state = actual_state();
+    // VK_RMENU: the high bit is set while the key is down.
+    state[0xA5] & 0x80 != 0 && translated(event, &state).is_some()
 }
 
 /// `event`'s key translated with `state` (`ToUnicodeEx`): the first
@@ -818,10 +882,7 @@ fn dom_code(event: &KeyEvent) -> &'static str {
 /// for a key no shortcut names (a modifier key, an unidentified one) —
 /// only [`nsh_core::KeyCapture::All`] takes those.
 fn capture_keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    Some(Keystroke {
-        modifiers: event.modifiers.core(),
-        key: Key::from_virtual_key(event.vk)?,
-    })
+    crate::keymap::virtual_keystroke(event.vk, event.modifiers.core())
 }
 
 /// The core event of `event`, with the transition's capture decision.
@@ -834,6 +895,7 @@ fn core_event(event: &KeyEvent, down: bool, default_prevented: bool) -> nsh_core
     key.key = key_name(event);
     key.code = SharedString::new_static(dom_code(event));
     key.modifiers = event.modifiers.core();
+    key.modifiers.alt_graph = alt_graph(event);
     key.repeat = down && event.repeat;
     key.default_prevented = default_prevented;
     key
@@ -851,7 +913,8 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     }
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
-    let key = core_event(event, true, captured);
+    let mut key = core_event(event, true, captured);
+    key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyDown, EventPayload::Key(key));
     // A captured key was never translated into characters
     // (`suppress_translation`), so no text follows it; no queue is
@@ -888,6 +951,7 @@ pub(crate) fn activate(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool
         alt: m.alt,
         shift: m.shift,
         cmd: m.meta,
+        alt_graph: false,
     };
     if !event.down || !nsh_core::input::presses_focused_control(key, held) {
         return false;
@@ -895,7 +959,11 @@ pub(crate) fn activate(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool
     let Some(view) = focused_control(surface) else {
         return false;
     };
-    surface.event(view.id(), EventKind::Press, EventPayload::None);
+    // A held key presses once: its auto-repeats stay the control's without
+    // pressing it again, as on macOS and Linux.
+    if !event.repeat {
+        surface.event(view.id(), EventKind::Press, EventPayload::None);
+    }
     true
 }
 
@@ -972,6 +1040,7 @@ fn opens_context_menu(event: &KeyEvent) -> bool {
         alt: m.alt,
         shift: m.shift,
         cmd: m.meta,
+        alt_graph: false,
     };
     let function = (event.vk == 0x79).then_some(Key::F(10));
     nsh_core::input::opens_context_menu(event.vk == crate::input::VK_APPS, function, held)
@@ -994,7 +1063,8 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     }
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
-    let key = core_event(event, false, captured);
+    let mut key = core_event(event, false, captured);
+    key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyUp, EventPayload::Key(key));
 }
 
@@ -1028,6 +1098,7 @@ pub(crate) fn suppress_translation(msg: &mut MSG) -> bool {
         extended: (bits >> 24) & 1 == 1,
         sys,
         translated: false,
+        time: None,
     };
     let window = crate::window::app_window_root(msg.hwnd).unwrap_or(nsh_core::ROOT_ID);
     if !captured_now(&surface, window, &event) {
@@ -1063,6 +1134,7 @@ mod tests {
     };
 
     use super::*;
+    use nsh_core::keymap::Key;
     use crate::{geom::rect, input::Modifiers};
 
     fn apply(surface: &std::rc::Rc<Surface>, items: &[MountItem]) {
@@ -1120,6 +1192,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         }
     }
 
@@ -1186,6 +1259,11 @@ mod tests {
             (0x74, "F5"),
             (0x87, "F24"),
         ] {
+            assert_eq!(key_name(&key(vk)).as_str(), name, "{vk:#x}");
+        }
+        // The keypad's operators are the characters they type, not
+        // `Add` / `Multiply`.
+        for (vk, name) in [(0x6A, "*"), (0x6B, "+"), (0x6D, "-"), (0x6F, "/")] {
             assert_eq!(key_name(&key(vk)).as_str(), name, "{vk:#x}");
         }
         // A key the system means to a text service has no name of its own.
@@ -1383,8 +1461,23 @@ mod tests {
             }],
         );
         assert!(focused_control(&surface).is_some());
+        surface.record_events();
         assert!(activate(&surface, &key(0x0D)), "Return");
         assert!(activate(&surface, &key(0x20)), "Space");
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (view.id(), EventKind::Press, EventPayload::None),
+                (view.id(), EventKind::Press, EventPayload::None),
+            ]
+        );
+        // Auto-repeats stay consumed by the control without pressing it again.
+        for vk in [0x0D, 0x20] {
+            let mut held = key(vk);
+            held.repeat = true;
+            assert!(activate(&surface, &held), "a repeat stays the control's");
+        }
+        assert!(surface.take_events().is_empty(), "repeats press nothing");
         assert!(!activate(&surface, &key(0x41)), "another key");
         let mut ctrl = key(0x0D);
         ctrl.modifiers.ctrl = true;
@@ -1662,6 +1755,49 @@ mod tests {
             translated(&event, &state).is_none(),
             "{vk:#x} composed with itself: the dead key was stored"
         );
+    }
+
+    /// A stop `display: none` holds (laid out at no size) is passed by Tab,
+    /// and a focused stop that hides so gives up the focus once the batch
+    /// that hid it is applied, as on macOS.
+    #[test]
+    fn tab_passes_a_stop_at_no_size_and_a_hidden_focus_is_given_up() {
+        let surface = surface();
+        let gone = focusable(&surface, 2);
+        let shown = focusable(&surface, 4);
+        let empty = rect(0.0, 0.0, 0.0, 0.0);
+        apply(
+            &surface,
+            &[MountItem::Frame {
+                id: 2,
+                frame: empty,
+            }],
+        );
+        assert!(!is_stop(&gone));
+        assert!(crate::input::tab(&surface, &key(0x09)));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&shown));
+        // The focused stop hides: the batch's end takes the focus from it.
+        apply(
+            &surface,
+            &[MountItem::Frame {
+                id: 4,
+                frame: empty,
+            }],
+        );
+        release_hidden_focus(&surface);
+        assert!(surface.keyboard.focus.borrow().is_empty());
+        // `visibility: hidden` around a focused stop does too.
+        apply(
+            &surface,
+            &[MountItem::Frame {
+                id: 4,
+                frame: rect(0.0, 0.0, 100.0, 40.0),
+            }],
+        );
+        assert!(focus_control(&surface, &shown));
+        surface.root.state_mut().style.hidden = true;
+        release_hidden_focus(&surface);
+        assert!(surface.keyboard.focus.borrow().is_empty());
     }
 
     #[test]

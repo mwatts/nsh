@@ -33,6 +33,11 @@ pub struct Modifiers {
     pub shift: bool,
     /// Command on Apple platforms; the Super (Windows) key elsewhere.
     pub cmd: bool,
+    /// AltGr (the DOM's `getModifierState("AltGraph")`): the key's
+    /// character came from the layout's AltGr level, so Control and Alt are
+    /// held to type text rather than for a shortcut. Only key events set
+    /// it; shortcuts never name or match it.
+    pub alt_graph: bool,
 }
 
 /// A key, by what it is on the US layout.
@@ -114,6 +119,12 @@ impl Key {
             0x41..=0x5A => Key::Char(char::from(vk as u8).to_ascii_lowercase()),
             // The keypad's digits.
             0x60..=0x69 => Key::Char(char::from(b'0' + (vk - 0x60) as u8)),
+            // The keypad's operators and decimal point.
+            0x6A => Key::Char('*'),
+            0x6B => Key::Char('+'),
+            0x6D => Key::Char('-'),
+            0x6E => Key::Char('.'),
+            0x6F => Key::Char('/'),
             // F1 to F24.
             0x70..=0x87 => Key::F((vk - 0x6F) as u8),
             _ => {
@@ -703,6 +714,40 @@ pub enum When {
     NotEditing,
 }
 
+/// What a binding takes from the control with the keyboard focus
+/// ([`KeyBinding::over_focused`]; TS: `keymap.bind`'s `overFocused`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum OverFocused {
+    /// Nothing: Return and Space press a focused control, and the
+    /// focus' own bindings take its keys first (default).
+    #[default]
+    Never,
+    /// A key a focused component binds itself (a query editor's mod+enter
+    /// over the editor's own), for as long as the app keeps the binding:
+    /// the binding comes before the views' bindings of its keystroke, not
+    /// after them. The root's table puts such bindings after the others
+    /// (`Core::keymap`), where the newest that may fire wins.
+    Always,
+    /// Return and Space, from a focused control that a pointer gave the
+    /// focus (`Keymap::pointer_focus`): a press, or a popup a press used
+    /// giving the focus back to its trigger. A control the keyboard
+    /// focused (Tab, the arrows) keeps them. A media player's Space plays
+    /// after a click on Mute.
+    Pointer,
+}
+
+impl From<bool> for OverFocused {
+    /// `true` is [`OverFocused::Always`], `false` [`OverFocused::Never`].
+    fn from(over: bool) -> OverFocused {
+        if over {
+            OverFocused::Always
+        } else {
+            OverFocused::Never
+        }
+    }
+}
+
 /// One binding of a [`Keymap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBinding {
@@ -721,9 +766,10 @@ pub struct KeyBinding {
     /// ([`KeyMatch::Notify`]): Tab still moves the focus, a text input
     /// still types. Else the platform consumes the key.
     pub pass_through: bool,
-    /// The window it belongs to, as its root node ([`crate::ROOT_ID`] for
-    /// the main window, a dialog root for a window of the app's own): it
-    /// fires only for keys pressed there. `None`: in any window.
+    /// The window it belongs to, as its root node (a dialog root for a
+    /// window of the app's own): it fires only for keys pressed there.
+    /// `None`: in any window. [`crate::ROOT_ID`] is the app root, which is
+    /// app-wide in window model v2 (it is not a user window).
     pub window: Option<crate::NodeId>,
     /// It is the keys of the view with the keyboard focus (a component's,
     /// bound while its part has the focus or its popup is open): Return
@@ -731,6 +777,9 @@ pub struct KeyBinding {
     /// ([`Keymap::find_at`]). Other bindings of those keys give way to the
     /// focused control.
     pub for_focus: bool,
+    /// What it takes from the control with the keyboard focus
+    /// ([`OverFocused`]).
+    pub over_focused: OverFocused,
 }
 
 impl KeyBinding {
@@ -750,6 +799,7 @@ impl KeyBinding {
             pass_through: false,
             window: None,
             for_focus: false,
+            over_focused: OverFocused::Never,
         }
     }
 
@@ -772,6 +822,26 @@ impl KeyBinding {
     pub fn focus_keys(mut self, for_focus: bool) -> KeyBinding {
         self.for_focus = for_focus;
         self
+    }
+
+    /// The binding taking from the control with the keyboard focus what
+    /// `over` says ([`Self::over_focused`]; `true` is
+    /// [`OverFocused::Always`], `false` [`OverFocused::Never`]).
+    pub fn over_focused(mut self, over: impl Into<OverFocused>) -> KeyBinding {
+        self.over_focused = over.into();
+        self
+    }
+
+    /// It comes after the views' bindings in the root's table
+    /// ([`OverFocused::Always`]).
+    pub(crate) fn comes_after_views(&self) -> bool {
+        self.over_focused == OverFocused::Always
+    }
+
+    /// It takes Return and Space from a control a pointer gave the focus
+    /// ([`OverFocused::Pointer`]).
+    fn over_pointer_focus(&self) -> bool {
+        self.over_focused == OverFocused::Pointer
     }
 }
 
@@ -831,12 +901,126 @@ impl KeyMatch {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keymap {
     bindings: Vec<KeyBinding>,
+    /// The bindings of typed characters ([`Self::find_typed`]); their
+    /// keystroke is not matched.
+    typed: Vec<KeyBinding>,
+    pointer_focus: bool,
 }
 
 impl Keymap {
     /// A table of `bindings`, oldest first.
     pub fn new(bindings: Vec<KeyBinding>) -> Keymap {
-        Keymap { bindings }
+        Keymap {
+            bindings,
+            typed: Vec::new(),
+            pointer_focus: false,
+        }
+    }
+
+    /// The table with `typed` as its bindings of typed characters, oldest
+    /// first ([`Self::find_typed`]; each one's keystroke is not matched).
+    #[doc(hidden)]
+    pub fn with_typed(mut self, typed: Vec<KeyBinding>) -> Keymap {
+        self.typed = typed;
+        self
+    }
+
+    /// Whether a binding takes typed characters ([`Self::find_typed`]):
+    /// the platform need not work out a key's text otherwise.
+    #[doc(hidden)]
+    pub fn takes_typed(&self) -> bool {
+        !self.typed.is_empty()
+    }
+
+    /// What a key no binding took ([`Self::find_with`] gave
+    /// [`KeyMatch::None`]) does as typed text: `text` is the characters the
+    /// key types on the layout in use, in their case (the DOM's `key` of a
+    /// printable key, AppKit's `characters`, `WM_CHAR`, the GDK keyval's
+    /// character), with `modifiers` held. The newest binding of typed
+    /// characters of `window` (or of no window) takes it while no text
+    /// input edits, when it is text: printable characters, not Space
+    /// alone (it presses the focused control, and its bindings are keys'),
+    /// typed without Command, and without Control or Alt unless AltGr typed
+    /// it ([`Modifiers::alt_graph`]) or `apple` (Option types characters
+    /// on Apple platforms). Keys an input method composes are never text
+    /// here: the platform does not ask while one composes.
+    #[doc(hidden)]
+    pub fn find_typed(
+        &self,
+        window: crate::NodeId,
+        text: &str,
+        modifiers: Modifiers,
+        focus: KeyFocus,
+        repeat: bool,
+        apple: bool,
+    ) -> KeyMatch {
+        if self.typed.is_empty() || focus.editing || !is_typed_text(text, modifiers, apple) {
+            return KeyMatch::None;
+        }
+        let found = self
+            .typed
+            .iter()
+            .rev()
+            .find(|b| b.window.is_none_or(|w| w == window));
+        match found {
+            None => KeyMatch::None,
+            Some(b) if repeat && !b.repeat => KeyMatch::Held,
+            Some(b) => KeyMatch::Fire(b.id),
+        }
+    }
+
+    /// The table with the keyboard focus given by a pointer when
+    /// `pointer_focus` (`Keymap::pointer_focus`).
+    pub(crate) fn with_pointer_focus(mut self, pointer_focus: bool) -> Keymap {
+        self.pointer_focus = pointer_focus;
+        self
+    }
+
+    /// Whether a pointer gave the keyboard focus where it is: a press, or
+    /// a popup a press used giving it back to its trigger. The core keeps
+    /// it as the focus moves, in the table it mounts, while a binding
+    /// asks for it ([`OverFocused::Pointer`]); the keys that
+    /// follow are matched with it on the spot.
+    #[cfg(test)]
+    pub(crate) fn pointer_focus(&self) -> bool {
+        self.pointer_focus
+    }
+
+    /// Whether a binding asks how the focus came
+    /// ([`OverFocused::Pointer`]): the core keeps
+    /// `Keymap::pointer_focus` in the table only then.
+    pub(crate) fn takes_over_pointer_focus(&self) -> bool {
+        self.bindings.iter().any(KeyBinding::over_pointer_focus)
+    }
+
+    /// Whether `binding` gives way while the keyboard focus is on a
+    /// control its key presses (Return, Space;
+    /// [`crate::input::presses_focused_control`]). The focus' own bindings
+    /// ([`KeyBinding::for_focus`]) take such a key, the others give way to
+    /// the control. When a pointer gave the focus
+    /// (`Keymap::pointer_focus`) and an eligible binding of the key takes it over
+    /// such a focus ([`OverFocused::Pointer`]), only those take
+    /// it: the focus' own give way to them too (a `Select` trigger's Space
+    /// opening its list). A platform that matches keys itself (GTK's
+    /// shortcuts) passes the bindings eligible in the current window and focus.
+    pub fn gives_way(&self, binding: &KeyBinding, eligible: impl Fn(&KeyBinding) -> bool) -> bool {
+        let key = binding.keystroke;
+        if !crate::input::presses_focused_control(key.key, key.modifiers) {
+            return false;
+        }
+        if self.overrides_control(binding) {
+            return false;
+        }
+        !binding.for_focus
+            || (self.pointer_focus
+                && self
+                    .bindings
+                    .iter()
+                    .any(|b| b.keystroke == key && self.overrides_control(b) && eligible(b)))
+    }
+
+    fn overrides_control(&self, binding: &KeyBinding) -> bool {
+        self.pointer_focus && binding.over_pointer_focus()
     }
 
     /// No bindings: the platform need not look at keys.
@@ -855,7 +1039,7 @@ impl Keymap {
     /// fires bindings that ask for it. A binding that passes the key
     /// through gives [`KeyMatch::Notify`], and its held key's auto-repeats
     /// go on ([`KeyMatch::None`]) unless it repeats.
-    /// The key is pressed in the main window ([`Self::find_in`]).
+    /// The key is pressed with the app root as the window ([`Self::find_in`]).
     pub fn find(&self, keystroke: Keystroke, editing: bool, repeat: bool) -> KeyMatch {
         self.find_in(crate::ROOT_ID, keystroke, editing, repeat)
     }
@@ -881,7 +1065,9 @@ impl Keymap {
     /// menu) take them first; with none, the key goes on and the platform
     /// presses the control. A binding of Return elsewhere (a dialog's main
     /// action) does not act instead of the control the user moved the
-    /// focus to.
+    /// focus to; one that takes them over a pointer's focus
+    /// ([`OverFocused::Pointer`]) does when a pointer gave it
+    /// (`Keymap::pointer_focus`).
     pub fn find_at(
         &self,
         window: crate::NodeId,
@@ -918,13 +1104,27 @@ impl Keymap {
         let pressing = control
             && !editing
             && crate::input::presses_focused_control(keystroke.key, keystroke.modifiers);
-        let found = self.bindings.iter().rev().find(|b| {
-            b.keystroke == keystroke
-                && (b.in_text || !editing)
-                && b.window.is_none_or(|w| w == window)
-                && (b.for_focus || !pressing)
-                && !(b.for_focus && covered)
-        });
+        let mut found = None;
+        for binding in self.bindings.iter().rev() {
+            if binding.keystroke != keystroke
+                || (editing && !binding.in_text)
+                || binding.window.is_some_and(|w| w != window)
+                || (binding.for_focus && covered)
+            {
+                continue;
+            }
+            if !pressing || self.overrides_control(binding) {
+                found = Some(binding);
+                break;
+            }
+            if found.is_none() && binding.for_focus {
+                found = Some(binding);
+                // An older eligible pointer override can still take the key.
+                if !self.pointer_focus {
+                    break;
+                }
+            }
+        }
         match found {
             None => KeyMatch::None,
             Some(b) if repeat && !b.repeat && b.pass_through => KeyMatch::None,
@@ -935,15 +1135,97 @@ impl Keymap {
     }
 }
 
+/// Whether `text`, typed with `modifiers`, is text a binding of typed
+/// characters takes ([`Keymap::find_typed`]).
+fn is_typed_text(text: &str, modifiers: Modifiers, apple: bool) -> bool {
+    if text.is_empty() || text == " " || text.chars().any(char::is_control) {
+        return false;
+    }
+    if modifiers.cmd {
+        return false;
+    }
+    if modifiers.alt_graph {
+        return true;
+    }
+    !modifiers.ctrl && (!modifiers.alt || apple)
+}
+
+/// The root's [`crate::EventKind::KeyCommand`] payload for typed text
+/// binding `id` took ([`Keymap::find_typed`]): its id and the text.
+#[doc(hidden)]
+pub fn typed_payload(id: u32, text: &str) -> crate::EventPayload {
+    crate::EventPayload::Map(vec![
+        ("id", crate::PayloadValue::Number(id as f64)),
+        ("text", crate::PayloadValue::Str(text.to_owned())),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed_table() -> Keymap {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        Keymap::new(vec![]).with_typed(vec![
+            KeyBinding::new(1, any, When::NotEditing, false),
+            KeyBinding::new(2, any, When::NotEditing, true).in_window(7),
+        ])
+    }
+
+    #[test]
+    fn typed_text_goes_to_the_newest_binding_of_its_window() {
+        let table = typed_table();
+        let none = Modifiers::default();
+        let focus = KeyFocus::default();
+        assert_eq!(table.find_typed(7, "A", none, focus, false, false), KeyMatch::Fire(2));
+        assert_eq!(table.find_typed(9, "é", none, focus, false, false), KeyMatch::Fire(1));
+        assert_eq!(table.find_typed(9, "ж", none, focus, true, false), KeyMatch::Held);
+        assert_eq!(table.find_typed(7, "ж", none, focus, true, false), KeyMatch::Fire(2));
+        let editing = KeyFocus {
+            editing: true,
+            ..KeyFocus::default()
+        };
+        assert_eq!(table.find_typed(7, "a", none, editing, false, false), KeyMatch::None);
+        assert_eq!(
+            Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
+            KeyMatch::None
+        );
+    }
+
+    #[test]
+    fn only_text_without_shortcut_modifiers_is_typed() {
+        let m = |ctrl, alt, cmd, alt_graph| Modifiers {
+            ctrl,
+            alt,
+            cmd,
+            alt_graph,
+            shift: false,
+        };
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(is_typed_text("A", shift, false));
+        assert!(is_typed_text("é", none, false));
+        assert!(is_typed_text("日", none, false));
+        assert!(!is_typed_text("", none, false));
+        assert!(!is_typed_text(" ", none, false));
+        assert!(!is_typed_text("\u{1}", none, false));
+        assert!(!is_typed_text("\r", none, false));
+        assert!(!is_typed_text("a", m(false, false, true, false), true));
+        assert!(!is_typed_text("a", m(true, false, false, false), false));
+        assert!(!is_typed_text("a", m(false, true, false, false), false));
+        // Option types characters on Apple platforms; AltGr everywhere.
+        assert!(is_typed_text("ø", m(false, true, false, false), true));
+        assert!(is_typed_text("€", m(true, true, false, true), false));
+    }
 
     #[test]
     fn a_windows_binding_takes_only_its_windows_keys() {
         let escape = Keystroke::parse_with("escape", true).unwrap();
         let k = |id| KeyBinding::new(id, escape, When::Always, false);
-        // JS's (any window), the main window's, then window 7's.
+        // JS's (any window), the app root's, then window 7's.
         let table = Keymap::new(vec![
             k(1),
             k(2).in_window(crate::ROOT_ID),
@@ -995,6 +1277,69 @@ mod tests {
     }
 
     #[test]
+    fn a_binding_over_a_pointers_focus_takes_space_from_a_control_a_pointer_focused() {
+        let key = |s| Keystroke::parse_with(s, false).unwrap();
+        let (space, enter) = (key("space"), key("enter"));
+        // A media player's Space and Return, then a Select trigger's own
+        // Space (newer), bound while it has the focus.
+        let table = Keymap::new(vec![
+            KeyBinding::new(1, space, When::NotEditing, false).over_focused(OverFocused::Pointer),
+            KeyBinding::new(2, enter, When::NotEditing, false),
+            KeyBinding::new(3, space, When::NotEditing, false).focus_keys(true),
+        ]);
+        assert!(table.takes_over_pointer_focus());
+        let at =
+            |t: &Keymap, k, editing, control| t.find_at(crate::ROOT_ID, k, editing, control, false);
+        // The keyboard focused the control: its own Space opens it, and
+        // Return presses it, as without the option.
+        assert_eq!(at(&table, space, false, true), KeyMatch::Fire(3));
+        assert_eq!(at(&table, enter, false, true), KeyMatch::None);
+        // A pointer focused it: the app's Space takes the key, over the
+        // focus' own; Return, which does not ask, still presses it.
+        let pointer = table.clone().with_pointer_focus(true);
+        assert!(pointer.pointer_focus());
+        assert_eq!(at(&pointer, space, false, true), KeyMatch::Fire(1));
+        assert_eq!(at(&pointer, enter, false, true), KeyMatch::None);
+        // No control focused, or a text field: as before.
+        assert_eq!(at(&pointer, space, false, false), KeyMatch::Fire(3));
+        assert_eq!(at(&pointer, space, true, true), KeyMatch::None);
+        // `true` is the binding that comes after the views', which does
+        // not ask how the focus came.
+        let always = KeyBinding::new(4, space, When::NotEditing, false).over_focused(true);
+        assert_eq!(always.over_focused, OverFocused::Always);
+        assert!(always.comes_after_views());
+        assert!(!Keymap::new(vec![always]).takes_over_pointer_focus());
+        // A table where no binding asks.
+        assert!(
+            !Keymap::new(vec![KeyBinding::new(1, space, When::NotEditing, false)])
+                .takes_over_pointer_focus()
+        );
+    }
+
+    #[test]
+    fn an_ineligible_pointer_override_leaves_space_to_the_focused_control() {
+        let space = Keystroke::parse_with("space", false).unwrap();
+        let focus = KeyBinding::new(1, space, When::Always, false)
+            .in_window(7)
+            .focus_keys(true);
+        let pointer = KeyBinding::new(2, space, When::Always, false)
+            .in_window(8)
+            .over_focused(OverFocused::Pointer);
+        let table = Keymap::new(vec![focus, pointer]).with_pointer_focus(true);
+        assert_eq!(
+            table.find_at(7, space, false, true, false),
+            KeyMatch::Fire(1)
+        );
+        assert_eq!(
+            table.find_at(8, space, false, true, false),
+            KeyMatch::Fire(2)
+        );
+
+        assert!(!table.gives_way(&focus, |b| b.window.is_none_or(|w| w == 7)));
+        assert!(table.gives_way(&focus, |_| true));
+    }
+
+    #[test]
     fn a_covered_focus_leaves_return_to_the_other_bindings() {
         let enter = Keystroke::parse_with("enter", true).unwrap();
         // A dialog's Return, then a menu button's under it, bound while
@@ -1031,7 +1376,13 @@ mod tests {
         assert_eq!(Key::from_virtual_key(0xBF), Some(Key::Char('/')));
         assert_eq!(Key::from_virtual_key(0x62), Some(Key::Char('2')));
         assert_eq!(Key::from_virtual_key(0x10), None);
-        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x69).contains(vk)) {
+        assert_eq!(Key::from_virtual_key(0x6B), Some(Key::Char('+')));
+        assert_eq!(Key::from_virtual_key(0x6D), Some(Key::Char('-')));
+        assert_eq!(Key::from_virtual_key(0x6A), Some(Key::Char('*')));
+        assert_eq!(Key::from_virtual_key(0x6F), Some(Key::Char('/')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x6F).contains(vk)) {
             if let Some(key) = Key::from_virtual_key(vk) {
                 assert_eq!(key.virtual_key(), Some(vk), "{key:?}");
             }
@@ -1080,6 +1431,7 @@ mod tests {
                 alt,
                 shift,
                 cmd,
+                alt_graph: false,
             },
             key,
         }

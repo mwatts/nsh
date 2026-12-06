@@ -12,12 +12,14 @@ use std::{
 
 use super::{
     Answer, ImageSize,
-    task::{Action, AnswerSlot, ClipboardImage, ClipboardItem, ClipboardRead, FileAnswer},
+    task::{
+        Action, AnswerSlot, ClipboardImage, ClipboardItem, ClipboardRead, ClipboardWrite,
+        FileAnswer,
+    },
 };
 use crate::{
     Command, ROOT_ID,
     platform::{HttpHead, HttpRequest},
-    time::Instant,
 };
 
 /// Whether an image loaded ahead ([`super::prefetch_image`]): `Ok`
@@ -142,14 +144,23 @@ pub(crate) fn perf_monitor_mode(mode: crate::FpsMode) -> Action {
     Action::Command(ROOT_ID, Command::PerfMonitorMode(mode))
 }
 
-/// Puts `text` on the system clipboard.
-pub(crate) fn set_clipboard(text: String) -> Action {
-    Action::Command(ROOT_ID, Command::SetClipboard(text))
+/// Puts `text` on the system clipboard; the answer is what became of it.
+pub(crate) fn set_clipboard(text: String) -> (Answer<ClipboardWrite>, Action) {
+    let (answer, slot) = Answer::new();
+    (
+        answer,
+        Action::WriteClipboard(Command::SetClipboard(text), slot),
+    )
 }
 
-/// Puts `item` on the system clipboard, each of its formats in one write.
-pub(crate) fn set_clipboard_item(item: ClipboardItem) -> Action {
-    Action::Command(ROOT_ID, Command::SetClipboardItem(item))
+/// Puts `item` on the system clipboard, each of its formats in one write;
+/// the answer is what became of it.
+pub(crate) fn set_clipboard_item(item: ClipboardItem) -> (Answer<ClipboardWrite>, Action) {
+    let (answer, slot) = Answer::new();
+    (
+        answer,
+        Action::WriteClipboard(Command::SetClipboardItem(item), slot),
+    )
 }
 
 /// The text on the system clipboard (`""` when it holds none).
@@ -233,7 +244,10 @@ pub(crate) fn pick_files(
 pub(crate) fn host_call(
     name: String,
     args: crate::JsonValue,
-) -> (Answer<Result<crate::JsonValue, super::JsError>>, Action) {
+) -> (
+    Answer<Result<crate::JsonValue, crate::host_channel::HostError>>,
+    Action,
+) {
     let (answer, slot) = Answer::new();
     (
         answer,
@@ -269,18 +283,6 @@ pub(crate) fn render_canvas(
     (answer, Action::RenderCanvas(Box::new(request), slot))
 }
 
-/// Shows the system's share sheet for `request`; the answer is how it
-/// ended, or why it could not share.
-pub(crate) fn share(
-    request: crate::share::ShareRequest,
-) -> (
-    Answer<Result<crate::share::ShareOutcome, crate::share::ShareError>>,
-    Action,
-) {
-    let (answer, slot) = Answer::new();
-    (answer, Action::Share(request, slot))
-}
-
 /// The color the user picks on the screen (none when cancelled).
 pub(crate) fn pick_screen_color() -> (Answer<Option<crate::Hsla>>, Action) {
     let (answer, slot) = Answer::new();
@@ -297,10 +299,4 @@ pub(crate) fn image_size(uri: String) -> (Answer<Result<ImageSize, String>>, Act
 pub(crate) fn prefetch(uri: String) -> (Prefetch, Action) {
     let (answer, action) = image_size(uri);
     (Prefetch(answer), action)
-}
-
-/// The start of the next display frame.
-pub(crate) fn frame() -> (Answer<Instant>, Action) {
-    let (answer, slot): (_, AnswerSlot<Instant>) = Answer::new();
-    (answer, Action::Frame(slot))
 }

@@ -43,7 +43,6 @@ fn start(root: Root) -> (Engine, Receiver<MountBatch>) {
         clipboard: None,
         host: Default::default(),
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,
@@ -140,7 +139,7 @@ fn Own() -> impl IntoElement {
     view()
         .flex_1()
         .child(
-            virtual_list(
+            list(
                 move || count.get(),
                 |at| text(move || format!("row {}", at.index())).h(px(40.0)),
             )
@@ -257,7 +256,7 @@ fn rust_lists_have_headers_footers_separators_and_empty_views() {
 #[component]
 fn Page() -> impl IntoElement {
     scroll().flex_1().child(text("header").h(px(200.0))).child(
-        virtual_list(100, |at| {
+        list(100, |at| {
             text(move || format!("row {}", at.index())).h(px(40.0))
         })
         .viewport(ListViewport::Parent)
@@ -322,7 +321,7 @@ fn Stocks() -> impl IntoElement {
     let ended = signal(0);
     view().flex_1().child(
         list_view().items(
-            virtual_list(rows.len(), move |at| {
+            list(rows.len(), move |at| {
                 let rows = rows.clone();
                 text(move || rows[at.index()].clone())
                     .on_press(move |_: &()| pressed.set(format!("pressed {}", at.index())))
@@ -415,7 +414,6 @@ fn start_js(app: &str) -> (Engine, Receiver<MountBatch>) {
         clipboard: None,
         host: Default::default(),
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,

@@ -12,7 +12,10 @@
 //! `Choreographer` ticking while a shader view has a frame to render or
 //! collect ([`ShaderView::wants_frame`]); each tick renders them, and a frame
 //! that comes back crosses to Java once (`NshView.shaderFrame`), which copies
-//! it into the view's bitmap.
+//! it into the view's bitmap. Before rendering, a tick asks Java once which
+//! of the views with a frame due can be seen (`NshView.shadersInSight`): one
+//! out of sight (a page under another, scrolled out of its scroll view)
+//! renders nothing, and the ticks go on until it shows again.
 //!
 //! Effects, transitions and shaders reading what is behind them take
 //! pictures Java makes (`Pictures.java`: the children, the backdrop, the
@@ -79,6 +82,9 @@ pub(crate) struct Shaders {
     navs: FxHashMap<u32, NavRun>,
     /// The engine was told there is no device ([`Shaders::take_unavailable`]).
     told_unavailable: bool,
+    /// The views asked about each frame ([`out_of_sight`]), kept for the
+    /// allocation.
+    asked: Vec<i32>,
 }
 
 /// A page or a dialog coming or going: when its view's transition clock
@@ -201,7 +207,7 @@ impl Shaders {
             return false;
         };
         view.start_transition(duration, Instant::now());
-        true
+        view.has_transition()
     }
 
     /// A page or a dialog comes or goes (`reverse`) through `page`'s
@@ -280,13 +286,16 @@ impl Shaders {
     /// (Java reports it before the layer arrives, so this may come first).
     pub(crate) fn resized(&mut self, id: u32, width: i32, height: i32, density: f32) {
         let density = density.max(f32::MIN_POSITIVE);
-        self.views.entry(id).or_default().set_size(
+        let change = self.views.entry(id).or_default().update_size(
             size(
                 Points(width.max(0) as f32 / density),
                 Points(height.max(0) as f32 / density),
             ),
             density,
         );
+        if matches!(change, nsh_engine::shader::SizeChange::Collapsed) {
+            self.told.remove(&id);
+        }
     }
 
     /// View `id` is gone.
@@ -317,13 +326,26 @@ impl Shaders {
     /// One `Choreographer` frame: renders the views that have a frame due,
     /// hands those that came back to `nsh_view` (the `NshView`); whether
     /// one wants another frame.
-    pub(crate) fn render(&mut self, nsh_view: &JObject<'_>) -> bool {
+    pub(crate) fn render(
+        &mut self,
+        nsh_view: &JObject<'_>,
+        refusals: &mut Vec<(u32, u64)>,
+    ) -> bool {
         let Some(Some(renderer)) = &self.renderer else {
             return false;
         };
         let now = Instant::now();
         let mut more = false;
         let mut ended = Vec::new();
+        // The views that have a frame to render, asked at once whether they
+        // can be seen: one out of sight renders nothing until it shows again.
+        self.asked.clear();
+        self.asked.extend(
+            (self.views.iter())
+                .filter(|(id, view)| !self.navs.contains_key(id) && view.wants_frame())
+                .map(|(&id, _)| id as i32),
+        );
+        let hidden = out_of_sight(nsh_view, &self.asked);
         for (&id, view) in &mut self.views {
             if let Some(run) = self.navs.get(&id) {
                 // A page or a dialog: frames while its clock runs, and one
@@ -342,12 +364,23 @@ impl Shaders {
                 more = true;
                 continue;
             }
+            // Out of sight (out of the window, hidden, or clipped away by
+            // an ancestor: scrolled out of its scroll view): not rendered.
+            // It still wants frames, so the ticks go on and it renders once
+            // it shows again.
+            if hidden.contains(&id) {
+                more |= view.wants_frame();
+                continue;
+            }
             // Until its pictures came, the children show as they are.
             let replaces = view.replaces_children(now) && pictured(view);
             let told = self.told.entry(id).or_default();
             let flipped = told.0 != replaces;
             told.0 = replaces;
-            let fresh = view.wants_frame() && view.render(renderer, now);
+            let fresh = view.wants_frame()
+                && view.render_with_refusal(renderer, now, &mut |revision| {
+                    refusals.push((id, revision));
+                });
             if fresh || flipped {
                 let frame = view.frame();
                 deliver(
@@ -392,6 +425,37 @@ fn pictured(view: &ShaderView) -> bool {
             .iter()
             .filter(|&i| i != ShaderInput::Backdrop)
             .all(|i| view.has_input(i))
+    })
+}
+
+/// The views of `ids` that cannot be seen (`NshView.shadersInSight`): one
+/// call for all of them, each frame.
+fn out_of_sight(nsh_view: &JObject<'_>, ids: &[i32]) -> Vec<u32> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    with_env(|env| {
+        let array = env.new_int_array(ids.len() as i32)?;
+        env.set_int_array_region(&array, 0, ids)?;
+        // SAFETY: matches the signature checked in `java::init`.
+        let shown = unsafe {
+            env.call_method_unchecked(
+                nsh_view,
+                java().view_shaders_in_sight,
+                ReturnType::Array,
+                &[JValue::Object(&array).as_jni()],
+            )
+        }?
+        .l()?;
+        let shown = jni::objects::JBooleanArray::from(shown);
+        let mut flags = vec![0u8; ids.len()];
+        env.get_boolean_array_region(&shown, 0, &mut flags)?;
+        Ok(ids
+            .iter()
+            .zip(flags)
+            .filter(|&(_, shown)| shown == 0)
+            .map(|(&id, _)| id as u32)
+            .collect())
     })
 }
 
@@ -534,5 +598,33 @@ mod tests {
         shaders.navs.insert(key, run);
         shaders.clear();
         assert!(shaders.navs.is_empty() && !shaders.contains(key));
+    }
+
+    #[test]
+    fn lone_idle_transition_starts_even_when_from_input_wants_no_frame() {
+        let mut shaders = Shaders::default();
+        if shaders.renderer().is_none() {
+            return;
+        }
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            return;
+        };
+        let layer = Arc::new(
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition),
+        );
+        shaders.set(1, Some(layer));
+        shaders.resized(1, 32, 32, 1.0);
+        // Uploading From to the lone idle transition does not schedule a frame
+        // until start_transition runs; Box.java must not treat that as a failed capture.
+        let px = [255u8, 0, 0, 255];
+        shaders.input(1, ShaderInput::From, Some((&px, 1, 1, 4)));
+        assert!(!shaders.wants_frame());
+        assert!(shaders.start_transition(1, Duration::from_secs(1)));
+        assert!(shaders.wants_frame());
+
+        // Collapsing retires the running transition and refuses new starts.
+        shaders.resized(1, 0, 32, 1.0);
+        assert!(!shaders.wants_frame());
+        assert!(!shaders.start_transition(1, Duration::from_secs(1)));
     }
 }

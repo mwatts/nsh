@@ -34,12 +34,10 @@ fn granted(sys: &System) -> Result<(), JsError> {
 }
 
 /// Whether the platform puts images on the clipboard and reads them back:
-/// what a platform built outside NSH says, otherwise every OS but Android,
-/// whose backend holds text only
+/// what a platform built outside NSH says, otherwise yes
 /// ([`crate::platform::Environment::clipboard_images`]).
 fn has_images(sys: &System) -> bool {
-    sys.clipboard_images
-        .unwrap_or(sys.os != crate::platform::Os::Android)
+    sys.clipboard_images.unwrap_or(true)
 }
 
 /// Why `call` cannot run where the platform has no clipboard images.
@@ -82,22 +80,29 @@ pub(crate) struct Clipboard;
 
 #[module]
 impl Clipboard {
-    /// Puts `text` on the clipboard, replacing what it holds.
-    pub(crate) async fn write_text(text: String, sys: System) -> Result<(), JsError> {
+    /// Puts `text` on the clipboard, replacing what it holds. Resolves to
+    /// `"written"` when the system clipboard took it, `"failed"` when it
+    /// refused it, `"requested"` where the platform does not say (iOS,
+    /// Android, Linux, a terminal); the clipboard is never read back.
+    pub(crate) async fn write_text(
+        text: String,
+        sys: System,
+    ) -> Result<crate::element::ClipboardWrite, JsError> {
         granted(&sys)?;
-        crate::prelude::set_clipboard(text);
-        Ok(())
+        Ok(crate::prelude::set_clipboard_text(text).await)
     }
 
     /// Puts `item` on the clipboard, replacing what it holds: its
     /// `text` as plain text and its `html`, when given, as the platform's
     /// HTML type, which apps that read formatting (mail, documents, rich
     /// text editors) paste. Where the platform has no HTML on the clipboard
-    /// (a terminal) the text only.
-    pub(crate) async fn write(item: ClipboardItem, sys: System) -> Result<(), JsError> {
+    /// (a terminal) the text only. Resolves as `writeText` does.
+    pub(crate) async fn write(
+        item: ClipboardItem,
+        sys: System,
+    ) -> Result<crate::element::ClipboardWrite, JsError> {
         granted(&sys)?;
-        crate::prelude::set_clipboard_item(item);
-        Ok(())
+        Ok(crate::prelude::set_clipboard_item(item).await)
     }
 
     /// The clipboard's text, `""` when it holds none. On iOS, reading it
@@ -114,7 +119,7 @@ impl Clipboard {
     /// notice).
     pub(crate) async fn has_text(sys: System) -> Result<bool, JsError> {
         granted(&sys)?;
-        Ok(crate::prelude::clipboard_has_string().await)
+        Ok(crate::prelude::clipboard_has_text().await)
     }
 
     /// Puts the image of `src`, a base64 `data:` URL or the `url`
@@ -144,7 +149,7 @@ impl Clipboard {
     }
 
     /// Whether the clipboard holds an image, without reading it (no paste
-    /// notice); `false` where the clipboard holds text only (Android).
+    /// notice); `false` where the clipboard holds text only.
     pub(crate) async fn has_image(sys: System) -> Result<bool, JsError> {
         granted(&sys)?;
         if !has_images(&sys) {

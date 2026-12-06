@@ -35,6 +35,9 @@
 //! the spinner, the sticky cells' views, picking which view a key or a
 //! focused field scrolls, and the frame clock.
 
+#[doc(hidden)]
+pub mod wheel_glide;
+
 use std::f32::consts::PI;
 
 use crate::{
@@ -121,6 +124,18 @@ impl std::ops::Add for Offset {
     }
 }
 
+impl From<Offset> for Point<Points> {
+    fn from(o: Offset) -> Self {
+        point(Points(o.x), Points(o.y))
+    }
+}
+
+impl From<Point<Points>> for Offset {
+    fn from(p: Point<Points>) -> Self {
+        Offset::new(p.x.0, p.y.0)
+    }
+}
+
 /// What a scroll view is doing.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 enum Phase {
@@ -135,10 +150,14 @@ enum Phase {
     Thumb { start: f32 },
     /// Wheel or touchpad input: the last at `last` (ms), `total` points
     /// so far; `gesture` for touchpads (begin / end), not mouse wheels.
+    /// A `smoothWheel` view's notches glide (`glide`, [`wheel_glide`]) to
+    /// `raw`, where they point; otherwise `raw` is where the view is.
     Wheel {
         last: f64,
         total: f32,
         gesture: bool,
+        raw: Offset,
+        glide: wheel_glide::Glide,
     },
     /// Momentum after a fling: `velocity` points per ms at `last` (ms).
     Glide { velocity: Offset, last: f64 },
@@ -180,10 +199,19 @@ pub struct Live {
     report: bool,
     /// When the indicator was last shown (ms).
     shown: f64,
+    /// [`ScrollHost::wake_after`] was asked and has not called back.
+    hold_timer: bool,
     /// The indicator's opacity.
     pub alpha: f32,
     /// The refresh spinner shows.
     pub refreshing: bool,
+    /// `refreshing` turned off while pulled past the top: the spinner keeps
+    /// turning until the offset returns to 0 instead of falling back to pull
+    /// progress.
+    dismissing: bool,
+    /// When the current refresh spin started (ms), so large monotonic
+    /// timestamps do not lose precision in `f32`.
+    spin_start: Option<f64>,
     /// The spinner's angle.
     pub spin: Radians,
     /// [`ScrollHost::dark`] when the indicator was last shown, for
@@ -293,6 +321,15 @@ pub trait ScrollHost {
     fn attached(&self) -> bool;
     /// Runs [`frame`] on every frame from now until it returns false.
     fn start_ticking(&self);
+    /// Schedules [`hold_ended`] on the view's thread after `ms` milliseconds.
+    /// Returns `false` if the platform does not override this method or could
+    /// not arm a timer; the core then stays on the frame callback path to
+    /// finish fading the indicator.
+    #[doc(hidden)]
+    fn wake_after(&self, ms: u64) -> bool {
+        let _ = ms;
+        false
+    }
     /// The scroll view came to rest (its drag and momentum ended, as it
     /// sends `onScrollEnd`): the snapping animated values that follow it
     /// settle ([`crate::animation::Animator::scroll_ended`]).
@@ -362,9 +399,11 @@ pub fn projected(offset: Points, velocity: f32, rate: f32) -> Points {
 }
 
 /// How far a sticky cell from `start` to `end` (where the next one pushes
-/// it out) moves at `offset`.
+/// it out, or its containing block's start for an end inset) moves at
+/// `offset`.
 pub fn sticky_shift(offset: Points, start: Points, end: Points) -> Points {
-    Points((offset.0 - start.0).clamp(0.0, (end.0 - start.0).max(0.0)))
+    let travel = end.0 - start.0;
+    Points((offset.0 - start.0).clamp(travel.min(0.0), travel.max(0.0)))
 }
 
 /// Cubic ease out of `t` (0 to 1).
@@ -386,6 +425,13 @@ pub fn snap_duration(distance: Points, velocity: f32) -> f64 {
     } else {
         ANIMATION
     }
+}
+
+/// How many ms the indicator still holds `since` ms after it was shown;
+/// `None` once it fades.
+#[doc(hidden)]
+pub fn indicator_hold_left(since: f64) -> Option<u64> {
+    (since < INDICATOR_HOLD).then(|| (INDICATOR_HOLD - since).ceil() as u64)
 }
 
 /// The indicator's opacity `since` ms after it was shown.
@@ -478,8 +524,29 @@ fn shifted(phase: Phase, d: Offset, horizontal: bool) -> Phase {
             momentum,
             end,
         },
+        Phase::Wheel {
+            last,
+            total,
+            gesture,
+            raw,
+            glide,
+        } => Phase::Wheel {
+            last,
+            total,
+            gesture,
+            raw: raw + d,
+            glide: glide.shifted(d.into()),
+        },
         other => other,
     }
+}
+
+/// Angle of the refresh spinner `elapsed` ms after it started (one turn a
+/// second), reduced in `f64` before casting to `f32` so large monotonic
+/// clocks stay precise.
+fn spin_angle(elapsed: f64) -> Radians {
+    let frac = elapsed.max(0.0).rem_euclid(1000.0) / 1000.0;
+    Radians(frac as f32 * 2.0 * PI)
 }
 
 /// The spokes of the refresh spinner, as an activity indicator of eight
@@ -889,20 +956,32 @@ impl ScrollState {
     pub fn spinner(&self, width: Points, refresh: bool) -> Option<(Point<Points>, Percentage)> {
         let y = self.y.0;
         let b = &self.behavior;
-        if self.horizontal
-            || y >= 0.0
-            || b.refresh_indicator.is_some()
-            || !(self.live.refreshing || refresh)
-        {
+        let active = self.live.refreshing || self.live.dismissing;
+        if self.horizontal || y >= 0.0 || b.refresh_indicator.is_some() || !(active || refresh) {
             return None;
         }
-        let progress = if self.live.refreshing {
+        let progress = if active {
             1.0
         } else {
             (-y / b.refresh_threshold().0).min(1.0)
         };
         let cy = b.content_inset.top.0 - y - b.refresh_inset().0 / 2.0;
         Some((point(width / 2.0, Points(cy)), Percentage(progress)))
+    }
+
+    /// Opacity (`0..=1`) of the refresh spinner: `1.0` while pulling or
+    /// refreshing, fading linearly to `0.0` as the offset retracts on dismiss.
+    pub fn spinner_opacity(&self) -> f32 {
+        if self.live.dismissing {
+            let inset = self.behavior.refresh_inset().0;
+            if inset > 0.0 {
+                (-self.y.0 / inset).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            1.0
+        }
     }
 
     /// Each sticky cell with how far it moves at the offset.
@@ -987,6 +1066,13 @@ fn moved_to(host: &impl ScrollHost, to: Offset) {
         let pulled =
             (!s.horizontal && (s.y.0 < 0.0 || to.y < 0.0)).then(|| Points((-to.y).max(0.0)));
         (s.x, s.y) = (Points(to.x), Points(to.y));
+        if !s.horizontal && to.y >= 0.0 {
+            s.live.dismissing = false;
+            if !s.live.refreshing {
+                s.live.spin_start = None;
+                s.live.spin = Radians(0.0);
+            }
+        }
         if s.indicator {
             s.live.shown = host.now();
             s.live.alpha = 1.0;
@@ -1111,7 +1197,7 @@ fn release(host: &impl ScrollHost, v: Offset, snap_velocity: f32) {
     };
     let past = |p: f32, min: f32, max: f32| p < min - 0.5 || p > max + 0.5;
     let room = |v: f32, p: f32, min: f32, max: f32| v > 0.0 && p < max || v < 0.0 && p > min;
-    if past(pos.x, min.x, max.x) || past(pos.y, min.y, max.y) {
+    if past(pos.x, min.x, max.x) || past(pos.y, min.y, max.y) || (min.y == 0.0 && pos.y < 0.0) {
         animate_to(host, pos.clamp((min, max)), ANIMATION, false, true);
     } else if let Some((target, distance)) = target {
         let duration = snap_duration(Points(distance), main);
@@ -1149,11 +1235,99 @@ fn ensure_ticking(host: &impl ScrollHost) {
 /// One frame of the view's motion at `now` (ms); false when there is
 /// nothing left to do, and the frame callback stops.
 pub fn frame(host: &impl ScrollHost, now: f64) -> bool {
-    let busy = tick(host, now);
-    if !busy {
-        host.scroll_mut(|s, _| s.live.ticking = false);
+    let left = tick(host, now);
+    if left == Left::Busy {
+        return true;
     }
-    busy
+    let now_for_timer = (left == Left::Hold).then(|| host.now());
+    let wake = host.scroll_mut(|s, _| {
+        s.live.ticking = false;
+        match (left, now_for_timer) {
+            // Nothing changes on screen until the hold ends: no frames until
+            // then, or following the end of a stream would draw every frame.
+            // Measure remaining hold from the current clock, not the frame
+            // timestamp, because `shown` was recorded from `host.now()`.
+            (Left::Hold, Some(current)) if !std::mem::replace(&mut s.live.hold_timer, true) => {
+                Some(indicator_hold_left(current - s.live.shown))
+            }
+            _ => None,
+        }
+    });
+    match wake {
+        Some(Some(Some(ms))) => {
+            if host.wake_after(ms) {
+                return false;
+            }
+            // Timer creation failed: clear the flag and stay on the frame
+            // callback path so the indicator still fades and future holds work.
+            host.scroll_mut(|s, _| {
+                s.live.hold_timer = false;
+                s.live.ticking = true;
+            });
+            true
+        }
+        Some(Some(None)) => {
+            // The hold already elapsed by `host.now()`: keep ticking to fade.
+            host.scroll_mut(|s, _| {
+                s.live.hold_timer = false;
+                s.live.ticking = true;
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// What [`hold_ended`] should do once the previous hold timer fires.
+enum HoldAction {
+    Done,
+    Rearm(u64),
+    Fade,
+}
+
+/// The wait [`frame`] asked of [`ScrollHost::wake_after`] is over: the frames
+/// that fade the indicator start, or the timer re-arms directly for the
+/// remaining hold if it was shown again since. A view out of the window gets
+/// no frames: its indicator is gone when it returns.
+#[doc(hidden)]
+pub fn hold_ended(host: &impl ScrollHost) {
+    let attached = host.attached();
+    let current = attached.then(|| host.now());
+    let action = host.scroll_mut(|s, _| {
+        s.live.hold_timer = false;
+        if !attached {
+            s.live.alpha = 0.0;
+            return HoldAction::Done;
+        }
+        if s.live.alpha <= 0.0 || s.live.ticking || matches!(s.live.phase, Phase::Thumb { .. }) {
+            return HoldAction::Done;
+        }
+        if let Some(ms) = indicator_hold_left(current.unwrap_or(0.0) - s.live.shown) {
+            s.live.hold_timer = true;
+            HoldAction::Rearm(ms)
+        } else {
+            HoldAction::Fade
+        }
+    });
+    match action {
+        Some(HoldAction::Rearm(ms)) => {
+            if !host.wake_after(ms) {
+                host.scroll_mut(|s, _| s.live.hold_timer = false);
+                ensure_ticking(host);
+            }
+        }
+        Some(HoldAction::Fade) => ensure_ticking(host),
+        _ => {}
+    }
+}
+
+/// What a scroll view has left to do after a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Done,
+    Busy,
+    /// Only the indicator's hold remains.
+    Hold,
 }
 
 /// When the view's motion next comes to something (ms, the clock
@@ -1183,8 +1357,9 @@ pub fn deadline(host: &impl ScrollHost, now: f64) -> Option<f64> {
         Phase::Wheel {
             last,
             gesture: false,
+            glide,
             ..
-        } => last + WHEEL_IDLE,
+        } => (last + WHEEL_IDLE).max(glide.end()),
         _ => return None,
     };
     // A millisecond past it: a frame there finds it ended whatever the
@@ -1197,14 +1372,60 @@ pub fn deadline(host: &impl ScrollHost, now: f64) -> Option<f64> {
 pub fn detached(host: &impl ScrollHost) {
     set_phase(host, Phase::Idle);
     report(host);
-    host.scroll_mut(|s, _| s.live.ticking = false);
+    host.scroll_mut(|s, _| {
+        s.live.ticking = false;
+        s.live.dismissing = false;
+        if !s.live.refreshing {
+            s.live.spin_start = None;
+            s.live.spin = Radians(0.0);
+        }
+    });
 }
 
-fn tick(host: &impl ScrollHost, now: f64) -> bool {
+/// Cancels an active input gesture (drag, thumb, wheel, or pinch) when its
+/// scroll view leaves the tree: returns to idle without firing release actions
+/// such as pull-to-refresh or starting a glide or zoom spring, and clamps any
+/// rubber-banded zoom or offset back within rest limits.
+///
+/// Unlike [`detached`], this leaves `live.ticking` untouched so an already
+/// registered frame callback is not duplicated if the view is re-inserted.
+pub fn cancel_input(host: &impl ScrollHost) {
+    set_phase(host, Phase::Idle);
+    let clamped = host.scroll(|s, size| {
+        let zoom = if s.zooms() {
+            limit_zoom(&s.behavior, s.zoom, false)
+        } else {
+            s.zoom
+        };
+        if zoom != s.zoom {
+            let center = Offset::new(size.width.0 / 2.0, size.height.0 / 2.0);
+            (Some((zoom, s.content_at(size, center), center)), None)
+        } else {
+            let pos = s.pos();
+            let rest = pos.clamp(s.range(size));
+            (None, (rest != pos).then_some(rest))
+        }
+    });
+    if let Some((Some((zoom, c, center)), _)) = clamped {
+        zoom_at(host, zoom, c, center);
+    } else if let Some((None, Some(rest))) = clamped {
+        moved_to(host, rest);
+    }
+    host.scroll_mut(|s, _| {
+        s.live.dismissing = false;
+        if !s.live.refreshing {
+            s.live.spin_start = None;
+            s.live.spin = Radians(0.0);
+        }
+    });
+    report(host);
+}
+
+fn tick(host: &impl ScrollHost, now: f64) -> Left {
     let Some((phase, pos, rate, (min, max))) =
         host.scroll(|s, size| (s.live.phase, s.pos(), rate(&s.behavior), s.range(size)))
     else {
-        return false;
+        return Left::Done;
     };
     match phase {
         Phase::Glide { velocity, last } => {
@@ -1271,38 +1492,52 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
             }
         }
         Phase::Wheel {
+            gesture: false,
+            raw,
+            glide,
+            ..
+        } if now < glide.end() => {
+            moved_to(host, glide.value(raw.into(), now).into());
+        }
+        Phase::Wheel {
             last,
             total,
             gesture: false,
+            raw,
+            glide,
         } if now - last > WHEEL_IDLE => {
-            // A mouse wheel came to rest: snapping views move on to the
-            // next snap point in the wheel's direction.
+            // A mouse wheel came to rest (a glide where it was going):
+            // snapping views move on to the next snap point in the wheel's
+            // direction, and a view pulled past an edge bounces back.
+            if glide != wheel_glide::Glide::default() {
+                moved_to(host, raw);
+            }
             set_phase(host, Phase::Idle);
             let snaps = host
                 .scroll(|s, _| s.behavior.snaps() || s.behavior.paging)
                 .unwrap_or(false);
-            if snaps {
-                let v = if total.abs() >= 1.0 {
-                    total.signum() * WHEEL_SNAP
-                } else {
-                    0.0
-                };
-                release(host, Offset::default(), v);
+            let v = if snaps && total.abs() >= 1.0 {
+                total.signum() * WHEEL_SNAP
             } else {
-                emit(host, EventKind::ScrollEnd);
-            }
+                0.0
+            };
+            release(host, Offset::default(), v);
         }
-        Phase::Idle if pos.x > max.x.max(min.x) + 0.5 || pos.y > max.y.max(min.y) + 0.5 => {
-            moved_to(
-                host,
-                Offset::new(pos.x.min(max.x.max(min.x)), pos.y.min(max.y.max(min.y))),
-            )
+        Phase::Idle
+            if pos.x < min.x - 0.5
+                || pos.x > max.x.max(min.x) + 0.5
+                || pos.y < min.y - 0.5
+                || pos.y > max.y.max(min.y) + 0.5
+                || (min.y == 0.0 && pos.y < 0.0) =>
+        {
+            moved_to(host, pos.clamp((min, max)))
         }
         _ => {}
     }
     report(host);
-    let Some((busy, redraw)) = host.scroll_mut(|s, _| {
+    let Some((left, redraw)) = host.scroll_mut(|s, _| {
         let mut redraw = false;
+        let mut hold = None;
         let mut busy = !matches!(
             s.live.phase,
             Phase::Idle
@@ -1314,30 +1549,46 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
             // A held thumb stays until it is let go (`thumb_end`).
             s.live.shown = now;
         } else if s.live.alpha > 0.0 {
-            let alpha = indicator_alpha(now - s.live.shown);
+            let since = now - s.live.shown;
+            let alpha = indicator_alpha(since);
             if alpha != s.live.alpha {
                 s.live.alpha = alpha;
                 redraw = true;
             }
-            busy |= alpha > 0.0;
+            hold = indicator_hold_left(since);
+            busy |= alpha > 0.0 && hold.is_none();
+        }
+        if matches!(s.live.phase, Phase::Idle) && s.live.dismissing {
+            s.live.dismissing = false;
+            if !s.live.refreshing {
+                s.live.spin_start = None;
+                s.live.spin = Radians(0.0);
+            }
+            redraw = true;
         }
         if !s.horizontal
             && s.offset() < 0.0
-            && s.live.refreshing
+            && (s.live.refreshing || s.live.dismissing)
             && s.behavior.refresh_indicator.is_none()
         {
-            s.live.spin = Radians(((now / 1000.0) as f32 * 2.0 * PI) % (2.0 * PI));
+            let start = *s.live.spin_start.get_or_insert(now);
+            s.live.spin = spin_angle(now - start);
             redraw = true;
             busy = true;
         }
-        (busy, redraw)
+        let left = match hold {
+            _ if busy => Left::Busy,
+            Some(_) => Left::Hold,
+            None => Left::Done,
+        };
+        (left, redraw)
     }) else {
-        return false;
+        return Left::Done;
     };
     if redraw {
         host.redraw();
     }
-    busy
+    left
 }
 
 // Mount items.
@@ -1475,6 +1726,15 @@ pub fn refreshing(host: &impl ScrollHost, refreshing: bool) {
             return None;
         }
         s.live.refreshing = refreshing;
+        if refreshing {
+            s.live.dismissing = false;
+        } else if s.offset() < 0.0 {
+            s.live.dismissing = true;
+        } else {
+            s.live.dismissing = false;
+            s.live.spin_start = None;
+            s.live.spin = Radians(0.0);
+        }
         Some((
             s.offset(),
             matches!(s.live.phase, Phase::Drag { .. }),
@@ -1693,7 +1953,19 @@ pub fn drag_begin(host: &impl ScrollHost) {
         return;
     }
     interrupt(host);
-    let start = host.scroll(|s, _| s.pos()).unwrap_or_default();
+    let (start, cleared) = host
+        .scroll_mut(|s, _| {
+            let cleared = !s.live.refreshing && std::mem::take(&mut s.live.dismissing);
+            if cleared {
+                s.live.spin_start = None;
+                s.live.spin = Radians(0.0);
+            }
+            (s.pos(), cleared)
+        })
+        .unwrap_or_default();
+    if cleared {
+        host.redraw();
+    }
     set_phase(
         host,
         Phase::Drag {
@@ -1779,7 +2051,10 @@ pub fn drag_end(host: &impl ScrollHost, vx: f32, vy: f32) {
     emit(host, EventKind::ScrollDragEnd);
     if refresh {
         // Shown right away, as UIRefreshControl does; JS turns it off.
-        host.scroll_mut(|s, _| s.live.refreshing = true);
+        host.scroll_mut(|s, _| {
+            s.live.refreshing = true;
+            s.live.dismissing = false;
+        });
         host.event(EventKind::Refresh, EventPayload::None);
     }
     release(host, v, 0.0);
@@ -1880,6 +2155,8 @@ pub fn wheel_begin(host: &impl ScrollHost) {
             last: host.now(),
             total: 0.0,
             gesture: true,
+            raw: Offset::default(),
+            glide: wheel_glide::Glide::default(),
         },
     );
     emit(host, EventKind::ScrollDragStart);
@@ -1888,18 +2165,73 @@ pub fn wheel_begin(host: &impl ScrollHost) {
 /// Scrolls the view by `delta` (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub fn wheel(host: &impl ScrollHost, delta: Point<Points>) {
+    wheel_by(host, delta, false);
+}
+
+/// A mouse wheel's notch of `delta` on a view that [`smooth_wheel`]s: it
+/// glides there as Chromium's does ([`wheel_glide`]), and a notch during
+/// the glide moves where it goes on from where the last one pointed, at the
+/// speed it has, so a run of notches is one motion. It settles as
+/// [`wheel`] does.
+#[doc(hidden)]
+pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>) {
+    wheel_by(host, delta, true);
+}
+
+/// Whether a mouse wheel's notches glide on the view (`smoothWheel`): not
+/// where they step through snap points or pages, or zoom.
+#[doc(hidden)]
+pub fn smooth_wheel(host: &impl ScrollHost) -> bool {
+    host.scroll(|s, _| {
+        s.behavior.smooth_wheel && !s.zooms() && !s.behavior.snaps() && !s.behavior.paging
+    })
+    .unwrap_or(false)
+}
+
+/// A notch's `delta` (points the platform gave it, `line` points a line
+/// along each axis) in the view's own lines (`wheelLineHeight`), when it
+/// sets them.
+#[doc(hidden)]
+pub fn wheel_line(
+    host: &impl ScrollHost,
+    delta: Point<Points>,
+    line: Point<Points>,
+) -> Point<Points> {
+    let height = host
+        .scroll(|s, _| s.behavior.wheel_line_height)
+        .unwrap_or(Points::ZERO)
+        .0;
+    let axis = |d: Points, line: Points| {
+        if height > 0.0 && line.0 > 0.0 {
+            Points(d.0 * height / line.0)
+        } else {
+            d
+        }
+    };
+    point(axis(delta.x, line.x), axis(delta.y, line.y))
+}
+
+fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
     let (dx, dy) = (delta.x.0, delta.y.0);
     if !enabled(host) {
         return;
     }
-    let (gesture, total) = match phase(host) {
-        Phase::Wheel { gesture, total, .. } => (gesture, total),
+    let (gesture, total, last) = match phase(host) {
+        Phase::Wheel {
+            gesture,
+            total,
+            raw,
+            glide,
+            ..
+        } => (gesture, total, (!gesture).then_some((raw, glide))),
         _ => {
             interrupt(host);
-            (false, 0.0)
+            (false, 0.0, None)
         }
     };
-    let Some((pos, total)) = host.scroll(|s, size| {
+    let smooth = smooth && !gesture;
+    let now = host.now();
+    let Some((pos, to, total)) = host.scroll(|s, size| {
         let (min, max) = s.range(size);
         let d = if s.zooms() {
             Offset::new(dx, dy)
@@ -1912,31 +2244,63 @@ pub fn wheel(host: &impl ScrollHost, delta: Point<Points>) {
             Offset::new(dy, 0.0)
         };
         let pos = s.pos();
+        // A smooth wheel's notches add up from where the last one pointed,
+        // not from where its glide has got to.
+        let from = match last {
+            Some((raw, _)) if smooth => raw,
+            _ => pos,
+        };
         // Past an edge (the refresh space) wheels only move back.
         let one =
             |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
         (
-            Offset::new(one(pos.x, d.x, min.x, max.x), one(pos.y, d.y, min.y, max.y)),
+            pos,
+            Offset::new(
+                one(from.x, d.x, min.x, max.x),
+                one(from.y, d.y, min.y, max.y),
+            ),
             total + d.along(s.horizontal),
         )
     }) else {
         return;
     };
+    let glide = match last {
+        _ if !smooth => wheel_glide::Glide::default(),
+        Some((raw, g)) if now < g.end() => g.retargeted(raw.into(), to.into(), now),
+        _ => wheel_glide::Glide::new(pos.into(), to.into(), now),
+    };
     set_phase(
         host,
         Phase::Wheel {
-            last: host.now(),
+            last: now,
             total,
             gesture,
+            raw: to,
+            glide,
         },
     );
-    moved_to(host, pos);
+    if !smooth {
+        moved_to(host, to);
+    }
     ensure_ticking(host);
 }
 
 /// The wheel scroll ended at a velocity of `(vx, vy)` points per second
 /// (0 for wheels without momentum).
 pub fn wheel_end(host: &impl ScrollHost, vx: f32, vy: f32) {
+    end_wheel(host, vx, vy, true);
+}
+
+/// The wheel scroll came to rest where it is, its momentum spent (Windows'
+/// precision touchpads, whose system glide comes as more deltas before
+/// the scroll ends): a snapping view settles on its nearest snap point,
+/// as browsers' scroll snapping does, rather than moving on in the
+/// scroll's direction as a mouse wheel's notches do.
+pub fn wheel_settle(host: &impl ScrollHost) {
+    end_wheel(host, 0.0, 0.0, false);
+}
+
+fn end_wheel(host: &impl ScrollHost, vx: f32, vy: f32, onward: bool) {
     let Phase::Wheel { gesture, total, .. } = phase(host) else {
         return;
     };
@@ -1958,12 +2322,65 @@ pub fn wheel_end(host: &impl ScrollHost, vx: f32, vy: f32) {
     if gesture {
         emit(host, EventKind::ScrollDragEnd);
     }
-    let snap = if v == Offset::default() && total.abs() >= 1.0 {
+    let snap = if onward && v == Offset::default() && total.abs() >= 1.0 {
         total.signum() * WHEEL_SNAP
     } else {
         0.0
     };
     release(host, v, snap);
+}
+
+/// Duration of a mouse wheel notch's animated scroll (ms), as browsers and
+/// Windows' own lists glide a notch; notches that follow retarget it.
+const WHEEL_STEP_ANIMATION: f64 = 150.0;
+
+/// Scrolls the view by one notch of a mouse wheel, `delta` (positive
+/// toward the end), animated: a notch while one runs adds to where it is
+/// headed, so a spun wheel scrolls on smoothly. Views that snap, page or
+/// zoom take it as [`wheel`] does (they settle on a snap point when the
+/// notches stop), as does a view pulled past an edge.
+pub fn wheel_step(host: &impl ScrollHost, delta: Point<Points>) {
+    if !enabled(host) {
+        return;
+    }
+    let Some(target) = host.scroll(|s, size| {
+        if s.zooms() || s.behavior.snaps() || s.behavior.paging {
+            return None;
+        }
+        let (min, max) = s.limits(size);
+        let max = max.max(min);
+        let (dx, dy) = (delta.x.0, delta.y.0);
+        let d = if !s.horizontal {
+            dy
+        } else if dx != 0.0 {
+            if s.mirrored { -dx } else { dx }
+        } else {
+            // Vertical wheels scroll horizontal views too.
+            dy
+        };
+        let pos = s.offset();
+        if pos < min - 0.5 || pos > max + 0.5 {
+            return None;
+        }
+        Some((s.goal() + d).clamp(min, max))
+    }) else {
+        return;
+    };
+    let Some(to) = target else {
+        wheel(host, delta);
+        return;
+    };
+    if matches!(phase(host), Phase::Wheel { gesture: true, .. }) {
+        // A touchpad's scroll is going on: it keeps the view.
+        return;
+    }
+    let goal = host.scroll(|s, _| s.goal()).unwrap_or(to);
+    if (to - goal).abs() < 0.5 {
+        // Headed there already (at an edge): nothing changes.
+        return;
+    }
+    interrupt(host);
+    animate_along(host, to, WHEEL_STEP_ANIMATION, false, true);
 }
 
 // The keyboard.
@@ -2116,7 +2533,14 @@ fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
 /// shows, as iOS and Android do for the focused field; how far it moves
 /// (0 when it shows already). Backends call it on each scroll view around
 /// the field, innermost first, less what the inner ones moved.
+///
+/// A view the user is holding (a content drag or a grabbed indicator)
+/// stays where they put it: a reveal then would end their gesture, and
+/// what they point at is in view anyway.
 pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
+    if matches!(phase(host), Phase::Drag { .. } | Phase::Thumb { .. }) {
+        return Points(0.0);
+    }
     let (start, len) = (start.0, len.0);
     let Some((base, pos, dim, min, max)) = host.scroll(|s, size| {
         let (min, max) = s.limits(size);
@@ -2250,6 +2674,12 @@ mod tests {
         assert_eq!(sticky_shift(p(150.0), p(100.0), p(300.0)), p(50.0));
         assert_eq!(sticky_shift(p(500.0), p(100.0), p(300.0)), p(200.0));
         assert_eq!(sticky_shift(p(500.0), p(100.0), p(f32::INFINITY)), p(400.0));
+        // An end inset travels the other way: from the containing block's
+        // start, to the normal place.
+        assert_eq!(sticky_shift(p(0.0), p(300.0), p(100.0)), p(-200.0));
+        assert_eq!(sticky_shift(p(150.0), p(300.0), p(100.0)), p(-150.0));
+        assert_eq!(sticky_shift(p(300.0), p(300.0), p(100.0)), p(0.0));
+        assert_eq!(sticky_shift(p(500.0), p(300.0), p(100.0)), p(0.0));
     }
 
     #[test]
@@ -2639,25 +3069,219 @@ mod tests {
         assert_eq!(s.spinner(Points(300.0), true), None);
     }
 
-    /// A vertical view 500 tall the tests drive by hand: the clock stays
-    /// at 0, frames run when called.
+    #[test]
+    fn refresh_dismissal_keeps_spinning_and_large_clocks_stay_precise() {
+        let host = TestHost::new(scroll_state((300.0, 1000.0), false));
+        refreshing(&host, true);
+        // Complete the reveal to -56 and spin one spoke step on a monotonic clock.
+        assert!(host.tick(ANIMATION));
+        assert_eq!(host.state.borrow().y, Points(-56.0));
+        assert!(host.tick(ANIMATION + 125.0));
+        let before = host.state.borrow().live.spin;
+        assert!((before.0 - PI / 4.0).abs() < 1e-5, "{before:?}");
+
+        // Ending refresh while pulled enters dismissing: keeps full spinning
+        // progress instead of snapping to 56/64 = 0.875, even without onRefresh.
+        refreshing(&host, false);
+        assert_eq!(
+            host.state
+                .borrow()
+                .spinner(Points(300.0), true)
+                .map(|s| s.1),
+            Some(Percentage(1.0))
+        );
+        assert_eq!(
+            host.state
+                .borrow()
+                .spinner(Points(300.0), false)
+                .map(|s| s.1),
+            Some(Percentage(1.0))
+        );
+        assert_eq!(host.state.borrow().spinner_opacity(), 1.0);
+
+        // Mid-retraction on the same monotonic clock: keeps full progress,
+        // fades opacity with the remaining pull, and advances spin continuously
+        // from `before` without resetting `spin_start`.
+        assert!(host.tick(ANIMATION + 125.0 + 150.0));
+        let mid_y = host.state.borrow().y.0;
+        assert!(mid_y < 0.0 && mid_y > -56.0, "{mid_y}");
+        assert_eq!(
+            host.state
+                .borrow()
+                .spinner(Points(300.0), true)
+                .map(|s| s.1),
+            Some(Percentage(1.0))
+        );
+        let mid_opacity = host.state.borrow().spinner_opacity();
+        assert!(
+            (mid_opacity - (-mid_y / 56.0)).abs() < 1e-5 && mid_opacity > 0.0 && mid_opacity < 1.0,
+            "{mid_opacity}"
+        );
+        let mid_spin = host.state.borrow().live.spin;
+        assert!(
+            mid_spin.0 > before.0 && (mid_spin.0 - spin_angle(275.0).0).abs() < 1e-5,
+            "before={before:?} mid={mid_spin:?}"
+        );
+
+        // Settled back at 0: spinner hides, dismissing clears, and a fresh
+        // pull uses pull progress again.
+        host.tick(ANIMATION + 125.0 + ANIMATION);
+        assert_eq!(host.state.borrow().y, Points(0.0));
+        assert_eq!(host.state.borrow().spinner(Points(300.0), true), None);
+        assert_eq!(host.state.borrow().spinner_opacity(), 1.0);
+        assert!(!host.tick(ANIMATION + 125.0 + ANIMATION + 16.0));
+        host.state.borrow_mut().y = Points(-32.0);
+        assert_eq!(
+            host.state
+                .borrow()
+                .spinner(Points(300.0), true)
+                .map(|s| s.1),
+            Some(Percentage(0.5))
+        );
+        assert_eq!(host.state.borrow().spinner_opacity(), 1.0);
+
+        // With `contentInset.top = 48`, the spinner center stays well inside
+        // the viewport up to the final frame and fades smoothly to 0 instead of
+        // popping out at full opacity.
+        let mut inset_state = scroll_state((300.0, 1000.0), false);
+        inset_state.behavior.content_inset.top = Points(48.0);
+        let host = TestHost::new(inset_state);
+        refreshing(&host, true);
+        assert!(host.tick(ANIMATION));
+        assert_eq!(
+            host.state
+                .borrow()
+                .spinner(Points(300.0), true)
+                .map(|(c, p)| (c.y.0, p)),
+            Some((76.0, Percentage(1.0)))
+        );
+        refreshing(&host, false);
+        assert!(host.tick(ANIMATION + 250.0));
+        let (center, progress) = host.state.borrow().spinner(Points(300.0), true).unwrap();
+        let near_end_opacity = host.state.borrow().spinner_opacity();
+        assert!(center.y.0 > 20.0, "center stays in viewport: {center:?}");
+        assert_eq!(progress, Percentage(1.0));
+        assert!(
+            near_end_opacity > 0.0 && near_end_opacity < 0.1,
+            "{near_end_opacity}"
+        );
+        host.tick(ANIMATION + ANIMATION);
+        assert_eq!(host.state.borrow().spinner(Points(300.0), true), None);
+
+        // Wheel input interrupting dismissal retracts cleanly after WHEEL_IDLE
+        // instead of stranding at -46pt and spinning forever.
+        let host = TestHost::new(scroll_state((300.0, 1000.0), false));
+        refreshing(&host, true);
+        assert!(host.tick(ANIMATION));
+        refreshing(&host, false);
+        wheel(&host, pt(0.0, 10.0));
+        assert_eq!(host.state.borrow().y, Points(-46.0));
+        let settled_wheel = ANIMATION + WHEEL_IDLE + 1.0;
+        assert!(host.tick(settled_wheel));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Animate { to, .. } if to.y == 0.0
+        ));
+        assert!(host.tick(settled_wheel + 150.0));
+        let bounce_y = host.state.borrow().y.0;
+        assert!(bounce_y < 0.0 && bounce_y > -46.0, "{bounce_y}");
+        host.tick(settled_wheel + ANIMATION);
+        assert_eq!(host.state.borrow().y, Points(0.0));
+        assert_eq!(host.state.borrow().spinner(Points(300.0), true), None);
+        assert!(!host.tick(10_000.0));
+
+        // Sub-half-point offset left by an interrupting wheel also snaps back
+        // to 0 and stops frame callbacks.
+        let host = TestHost::new(scroll_state((300.0, 1000.0), false));
+        refreshing(&host, true);
+        assert!(host.tick(ANIMATION));
+        refreshing(&host, false);
+        wheel(&host, pt(0.0, 55.7));
+        assert!((host.state.borrow().y.0 - -0.3).abs() < 1e-4);
+        assert!(!host.tick(ANIMATION + WHEEL_IDLE + 1.0));
+        assert_eq!(host.state.borrow().y, Points(0.0));
+        assert_eq!(host.state.borrow().spinner(Points(300.0), true), None);
+
+        // A new drag or detach during dismissal clears `dismissing`.
+        let host = TestHost::new(scroll_state((300.0, 1000.0), false));
+        refreshing(&host, true);
+        assert!(host.tick(ANIMATION));
+        refreshing(&host, false);
+        drag_begin(&host);
+        assert_eq!(host.state.borrow().spinner_opacity(), 1.0);
+        assert_eq!(
+            host.state
+                .borrow()
+                .spinner(Points(300.0), true)
+                .map(|s| s.1),
+            Some(Percentage(56.0 / 64.0))
+        );
+        drag_end(&host, 0.0, 0.0);
+        host.tick(ANIMATION + ANIMATION);
+        assert_eq!(host.state.borrow().y, Points(0.0));
+
+        let host = TestHost::new(scroll_state((300.0, 1000.0), false));
+        refreshing(&host, true);
+        assert!(host.tick(ANIMATION));
+        refreshing(&host, false);
+        detached(&host);
+        assert!(!host.state.borrow().live.dismissing);
+
+        // A monotonic clock past 115 days (where `f32` seconds lose sub-second
+        // precision) still advances through all 8 spokes evenly.
+        let mut s = scroll_state((300.0, 1000.0), false);
+        s.y = Points(-56.0);
+        s.live.refreshing = true;
+        let host = TestHost::new(s);
+        let base = 10_000_000_000.0;
+        for step in 0..8 {
+            assert!(host.tick(base + step as f64 * 125.0));
+            let spin = host.state.borrow().live.spin;
+            let brightest = spokes(Percentage(1.0), spin)
+                .enumerate()
+                .max_by(|a, b| a.1.1.total_cmp(&b.1.1))
+                .map(|(i, _)| i);
+            assert_eq!(brightest, Some(step));
+        }
+    }
+
+    /// A vertical view 500 tall the tests drive by hand: the clock starts
+    /// at 0 and advances when [`TestHost::tick`] runs a frame.
     struct TestHost {
         state: std::cell::RefCell<ScrollState>,
+        clock: std::cell::Cell<f64>,
+        attached: std::cell::Cell<bool>,
+        fail_wake: std::cell::Cell<bool>,
         redraws: std::cell::Cell<u32>,
+        ticks_started: std::cell::Cell<u32>,
+        /// Delays asked of [`ScrollHost::wake_after`], in order.
+        wakes: std::cell::RefCell<Vec<u64>>,
         /// What it reported, in order: `zoom <scale>` and `scroll <x> <y>`.
         reports: std::cell::RefCell<Vec<String>>,
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
+        events: std::cell::RefCell<Vec<EventKind>>,
     }
 
     impl TestHost {
         fn new(state: ScrollState) -> Self {
             Self {
                 state: std::cell::RefCell::new(state),
+                clock: std::cell::Cell::new(0.0),
+                attached: std::cell::Cell::new(true),
+                fail_wake: std::cell::Cell::new(false),
                 redraws: std::cell::Cell::new(0),
+                ticks_started: std::cell::Cell::new(0),
+                wakes: Default::default(),
                 reports: Default::default(),
                 key_moves: Default::default(),
+                events: Default::default(),
             }
+        }
+
+        fn tick(&self, now: f64) -> bool {
+            self.clock.set(now);
+            frame(self, now)
         }
     }
 
@@ -2669,12 +3293,14 @@ mod tests {
             Some(f(&mut self.state.borrow_mut(), sz(300.0, 500.0)))
         }
         fn now(&self) -> f64 {
-            0.0
+            self.clock.get()
         }
         fn listens(&self, _: EventKind) -> bool {
             true
         }
-        fn event(&self, _: EventKind, _: EventPayload) {}
+        fn event(&self, kind: EventKind, _: EventPayload) {
+            self.events.borrow_mut().push(kind);
+        }
         fn report(&self, offset: Point<Points>, _: u32) {
             let line = format!("scroll {} {}", offset.x.0, offset.y.0);
             self.reports.borrow_mut().push(line);
@@ -2692,9 +3318,145 @@ mod tests {
             self.redraws.set(self.redraws.get() + 1);
         }
         fn attached(&self) -> bool {
+            self.attached.get()
+        }
+        fn start_ticking(&self) {
+            self.ticks_started.set(self.ticks_started.get() + 1);
+        }
+        fn wake_after(&self, ms: u64) -> bool {
+            if self.fail_wake.get() {
+                return false;
+            }
+            self.wakes.borrow_mut().push(ms);
             true
         }
-        fn start_ticking(&self) {}
+    }
+
+    #[test]
+    fn indicator_hold_pauses_the_frame_clock_until_fade() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert_eq!(host.ticks_started.get(), 1);
+        assert_eq!(host.state.borrow().live.alpha, 1.0);
+
+        // On the first idle frame during the hold, the frame callback stops
+        // and schedules one wake-up for the remaining hold duration.
+        assert!(!host.tick(100.0));
+        assert_eq!(*host.wakes.borrow(), [(INDICATOR_HOLD - 100.0) as u64]);
+
+        // Another scroll while the wake-up is already armed restarts ticking
+        // without scheduling a duplicate wake-up when it pauses again.
+        host.clock.set(300.0);
+        scroll_by(&host, pt(0.0, 50.0));
+        assert_eq!(host.ticks_started.get(), 2);
+        assert!(!host.tick(300.0));
+        assert_eq!(*host.wakes.borrow(), [(INDICATOR_HOLD - 100.0) as u64]);
+
+        // When the original wake-up fires before the refreshed hold expires,
+        // it re-arms directly for the remaining hold without waking a frame.
+        host.clock.set(INDICATOR_HOLD);
+        hold_ended(&host);
+        assert_eq!(host.ticks_started.get(), 2);
+        assert_eq!(*host.wakes.borrow(), [(INDICATOR_HOLD - 100.0) as u64, 300]);
+
+        // Once the hold has elapsed, hold_ended resumes ticking for the fade
+        // until alpha reaches 0.
+        host.clock.set(300.0 + INDICATOR_HOLD);
+        hold_ended(&host);
+        assert_eq!(host.ticks_started.get(), 3);
+        assert!(host.tick(300.0 + INDICATOR_HOLD + INDICATOR_FADE / 2.0));
+        assert!(host.state.borrow().live.alpha > 0.0 && host.state.borrow().live.alpha < 1.0);
+        assert!(!host.tick(300.0 + INDICATOR_HOLD + INDICATOR_FADE));
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+    }
+
+    #[test]
+    fn failed_wake_timer_keeps_ticking_and_does_not_wedge_future_holds() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        host.fail_wake.set(true);
+        scroll_by(&host, pt(0.0, 100.0));
+
+        // When timer creation fails, frame() stays on the frame callback path
+        // instead of dropping ticking with hold_timer stuck true.
+        assert!(host.tick(100.0));
+        assert!(host.wakes.borrow().is_empty());
+        assert!(host.tick(INDICATOR_HOLD + INDICATOR_FADE / 2.0));
+        assert!(!host.tick(INDICATOR_HOLD + INDICATOR_FADE));
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+
+        // Once timer scheduling works again, a subsequent scroll pauses normally.
+        host.fail_wake.set(false);
+        host.clock.set(2000.0);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert!(!host.tick(2000.0));
+        assert_eq!(*host.wakes.borrow(), [INDICATOR_HOLD as u64]);
+    }
+
+    #[test]
+    fn hold_timer_uses_current_clock_when_frame_timestamp_lags_shown() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        host.clock.set(200.0);
+        scroll_by(&host, pt(0.0, 100.0));
+        // Even if the frame callback carries an earlier timestamp (100 ms),
+        // the timer delay is measured from host.now() (200 ms), not 100 ms.
+        assert!(!frame(&host, 100.0));
+        assert_eq!(*host.wakes.borrow(), [INDICATOR_HOLD as u64]);
+    }
+
+    #[test]
+    fn hold_ended_clears_indicator_when_detached_and_skips_tick_when_hidden() {
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert_eq!(host.state.borrow().live.alpha, 1.0);
+        assert!(!host.tick(0.0));
+        let starts = host.ticks_started.get();
+        host.attached.set(false);
+        hold_ended(&host);
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+        assert_eq!(host.ticks_started.get(), starts);
+
+        // If indicators were turned off before the timer fired, hold_ended
+        // does not wake the frame clock unnecessarily.
+        let mut s = scroll_state((300.0, 2000.0), false);
+        s.indicator = true;
+        let host = TestHost::new(s);
+        scroll_by(&host, pt(0.0, 100.0));
+        assert_eq!(host.state.borrow().live.alpha, 1.0);
+        assert!(!host.tick(0.0));
+        let starts = host.ticks_started.get();
+        config(&host, false, false, false, false);
+        assert_eq!(host.state.borrow().live.alpha, 0.0);
+        hold_ended(&host);
+        assert_eq!(host.ticks_started.get(), starts);
+    }
+
+    #[test]
+    fn a_reveal_leaves_a_grabbed_indicator_alone() {
+        // nsh#3976: pointing at a menu row beside the thumb focuses it;
+        // its reveal must not end the thumb drag.
+        let host = TestHost::new(scroll_state((300.0, 10_000.0), false));
+        thumb_begin(&host);
+        assert_eq!(reveal(&host, Points(490.0), Points(32.0)), Points(0.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Thumb { .. }
+        ));
+        thumb_move(&host, pt(0.0, 100.0));
+        assert!(host.state.borrow().y.0 > 100.0);
+
+        // Once released, a reveal scrolls again.
+        thumb_end(&host);
+        let y = host.state.borrow().y.0;
+        assert!(reveal(&host, Points(490.0), Points(32.0)).0 > 0.0);
+        assert!(host.state.borrow().goal() > y);
     }
 
     #[test]
@@ -2720,6 +3482,131 @@ mod tests {
         key_scroll(&host, KeyMove::Points(KEY_LINE), true);
         assert_eq!(host.state.borrow().goal(), 1000.0 - KEY_LINE.0);
         assert_eq!(*host.key_moves.borrow(), [KeyMove::Points(KEY_LINE)]);
+    }
+
+    #[test]
+    fn wheel_notches_glide_and_add_up_where_the_scroll_is_headed() {
+        let host = TestHost::new(scroll_state((300.0, 10_000.0), false));
+        let notch = |dy: f32| wheel_step(&host, pt(0.0, dy));
+        notch(48.0);
+        // It eases there instead of jumping.
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(host.state.borrow().goal(), 48.0);
+        // A notch during the glide adds to its goal.
+        notch(48.0);
+        assert_eq!(host.state.borrow().goal(), 96.0);
+        frame(&host, WHEEL_STEP_ANIMATION);
+        assert_eq!(host.state.borrow().y.0, 96.0);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        // The goal stays within the content.
+        notch(-1000.0);
+        assert_eq!(host.state.borrow().goal(), 0.0);
+        frame(&host, WHEEL_STEP_ANIMATION);
+        notch(-48.0);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+
+        // A snapping view settles on its snap points as with an unanimated
+        // wheel: the notch moves it at once.
+        let mut paging = scroll_state((300.0, 10_000.0), false);
+        paging.behavior.paging = true;
+        let host = TestHost::new(paging);
+        wheel_step(&host, pt(0.0, 48.0));
+        assert_eq!(host.state.borrow().y.0, 48.0);
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Wheel { gesture: false, .. }
+        ));
+    }
+
+    #[test]
+    fn smooth_wheel_notches_glide_on_chromiums_curve() {
+        let mut smooth = scroll_state((300.0, 10_000.0), false);
+        smooth.behavior.smooth_wheel = true;
+        let host = TestHost::new(smooth);
+        assert!(smooth_wheel(&host));
+        wheel_smooth(&host, pt(0.0, 40.0));
+        // It eases there instead of jumping.
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        frame(&host, 60.0);
+        let y = host.state.borrow().y.0;
+        assert!(y > 0.0 && y < 40.0, "{y}");
+        // A notch during the glide goes on from where the last pointed.
+        wheel_smooth(&host, pt(0.0, 40.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Wheel { gesture: false, raw, .. } if raw.y == 80.0
+        ));
+        // It arrives, then rests there once the notches stop.
+        let mut now = 60.0;
+        while let Some(next) = deadline(&host, now) {
+            now = next;
+            frame(&host, now);
+        }
+        assert_eq!(host.state.borrow().y.0, 80.0);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+
+        // Without it, or where notches step through snap points, they do
+        // not glide.
+        let host = TestHost::new(scroll_state((300.0, 10_000.0), false));
+        assert!(!smooth_wheel(&host));
+        let mut paging = scroll_state((300.0, 10_000.0), false);
+        paging.behavior.smooth_wheel = true;
+        paging.behavior.paging = true;
+        assert!(!smooth_wheel(&TestHost::new(paging)));
+    }
+
+    #[test]
+    fn wheel_line_height_rescales_a_notch() {
+        let mut lines = scroll_state((300.0, 10_000.0), false);
+        let host = TestHost::new(lines.clone());
+        // The platform's own line by default.
+        assert_eq!(
+            wheel_line(&host, pt(0.0, 30.0), pt(10.0, 10.0)),
+            pt(0.0, 30.0)
+        );
+        lines.behavior.wheel_line_height = Points(40.0);
+        let host = TestHost::new(lines);
+        // Three lines of 10 points become three of 40.
+        assert_eq!(
+            wheel_line(&host, pt(0.0, 30.0), pt(10.0, 10.0)),
+            pt(0.0, 120.0)
+        );
+        // Each axis by its own line (Linux's grow with the view).
+        assert_eq!(
+            wheel_line(&host, pt(25.0, 30.0), pt(25.0, 15.0)),
+            pt(40.0, 80.0)
+        );
+    }
+
+    #[test]
+    fn a_settled_touchpad_scroll_snaps_to_the_nearest_page() {
+        // Pages of 500 pt; the view rests on the second.
+        let paged = || {
+            let mut s = scroll_state((300.0, 5000.0), false);
+            s.behavior.paging = true;
+            s.y = Points(500.0);
+            let host = TestHost::new(s);
+            wheel_begin(&host);
+            // A little back toward the first.
+            wheel(&host, pt(0.0, -60.0));
+            host
+        };
+        let settle = |host: &TestHost| {
+            let mut now = 0.0;
+            while let Some(next) = deadline(host, now) {
+                now = next;
+                frame(host, now);
+            }
+            host.state.borrow().y.0
+        };
+        // At rest, its momentum spent: back to the page it is mostly on.
+        let host = paged();
+        wheel_settle(&host);
+        assert_eq!(settle(&host), 500.0);
+        // A gesture ended without a velocity moves on in its direction.
+        let host = paged();
+        wheel_end(&host, 0.0, 0.0);
+        assert_eq!(settle(&host), 0.0);
     }
 
     #[test]
@@ -2936,5 +3823,35 @@ mod tests {
         frame(&host, 0.0);
         let reports = host.reports.borrow();
         assert_eq!(reports[reports.len() - 2..], ["zoom 1", "scroll 0 0"]);
+    }
+
+    #[test]
+    fn cancel_input_clamps_overzoom_and_overscroll_without_refresh_or_duplicate_ticker() {
+        let host = zooming((300.0, 500.0));
+        host.state.borrow_mut().behavior.max_zoom = 2.0;
+        host.state.borrow_mut().behavior.bounces_zoom = true;
+        pinch_begin(&host);
+        pinch(&host, 3.0, pt(150.0, 250.0));
+        assert!(host.state.borrow().zoom > 2.0);
+        assert_eq!(host.ticks_started.get(), 1);
+
+        cancel_input(&host);
+        assert_eq!(host.state.borrow().zoom, 2.0);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert!(host.state.borrow().live.ticking);
+        assert_eq!(host.ticks_started.get(), 1);
+
+        let pull = TestHost::new(scroll_state((300.0, 1000.0), false));
+        drag_begin(&pull);
+        drag_move(&pull, pt(0.0, 250.0));
+        assert!(pull.state.borrow().y.0 < 0.0);
+        assert_eq!(pull.ticks_started.get(), 1);
+
+        cancel_input(&pull);
+        assert_eq!(pull.state.borrow().y.0, 0.0);
+        assert!(matches!(pull.state.borrow().live.phase, Phase::Idle));
+        assert!(!pull.state.borrow().live.refreshing);
+        assert!(!pull.events.borrow().contains(&EventKind::Refresh));
+        assert_eq!(pull.ticks_started.get(), 1);
     }
 }

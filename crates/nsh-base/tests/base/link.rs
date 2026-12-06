@@ -7,14 +7,14 @@
 use std::time::Duration;
 
 use nsh_base::{LinkOpenWith, link};
-use nsh_core::{AccessibilityCurrent, Size, element::Root, platform::Os, prelude::*};
+use nsh_core::{AccessibilityCurrent, Size, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 fn start<C: Component<Props = ()>>() -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     config.environment.os = Os::MacOs;
     let mut app = Headless::start(config).unwrap();
@@ -156,7 +156,7 @@ mod hit_slop {
     use std::sync::{Arc, Mutex};
 
     use nsh_base::{LinkOpenWith, link};
-    use nsh_core::{EdgeInsets, MountBatch, MountItem, NodeId, Size, element::Root, prelude::*};
+    use nsh_core::{EdgeInsets, MountBatch, MountItem, NodeId, Size, prelude::*};
     use nsh_engine::EngineConfig;
     use nsh_testing::Headless;
 
@@ -166,7 +166,7 @@ mod hit_slop {
     fn start<C: Component<Props = ()>>() -> (Headless, Seen) {
         let config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
-            ..EngineConfig::new(Root::of::<C>())
+            ..EngineConfig::new(nsh_testing::windowed_root::<C>())
         };
         let mut app = Headless::start(config).unwrap();
         let seen = Seen::default();
@@ -265,7 +265,7 @@ mod href {
     use std::sync::{Arc, Mutex};
 
     use nsh_base::link;
-    use nsh_core::{MountBatch, MountItem, NodeId, Size, element::Root, prelude::*};
+    use nsh_core::{MountBatch, MountItem, NodeId, Size, prelude::*};
     use nsh_engine::EngineConfig;
     use nsh_testing::Headless;
 
@@ -274,7 +274,7 @@ mod href {
     fn start<C: Component<Props = ()>>() -> (Headless, Seen) {
         let config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
-            ..EngineConfig::new(Root::of::<C>())
+            ..EngineConfig::new(nsh_testing::windowed_root::<C>())
         };
         let mut app = Headless::start(config).unwrap();
         let seen = Seen::default();
@@ -366,7 +366,6 @@ mod url_hint {
     use nsh_base::link;
     use nsh_core::{
         Size,
-        element::Root,
         platform::{Idiom, Os},
         prelude::*,
     };
@@ -377,7 +376,7 @@ mod url_hint {
         let mut config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
             clock: nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<C>())
+            ..EngineConfig::new(nsh_testing::windowed_root::<C>())
         };
         config.environment.os = os;
         config.environment.idiom = idiom;
@@ -489,7 +488,7 @@ mod url_hint {
         let mut config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
             clock: nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
-            ..EngineConfig::new(Root::of::<Hinted>())
+            ..EngineConfig::new(nsh_testing::windowed_root::<Hinted>())
         };
         config.environment.os = Os::MacOs;
         config.environment.idiom = Idiom::Desktop;
@@ -527,6 +526,34 @@ mod url_hint {
         app.wait(Duration::from_millis(1000)).unwrap();
         assert!(!app.shows("https://example.com"));
         assert!(!app.shows("/old"));
+    }
+
+    /// A link to a file of the app's, its `href` percent-encoded as a URL
+    /// writes it, logging what `onOpen` receives.
+    #[component]
+    fn Encoded() -> impl IntoElement {
+        let opened = signal(String::new());
+        view()
+            .child(
+                link()
+                    .href("/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md")
+                    .on_open(move |href: &SharedString| opened.set(href.to_string()))
+                    .child(text("Draft")),
+            )
+            .child(text(move || format!("opened:{}", opened.get())))
+    }
+
+    #[test]
+    fn a_file_links_hint_shows_its_path_decoded_and_on_open_gets_its_href_as_written() {
+        let mut app = start::<Encoded>(Os::MacOs, Idiom::Desktop);
+        app.hover("text:Draft").unwrap();
+        app.wait(Duration::from_millis(600)).unwrap();
+        // The path reads; the hint is what the user checks before opening.
+        assert!(app.shows("/docs/My Docs/草稿.md"));
+        app.press("text:Draft").unwrap();
+        // The app receives the `href` as written, the hint changed nothing.
+        app.wait_for("text:opened:/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md")
+            .unwrap();
     }
 
     #[test]
@@ -571,7 +598,7 @@ fn a_link_shows_the_pointing_hand_unless_disabled_or_the_app_says_otherwise() {
     let config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         clock: nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
-        ..EngineConfig::new(Root::of::<Cursors>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<Cursors>())
     };
     let mut app = Headless::start(config).unwrap();
     let seen = Arc::new(Mutex::new(HashMap::new()));
@@ -604,4 +631,72 @@ fn a_link_shows_the_pointing_hand_unless_disabled_or_the_app_says_otherwise() {
         .filter(|c| **c == Cursor::Pointer)
         .count();
     assert_eq!(hands, 1);
+}
+
+#[component]
+fn TitleOnlyHints() -> impl IntoElement {
+    view()
+        .gap_4()
+        .child(link().title("Side note").child(text("Note")))
+        .child(
+            link()
+                .title("Hidden note")
+                .disabled(true)
+                .child(text("Disabled")),
+        )
+        .child(link().title("   ").child(text("Blank")))
+}
+
+#[test]
+fn a_link_with_only_a_title_shows_its_hint_unless_disabled() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(nsh_testing::windowed_root::<TitleOnlyHints>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.wait(Duration::from_millis(32)).unwrap();
+
+    let visible_ids = |app: &Headless| -> Vec<nsh_core::NodeId> {
+        let mut ids: Vec<_> = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let baseline = visible_ids(&app);
+
+    app.hover("text:Note").unwrap();
+    app.wait(Duration::from_millis(600)).unwrap();
+    app.wait_for("text:Side note").unwrap();
+    assert!(
+        visible_ids(&app).len() > baseline.len(),
+        "title-only hint overlay should mount"
+    );
+
+    // A disabled link suppresses its hint even when it has a title (no empty bubble).
+    app.hover("text:Disabled").unwrap();
+    app.wait(Duration::from_millis(1000)).unwrap();
+    assert!(!app.shows("Side note"), "previous hint left");
+    assert!(!app.shows("Hidden note"), "disabled link shows no hint");
+    assert_eq!(
+        visible_ids(&app),
+        baseline,
+        "disabled link must not open an empty hint overlay"
+    );
+
+    // A whitespace-only title without href stays closed (no empty bubble).
+    app.hover("text:Blank").unwrap();
+    app.wait(Duration::from_millis(1000)).unwrap();
+    assert_eq!(
+        visible_ids(&app),
+        baseline,
+        "blank title without href must not open an empty hint overlay"
+    );
 }

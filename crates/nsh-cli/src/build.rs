@@ -57,6 +57,8 @@ pub(crate) struct Built {
     pub(crate) watch_files: Vec<PathBuf>,
     /// What the app declares it may reach (`nsh.json` `capabilities`).
     pub(crate) capabilities: Option<nsh_core::access::Capabilities>,
+    /// Checked URL claims, including fileTypes-derived claims, from the bundler.
+    pub(crate) url_schemes: Vec<String>,
     /// The UI sets it imports, by specifier ([`imported_sets`]).
     pub(crate) ui_sets: Vec<String>,
     /// What its code uses of the native modules, by export
@@ -87,6 +89,7 @@ pub(crate) fn rust_root() -> Built {
         asset_root: None,
         watch_files: Vec::new(),
         capabilities: None,
+        url_schemes: Vec::new(),
         ui_sets: Vec::new(),
         native_use: None,
         entry_native_use: None,
@@ -119,6 +122,9 @@ pub(crate) struct Asset {
     pub(crate) path: String,
     /// The file.
     pub(crate) source: PathBuf,
+    /// The targets it is for; none: every target
+    /// (`Registry::assets_for`).
+    pub(crate) targets: Vec<nsh_core::platform::Os>,
 }
 
 /// The files the UI sets' crates ship (`Registry::assets`), published
@@ -130,6 +136,7 @@ pub(crate) fn crate_assets() -> impl Iterator<Item = Asset> {
         .map(|file| Asset {
             path: file.path.clone(),
             source: PathBuf::from(&file.source),
+            targets: file.targets.clone(),
         })
         .collect();
     assets.into_iter()
@@ -158,6 +165,7 @@ fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
                 .collect::<Vec<_>>()
                 .join("/"),
             source: root.join(rel),
+            targets: Vec::new(),
         })
         .chain(crate_assets())
         .collect();
@@ -167,23 +175,41 @@ fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
 }
 
 impl Built {
+    /// The files the package for `target` ships: the app's own, and the
+    /// crates' of every target or of `target` ([`Registry::assets_for`]).
+    /// No `target`: all of them.
+    ///
+    /// [`Registry::assets_for`]: nsh_core::element::Registry::assets_for
+    pub(crate) fn assets_for(
+        &self,
+        target: Option<nsh_core::platform::Os>,
+    ) -> impl Iterator<Item = &Asset> {
+        self.assets.iter().filter(move |asset| {
+            asset.targets.is_empty() || target.is_none_or(|target| asset.targets.contains(&target))
+        })
+    }
+
     /// `capabilities.json` (written next to the bundle), when the app
     /// declares capabilities.
     pub(crate) fn capabilities_json(&self) -> Option<String> {
         self.capabilities.as_ref().map(|c| c.to_json().to_string())
     }
 
-    /// `(3.2 KB js, 9.8 KB bytecode<, 2 chunks><more>, 21ms)`, dimmed.
+    /// `(3.2 KB js<, 9.8 KB bytecode><, 2 chunks><more>, 21ms)`, dimmed.
     pub(crate) fn summary(&self, more: &str) -> String {
+        let bytecode = if self.bytecode.is_empty() {
+            String::new()
+        } else {
+            format!(", {} bytecode", ui::bytes(self.bytecode.len()))
+        };
         let chunks = match self.chunks.len() {
             0 => String::new(),
             1 => ", 1 chunk".to_owned(),
             n => format!(", {n} chunks"),
         };
         ui::dim(format!(
-            "({} js, {} bytecode{chunks}{more}, {})",
+            "({} js{bytecode}{chunks}{more}, {})",
             ui::bytes(self.code.len()),
-            ui::bytes(self.bytecode.len()),
             ui::duration(self.elapsed)
         ))
     }
@@ -199,24 +225,53 @@ impl BuildError {
 /// Bundles `entry` and compiles it to bytecode: one bundle, holding what
 /// `import()` loads too (native packages).
 pub(crate) fn compile(entry: &Path, release: bool) -> Result<Built, BuildError> {
-    compile_with(entry, release, false, release.into(), AppInfo::default())
+    compile_with_id(entry, release, None)
+}
+
+/// [`compile`] with a platform's ID for `appInfo()`.
+pub(crate) fn compile_with_id(
+    entry: &Path,
+    release: bool,
+    id: Option<&str>,
+) -> Result<Built, BuildError> {
+    let mut info = AppInfo::default();
+    if let Some(id) = id {
+        info.id = Some(id.to_owned());
+    }
+    compile_with(entry, release, false, false, release.into(), info)
 }
 
 /// [`compile`] in release mode for a package of `config`'s app (`split`:
 /// as [`compile_split`] does, for web apps), giving it `config`'s version
-/// and build number (`--version`, `--build`).
+/// and build number (`--version`, `--build`). Web packages execute JS source
+/// natively in the browser and skip unused QuickJS bytecode compilation;
+/// native packages and `nsh build --split` keep it.
 pub(crate) fn compile_package(
     entry: &Path,
     split: bool,
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
-    compile_with(entry, true, split, true.into(), app_info(entry, config))
+    compile_with(
+        entry,
+        true,
+        split,
+        split,
+        true.into(),
+        app_info(entry, config),
+    )
 }
 
 /// [`compile`], with what `import()` loads split into chunks
 /// ([`Built::chunks`]) loaded on demand (web apps).
 pub(crate) fn compile_split(entry: &Path, release: bool) -> Result<Built, BuildError> {
-    compile_with(entry, release, true, release.into(), AppInfo::default())
+    compile_with(
+        entry,
+        release,
+        true,
+        false,
+        release.into(),
+        AppInfo::default(),
+    )
 }
 
 /// [`compile`] in release mode (minified), with the bytecode stripped as
@@ -227,14 +282,14 @@ pub(crate) fn compile_release(
     strip: nsh_js::Strip,
     config: &crate::package::AppConfig,
 ) -> Result<Built, BuildError> {
-    compile_with(entry, true, false, strip, app_info(entry, config))
+    compile_with(entry, true, false, false, strip, app_info(entry, config))
 }
 
 /// The identity a package of `config`'s app carries (after `--id`,
 /// `--name`, `--version` and `--build`, with the defaults the package
 /// writers use: [`crate::package::name_and_id`], `1.0.0`, build `1`), so
 /// `appInfo()` reports what the package says it is.
-fn app_info(entry: &Path, config: &crate::package::AppConfig) -> AppInfo {
+pub(crate) fn app_info(entry: &Path, config: &crate::package::AppConfig) -> AppInfo {
     let (name, id) = crate::package::name_and_id(entry, config);
     let mut info = AppInfo::default();
     info.id = Some(id);
@@ -248,6 +303,7 @@ fn compile_with(
     entry: &Path,
     release: bool,
     split: bool,
+    skip_bytecode: bool,
     strip: nsh_js::Strip,
     app: AppInfo,
 ) -> Result<Built, BuildError> {
@@ -260,32 +316,51 @@ fn compile_with(
         ui_sets: crate::ui_sets().to_vec(),
         app,
         asset_root_from: None,
+        validate_output: skip_bytecode,
     })?;
-    let sources: Vec<(&str, &str)> = std::iter::once((nsh_js::BUNDLE_NAME, bundle.code.as_str()))
-        .chain(
-            bundle
-                .chunks
-                .iter()
-                .map(|c| (c.id.as_str(), c.code.as_str())),
-        )
-        .collect();
-    let mut compiled =
-        nsh_js::compile_chunk_bytecode(&bundle.code, &sources, strip, &crate::ui_sets())?
-            .into_iter();
-    let bytecode = compiled.next().expect("entry bytecode");
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
-    let chunks = bundle
-        .chunks
-        .into_iter()
-        .zip(compiled)
-        .map(|(c, bytecode)| BuiltChunk {
-            native_use: chunk_native_use.remove(&c.id),
-            id: c.id,
-            code: c.code,
-            bytecode,
-            source_map: c.source_map,
-        })
-        .collect();
+    // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
+    let (bytecode, chunks) = if skip_bytecode {
+        let chunks = bundle
+            .chunks
+            .into_iter()
+            .map(|c| BuiltChunk {
+                native_use: chunk_native_use.remove(&c.id),
+                id: c.id,
+                code: c.code,
+                bytecode: Vec::new(),
+                source_map: c.source_map,
+            })
+            .collect();
+        (Vec::new(), chunks)
+    } else {
+        let sources: Vec<(&str, &str)> =
+            std::iter::once((nsh_js::BUNDLE_NAME, bundle.code.as_str()))
+                .chain(
+                    bundle
+                        .chunks
+                        .iter()
+                        .map(|c| (c.id.as_str(), c.code.as_str())),
+                )
+                .collect();
+        let mut compiled =
+            nsh_js::compile_chunk_bytecode(&bundle.code, &sources, strip, &crate::ui_sets())?
+                .into_iter();
+        let bytecode = compiled.next().expect("entry bytecode");
+        let chunks = bundle
+            .chunks
+            .into_iter()
+            .zip(compiled)
+            .map(|(c, bytecode)| BuiltChunk {
+                native_use: chunk_native_use.remove(&c.id),
+                id: c.id,
+                code: c.code,
+                bytecode,
+                source_map: c.source_map,
+            })
+            .collect();
+        (bytecode, chunks)
+    };
     Ok(Built {
         code: bundle.code,
         bytecode,
@@ -296,6 +371,7 @@ fn compile_with(
         asset_root: Some(bundle.asset_root),
         watch_files: bundle.watch_files,
         capabilities: bundle.capabilities,
+        url_schemes: bundle.links.schemes().to_vec(),
         ui_sets: imported_sets(&bundle.natives),
         native_use: Some(bundle.native_use),
         entry_native_use: Some(bundle.entry_native_use),
@@ -310,7 +386,7 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
     let start = Instant::now();
     let hot = nsh_bundler::bundle_hot(entry, &crate::ui_sets())?;
     let (code, source_map) = hot.script();
-    let bytecode = nsh_js::compile_bytecode_with(&code, false, &crate::ui_sets())?;
+    let bytecode = nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &crate::ui_sets())?;
     let built = Built {
         code,
         bytecode,
@@ -321,6 +397,7 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
         asset_root: Some(hot.asset_root.clone()),
         watch_files: hot.watch_files.clone(),
         capabilities: hot.capabilities.clone(),
+        url_schemes: hot.links.schemes().to_vec(),
         ui_sets: imported_sets(hot.natives()),
         native_use: None,
         entry_native_use: None,
@@ -367,12 +444,12 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
         let path = out.join(name);
         fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
     }
-    // The app's id, which names where it keeps its data, and the schemes
-    // it claims (`Bundle::read`).
+    // The app's id, which names where it keeps its data, and the links it
+    // claims (`Bundle::read`).
     let app = out.join("app.json");
     let id = crate::package::app_id(entry)?;
     let config = crate::package::read_config(&dunce::canonicalize(entry)?)?;
-    let schemes = config.url_schemes();
+    let links = config.app_links();
     fs::write(
         &app,
         crate::package::app_json(
@@ -380,9 +457,12 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
                 let mut info = serde_json::json!({ "id": id });
                 config.add_file_types_to_app_json(&mut info);
                 config.add_data_dir_to_app_json(&mut info);
+                if let Some(application) = &config.application {
+                    info["application"] = application.clone();
+                }
                 info
             },
-            &schemes,
+            &links,
             config.window.as_ref(),
         ),
     )
@@ -449,13 +529,17 @@ mod tests {
                 let (code, _) = hot.script();
                 let assembled = start.elapsed();
                 let start = Instant::now();
-                let bytecode = nsh_js::compile_bytecode_with(&code, false, &sets).unwrap();
+                let bytecode =
+                    nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &sets).unwrap();
                 let compiled = start.elapsed();
                 assert!(!bytecode.is_empty());
+                // What keeping the functions' source text would cost.
+                let unstripped = nsh_js::compile_bytecode_with(&code, false, &sets).unwrap();
                 eprintln!(
-                    "{app} run {run}: bundle {bundled:?}, script {assembled:?}, bytecode {compiled:?}; {} source bytes, {} bytecode bytes",
+                    "{app} run {run}: bundle {bundled:?}, script {assembled:?}, bytecode {compiled:?}; {} source bytes, {} bytecode bytes ({} with function source)",
                     code.len(),
-                    bytecode.len()
+                    bytecode.len(),
+                    unstripped.len()
                 );
             }
         }
@@ -484,6 +568,59 @@ mod tests {
                 ("img/a.png", PathBuf::from("/app/img/a.png")),
             ]
         );
+    }
+
+    #[test]
+    fn a_package_ships_the_files_of_its_target() {
+        use nsh_core::platform::Os;
+        let file = |path: &str, targets: &[Os]| crate::build::Asset {
+            path: path.to_owned(),
+            source: PathBuf::from(path),
+            targets: targets.to_vec(),
+        };
+        let built = crate::build::Built {
+            assets: vec![
+                file("all.png", &[]),
+                file("web.json", &[Os::Web]),
+                file("phones.json", &[Os::Ios, Os::Android]),
+            ],
+            ..crate::build::rust_root()
+        };
+        let paths = |target| {
+            built
+                .assets_for(target)
+                .map(|a| a.path.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(Some(Os::Web)), ["all.png", "web.json"]);
+        assert_eq!(paths(Some(Os::MacOs)), ["all.png"]);
+        assert_eq!(paths(Some(Os::Ios)), ["all.png", "phones.json"]);
+    }
+
+    #[test]
+    fn a_targeted_build_passes_the_platform_id_to_app_info() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-build-app-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { appInfo } from 'nsh'; console.log(appInfo().id);",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "id": "com.acme.notes-app.2x" }"#).unwrap();
+        let config = crate::package::read_config(&entry).unwrap();
+        let id = config.id.as_deref().unwrap();
+        let android_id = crate::android::derive_application_id(id).unwrap();
+        let plain = super::compile(&entry, true).unwrap();
+        assert!(plain.code.contains(id), "{}", plain.code);
+        let built = super::compile_with_id(&entry, true, Some(&android_id)).unwrap();
+        assert!(
+            built.code.contains("com.acme.notes_app.a2x"),
+            "{}",
+            built.code
+        );
+        assert!(!built.code.contains(id), "{}", built.code);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An entry below its app (`tests/SubApp.tsx`, which a test opens)
@@ -527,6 +664,110 @@ mod tests {
         let entry = dir.join("tests/SubApp.tsx");
         check(&super::compile(&entry, false).unwrap());
         check(&super::compile_hot(&entry).unwrap().0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn web_package_skips_unused_quickjs_bytecode_while_native_and_split_keep_it() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-web-bytecode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lazy.ts"),
+            "export const answer = 42;
+",
+        )
+        .unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { Text, mount } from "nsh";
+const load = () => import("./lazy");
+mount(() => <Text>{String(typeof load)}</Text>);
+"#,
+        )
+        .unwrap();
+        let config = crate::package::AppConfig::default();
+
+        let web = super::compile_package(&entry, true, &config).unwrap();
+        assert!(!web.code.is_empty());
+        assert!(web.bytecode.is_empty());
+        assert!(!web.chunks.is_empty());
+        assert!(
+            web.chunks
+                .iter()
+                .all(|c| !c.code.is_empty() && c.bytecode.is_empty())
+        );
+        assert!(!web.summary("").contains("bytecode"));
+
+        let native = super::compile_package(&entry, false, &config).unwrap();
+        assert!(!native.bytecode.is_empty());
+        assert!(native.summary("").contains("bytecode"));
+
+        let split = super::compile_split(&entry, false).unwrap();
+        assert!(!split.bytecode.is_empty());
+        assert!(!split.chunks.is_empty());
+        assert!(split.chunks.iter().all(|c| !c.bytecode.is_empty()));
+        assert!(split.summary("").contains("bytecode"));
+
+        // Skipping QuickJS bytecode must still reject invalid regex syntax in
+        // both entry modules and lazy JS chunks, while leaving default
+        // bundler runs (native builds) governed by QuickJS as before.
+        std::fs::write(
+            &entry,
+            "export const check = (x: string) => /[z-a]/.test(x);
+",
+        )
+        .unwrap();
+        assert!(
+            nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+                entry: entry.clone(),
+                minify: true,
+                ..Default::default()
+            })
+            .is_ok(),
+            "default bundler path (validate_output = false) must not gate native builds on oxc regex parsing"
+        );
+        let entry_err = super::compile_package(&entry, true, &config)
+            .err()
+            .expect("invalid entry regex must fail web package");
+        assert!(
+            entry_err.plain.to_lowercase().contains("range")
+                || entry_err
+                    .plain
+                    .to_lowercase()
+                    .contains("regular expression"),
+            "{}",
+            entry_err.plain
+        );
+
+        std::fs::write(
+            dir.join("bad_lazy.js"),
+            "export const check = (x) => /[z-a]/.test(x);
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            r#"import { Text, mount } from "nsh";
+const load = () => import("./bad_lazy.js");
+mount(() => <Text>{String(typeof load)}</Text>);
+"#,
+        )
+        .unwrap();
+        let chunk_err = super::compile_package(&entry, true, &config)
+            .err()
+            .expect("invalid lazy chunk regex must fail web package");
+        assert!(
+            chunk_err.plain.to_lowercase().contains("range")
+                || chunk_err
+                    .plain
+                    .to_lowercase()
+                    .contains("regular expression"),
+            "{}",
+            chunk_err.plain
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -284,8 +284,11 @@ pub struct Runtime {
 
 impl Default for Runtime {
     fn default() -> Self {
+        // One runtime per engine: its id is the engine's.
+        let mut data = RustData::default();
+        data.ambient.engine_id = Some(super::EngineId::next());
         Self {
-            graph: Box::new(UnsafeCell::new(r::Graph::new(RustData::default()))),
+            graph: Box::new(UnsafeCell::new(r::Graph::new(data))),
         }
     }
 }
@@ -428,8 +431,38 @@ impl Node {
     /// unless the signal finds it equal.
     #[track_caller]
     pub(crate) fn set<T: 'static>(self, value: T) {
-        r::write(Rust, self.0.expect("a prop"), Some(Rc::new(value)));
+        self.0.expect("a prop");
+        write_signal(self.0, value);
     }
+}
+
+fn write_signal<T: 'static>(handle: Handle, value: T) -> bool {
+    let id = handle.id;
+    if let Some(equal) = graph().custom_equals(id).copied() {
+        let old = graph().value(id).clone();
+        let unchanged = old.as_deref().is_some_and(|old| equal(old, &value));
+        drop(old);
+        // Equality and dropping the old value may have disposed the owner.
+        if !handle.live() {
+            return false;
+        }
+        if unchanged {
+            return true;
+        }
+    }
+    let current = graph().value_mut(id);
+    if let Some(slot) = current
+        .as_mut()
+        .and_then(Rc::get_mut)
+        .and_then(|v| v.downcast_mut::<T>())
+    {
+        let old = std::mem::replace(slot, value);
+        r::finish_write(Rust, id, || drop(old));
+    } else {
+        let old = current.replace(Rc::new(value));
+        r::finish_write(Rust, id, || drop(old));
+    }
+    true
 }
 
 fn read_value<T: 'static, R>(id: u32, tracked: bool, f: impl FnOnce(&T) -> R) -> R {
@@ -740,7 +773,8 @@ impl<T: 'static> Signal<T> {
     /// to the current value.
     #[track_caller]
     pub fn set(&self, value: T) {
-        r::write(Rust, self.handle.expect("a signal"), Some(Rc::new(value)));
+        self.handle.expect("a signal");
+        write_signal(self.handle, value);
     }
 
     /// Writes `value`; false (and nothing written) once the signal's owner
@@ -749,8 +783,7 @@ impl<T: 'static> Signal<T> {
         if !self.handle.live() {
             return false;
         }
-        r::write(Rust, self.handle.id, Some(Rc::new(value)));
-        true
+        write_signal(self.handle, value)
     }
 
     /// Changes the value in place and writes it: every update notifies.
@@ -763,12 +796,13 @@ impl<T: 'static> Signal<T> {
     {
         let id = self.handle.expect("a signal");
         let taken = graph().replace_value(id, None);
-        let shared = taken
+        let mut shared = taken
             .and_then(|v| v.downcast::<T>().ok())
             .expect("a signal holds its type");
-        let mut value = Rc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
-        f(&mut value);
-        r::write(Rust, id, Some(Rc::new(value)));
+        f(Rc::make_mut(&mut shared));
+        if self.handle.live() {
+            r::write(Rust, id, Some(shared));
+        }
     }
 
     /// Its node.
@@ -1016,12 +1050,41 @@ impl RemovableCleanup {
 
 /// Runs `f`; its writes notify together at its end (TS: `batch(fn)`).
 pub fn batch<R>(f: impl FnOnce() -> R) -> R {
+    erased(f, batch_dyn)
+}
+
+/// [`batch`] of `f` with its type erased: one copy of the graph's part for
+/// every closure.
+#[inline(never)]
+fn batch_dyn(f: &mut dyn FnMut()) {
     rethrow(r::batch(Rust, shielded(f)))
 }
 
 /// Runs `f` without subscribing to what it reads (TS: `untracked(fn)`).
 pub fn untracked<R>(f: impl FnOnce() -> R) -> R {
+    erased(f, untracked_dyn)
+}
+
+/// [`untracked`] of `f` with its type erased.
+#[inline(never)]
+fn untracked_dyn(f: &mut dyn FnMut()) {
     rethrow(r::untracked(Rust, shielded(f)))
+}
+
+/// Runs `f` through `run`, which takes it with its type erased, and returns
+/// its result: the generic part left for each closure is this, the graph's
+/// part (entering an owner, catching a panic) exists once.
+#[inline(always)]
+fn erased<R>(f: impl FnOnce() -> R, run: impl FnOnce(&mut dyn FnMut())) -> R {
+    let mut f = Some(f);
+    let mut result = None;
+    run(&mut || {
+        if let Some(f) = f.take() {
+            result = Some(f());
+        }
+    });
+    // `run` runs it once, or goes on with its panic.
+    result.unwrap_or_else(|| unreachable!("an erased closure did not run"))
 }
 
 /// `f`, made to catch its panic: the graph functions that run app code
@@ -1111,6 +1174,12 @@ impl Owner {
     /// Runs `f` under this owner, untracked (what it makes is this owner's;
     /// once it is disposed, what `f` makes is disposed at once).
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        erased(f, |f| self.run_dyn(f))
+    }
+
+    /// [`Self::run`] of `f` with its type erased.
+    #[inline(never)]
+    fn run_dyn(&self, f: &mut dyn FnMut()) {
         rethrow(r::with_owner(Rust, self.graph_id(), shielded(f)))
     }
 
@@ -1152,6 +1221,17 @@ impl Owner {
         f()
     }
 
+    /// Makes this root go with `owner` as well, before what `owner` made
+    /// (it may still go first on its own). Nothing when either is gone.
+    pub(crate) fn dispose_with(&self, owner: Owner) {
+        if !self.is_live() || !owner.is_live() {
+            return;
+        }
+        if let (Some(root), Some(keeper)) = (self.0, owner.0) {
+            r::dispose_with(Rust, root.id, keeper.id);
+        }
+    }
+
     /// Disposes it: what was made under it, its cleanups first.
     pub fn dispose(&self) {
         if let Some(h) = self.0
@@ -1166,10 +1246,18 @@ impl Owner {
 /// current owner does not dispose it): the owner, to dispose, and `f`'s
 /// result.
 pub fn create_root<R>(f: impl FnOnce() -> R) -> (Owner, R) {
+    let mut owner = Owner::detached();
+    let r = erased(f, |f| owner = create_root_dyn(f));
+    (owner, r)
+}
+
+/// [`create_root`] of `f` with its type erased.
+#[inline(never)]
+fn create_root_dyn(f: &mut dyn FnMut()) -> Owner {
     let (id, result) = r::with_root(Rust, shielded(f));
     let owner = root_owner(id);
     match result {
-        Ok(r) => (owner, r),
+        Ok(()) => owner,
         Err(panic) => dispose_and_resume(owner, panic),
     }
 }

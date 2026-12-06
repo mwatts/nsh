@@ -232,6 +232,7 @@ fn modifiers_of(flags: UIKeyModifierFlags) -> nsh_core::keymap::Modifiers {
         alt: flags.contains(UIKeyModifierFlags::Alternate),
         shift: flags.contains(UIKeyModifierFlags::Shift),
         cmd: flags.contains(UIKeyModifierFlags::Command),
+        alt_graph: false,
     }
 }
 
@@ -240,12 +241,44 @@ fn modifiers_of(flags: UIKeyModifierFlags) -> nsh_core::keymap::Modifiers {
 /// `KeyDown` per key (marked prevented by the mounted rules), then the
 /// defaults a captured key never reaches.
 pub(crate) fn began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    view.isFirstResponder() && reported_began(view, presses)
+}
+
+/// The presses a selectable view's internal responder
+/// ([`crate::selectable_view::AreaResponder`]) did not take (it answers
+/// Copy and Select All): they go through `area`'s raw key path, as if the
+/// area were focused, so its `KeyDown` and capture rules and the listening
+/// ancestors hear them. Whether the presses were consumed.
+pub(crate) fn area_began(area: &UIView, presses: &NSSet<UIPress>) -> bool {
+    area.downcast_ref::<NshView>()
+        .is_some_and(|view| reported_began(view, presses))
+}
+
+/// [`area_began`] for releases ([`ended`]).
+pub(crate) fn area_ended(area: &UIView, presses: &NSSet<UIPress>) -> bool {
+    area.downcast_ref::<NshView>()
+        .is_some_and(|view| reported_ended(view, presses))
+}
+
+/// [`area_began`] for cancellations ([`cancelled`]).
+pub(crate) fn area_cancelled(area: &UIView, presses: &NSSet<UIPress>) -> bool {
+    area.downcast_ref::<NshView>()
+        .is_some_and(|view| reported_cancelled(view, presses))
+}
+
+/// Whether `area` reports raw keys itself ([`area_began`]): the surface
+/// root then leaves the presses its responder passes on alone.
+pub(crate) fn area_reports(area: &UIView) -> bool {
+    area.downcast_ref::<NshView>()
+        .is_some_and(|view| view.keyboard_target().is_some())
+}
+
+/// [`began`] on `view`, which holds the keyboard (as the first responder,
+/// or through its selectable view's responder).
+fn reported_began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
-    if !view.isFirstResponder() {
-        return false;
-    }
     // The app's shortcuts keep their precedence: a press they consume is no
     // raw notification, and a pass-through one is reported and goes on.
     if crate::keymap::began(&target, presses, false, view.takes_presses()) {
@@ -264,7 +297,7 @@ pub(crate) fn began(view: &NshView, presses: &NSSet<UIPress>) -> bool {
         let Some(usage) = usage(&key) else {
             continue;
         };
-        let down = event(&key, usage, state, true);
+        let down = event(&press, &key, usage, state, true);
         // The same canonical stroke the app's keymap uses: HID-first
         // normalization would disagree on a layout whose character differs
         // from the US key's position.
@@ -310,12 +343,13 @@ pub(crate) fn changed(_view: &NshView, _presses: &NSSet<UIPress>) -> bool {
 /// A real release is reported on the view that has the focus now, even if
 /// its press went elsewhere (the DOM's behavior).
 pub(crate) fn ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    view.isFirstResponder() && reported_ended(view, presses)
+}
+
+fn reported_ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
-    if !view.isFirstResponder() {
-        return false;
-    }
     if crate::keymap::ended(&target, presses) {
         return true;
     }
@@ -331,7 +365,7 @@ pub(crate) fn ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
             continue;
         };
         let was_held = state.is_held(usage);
-        let up = event(&key, usage, state, false);
+        let up = event(&press, &key, usage, state, false);
         let stroke = crate::keymap::keystroke(&key);
         if listens || was_held {
             let mut reported = up;
@@ -349,12 +383,13 @@ pub(crate) fn ended(view: &NshView, presses: &NSSet<UIPress>) -> bool {
 /// press instead of releasing it, so no release is invented. What the
 /// cancelled keys held is forgotten.
 pub(crate) fn cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
+    view.isFirstResponder() && reported_cancelled(view, presses)
+}
+
+fn reported_cancelled(view: &NshView, presses: &NSSet<UIPress>) -> bool {
     let Some(target) = view.keyboard_target() else {
         return false;
     };
-    if !view.isFirstResponder() {
-        return false;
-    }
     let mut cleared = crate::keymap::ended(&target, presses);
     let mtm = view.mtm();
     let state = target.keyboard();
@@ -393,16 +428,20 @@ fn flags_block_tab(key: &UIKey) -> bool {
     )
 }
 
-/// The key event of `key`'s press (`down`) or release.
-fn event(key: &UIKey, usage: u16, state: &Keyboard, down: bool) -> KeyEvent {
-    event_from(
+/// The key event of `press`'s key `key`, going down (`down`) or up. It is
+/// timed by the press's own time (`UIPress.timestamp`, seconds since the
+/// system started, as `UITouch.timestamp`), so a key and a touch compare.
+fn event(press: &UIPress, key: &UIKey, usage: u16, state: &Keyboard, down: bool) -> KeyEvent {
+    let mut event = event_from(
         usage,
         &key.characters().to_string(),
         &key.charactersIgnoringModifiers().to_string(),
         key.modifierFlags(),
         state,
         down,
-    )
+    );
+    event.timestamp = press.timestamp() * 1000.0;
+    event
 }
 
 /// [`event`] from what a `UIKey` reports, for the tests.
@@ -678,7 +717,8 @@ fn captures_tab(view: &NshView, target: &EventTarget, stroke: &Keystroke) -> boo
 /// `nshTabKeyCommand:`: the app's binding first, then the mounted capture
 /// (a captured Tab stays), else the normal traversal the priority command
 /// intercepted. A `UIKeyCommand` gives no HID usage, release or repeat, so
-/// the event has `code: ""`, `repeat: false`, and no `KeyUp` follows.
+/// the event has `code: ""`, `repeat: false`, the time it arrived, and
+/// no `KeyUp` follows.
 pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
     let Some(target) = view.keyboard_target() else {
         return;
@@ -703,6 +743,9 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         event.key = SharedString::new_static("Tab");
         event.modifiers = stroke.modifiers;
         event.repeat = false;
+        // A key command carries no press, so no time of its own: it is
+        // timed now, on the system uptime clock of `UITouch.timestamp`.
+        event.timestamp = objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1000.0;
         event.default_prevented = captured;
         target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(event));
     }
@@ -752,7 +795,7 @@ pub(crate) fn root_raw(
             continue;
         };
         let was_held = state.is_held(usage);
-        let mut reported = event(&key, usage, state, down);
+        let mut reported = event(&press, &key, usage, state, down);
         if down {
             state.down(usage);
         } else {
@@ -858,6 +901,14 @@ pub(crate) fn root_focus_if_none(root: &UIView, window: &UIWindow) {
     let _ = root.becomeFirstResponder();
 }
 
+/// Whether `responder` is the surface root holding the hardware keys
+/// because nothing else had the focus ([`root_focus_if_none`]). Code that
+/// returns the focus to a control only where none has it treats this
+/// responder as no focus.
+pub(crate) fn is_root_focus(responder: &UIView) -> bool {
+    responder.tag() == nsh_core::ROOT_ID as isize
+}
+
 /// Whether `view` or any view below it is the first responder. A native
 /// input's field editor and a hosted view's content are views in the tree,
 /// so a transfer to either counts before the root is restored.
@@ -907,11 +958,27 @@ fn is_stop(view: &UIView) -> bool {
 }
 
 /// Whether `view` and its ancestors are shown (a hidden or transparent
-/// ancestor hides it) and it is in a window.
+/// ancestor hides it) and it is in a window: a stop Tab and UIKit's focus
+/// engine move the focus to.
 pub(crate) fn visible(view: &UIView) -> bool {
+    in_window(view, true)
+}
+
+/// Whether `view` and its ancestors are not hidden and it is in a window,
+/// whatever their opacity: a stop the first responder can move to as
+/// `ref.focus()` asks, as on the other platforms, where opacity keeps no
+/// focus away. A popup that comes in from `opacity: 0` (its starting look)
+/// is transparent as its items ask for the focus.
+pub(crate) fn shown(view: &UIView) -> bool {
+    in_window(view, false)
+}
+
+/// Whether `view` and its ancestors are not hidden, nor transparent when
+/// `opaque`, and it is in a window.
+fn in_window(view: &UIView, opaque: bool) -> bool {
     let mut current: Option<Retained<UIView>> = Some(view.retain());
     while let Some(v) = current {
-        if v.isHidden() || v.alpha() <= 0.01 {
+        if v.isHidden() || (opaque && v.alpha() <= 0.01) {
             return false;
         }
         current = v.superview();

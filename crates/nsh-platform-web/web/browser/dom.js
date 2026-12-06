@@ -1,12 +1,12 @@
 // The JSX facade delegates node ownership, value reconciliation, prop
 // decoding and layout operations to Rust.
-const PLATFORM_PROPS = new Set(["ios", "android", "macos", "desktop", "web"]);
+const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
   const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap();
   let touches, measure, hot, platform, base;
   const prototype = Object.create(null);
-  for (const name of ["focus", "blur", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "sendInput", "load", "seek"]) {
+  for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "sendInput", "load", "seek"]) {
     prototype[name] = function (argument) { const id = values.nodeIds.get(this); if (id === undefined) throw new TypeError("nsh: not a node"); return call(314, [id, name, argument]); };
   }
   // A page's web view is an iframe whose document the app may not read:
@@ -57,7 +57,7 @@ export function createDom(invoke, values, reactive, live, wake) {
   };
   const prop = (node, name, value) => {
     if (name === "children") return;
-    if (touches?.isProp(name)) { touches.set(node,name,value); return; }
+    if (touches?.isProp(name)) { touches.set(node,name,value,owners.get(node)); return; }
     if (name === "panActivation") touches?.gate(node,value);
     if (name === "ref") { ref(value, node); return; }
     // A `tooltip` given by a function (in a development bundle an app's
@@ -90,17 +90,25 @@ export function createDom(invoke, values, reactive, live, wake) {
     const previous = heldProps.get(node)?.get(name);
     hold(node, name, value);
     if (!(name === "desktop" ? platform?.desktop : name === platform?.os)) return;
+    const set = (key, value) => prop(node, name === "windows" ? `windows.${key}` : key, value);
     const next = value !== null && typeof value === "object" ? value : {};
     if (previous !== null && typeof previous === "object") {
-      for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) prop(node, key, undefined);
+      for (const key of Object.keys(previous)) if (!Object.hasOwn(next, key)) set(key, undefined);
     }
-    for (const key of Object.keys(next)) prop(node, key, next[key]);
+    for (const key of Object.keys(next)) set(key, next[key]);
   };
   const dynamic = (value, depth = 0) => typeof value === "function" || (depth < 64 && Array.isArray(value) && value.some(item => dynamic(item, depth + 1)));
-  const itemMemo = fn => reactive.computed(() => { const value = fn(); return typeof value === "function" ? itemMemo(value) : value; });
-  const memoize = items => items.length > 1 && items.some(item => typeof item === "function")
-    ? items.map(item => typeof item === "function" ? itemMemo(item) : item)
-    : items;
+  // Array results may be mutated in place and re-notified via `signal(arr, { equals: false })`,
+  // so an item memo must not suppress updates by array identity.
+  const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+  const memoize = (value, depth = 0) => {
+    if (typeof value === "function") return itemMemo(value);
+    if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) {
+      return value.map(item => memoize(item, depth + 1));
+    }
+    return value;
+  };
+  const itemMemo = fn => reactive.computed(() => memoize(fn()), { equals: itemEquals });
   // As QuickJS's insert (Solid's insertExpression): a returned function gets
   // an effect of its own and each function of an array a memo of its own;
   // tracked by the outer effect, what they read would make the components again.

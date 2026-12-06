@@ -80,7 +80,7 @@ use std::{
 };
 
 use nsh_core::{
-    Bounds, Color, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
     geometry::px,
     platform::{Appearance, clipboard},
@@ -91,7 +91,7 @@ use nsh_engine::{
 };
 use windows::{
     Win32::{
-        Foundation::{LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, WPARAM},
         Globalization::{
             GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserDefaultUILanguage,
             GetUserPreferredUILanguages, LCIDToLocaleName, LOCALE_IFIRSTDAYOFWEEK, LOCALE_IMEASURE,
@@ -137,7 +137,7 @@ use crate::{
     input::{Cursor, KeyEvent, PointerKind},
     render::{DrawCx, rect_f},
     surface::Surface,
-    view::{Hosted, ItemPointer},
+    view::{Hosted, ItemPointer, NshView},
 };
 
 /// Fades of overlays, in seconds.
@@ -242,6 +242,7 @@ pub(crate) fn watch_environment(surface: &Rc<Surface>) {
 /// A system setting changed (`WM_SETTINGCHANGE`, `WM_THEMECHANGED`,
 /// `WM_SYSCOLORCHANGE`, `WM_DWMCOLORIZATIONCOLORCHANGED`).
 pub(crate) fn settings_changed(surface: &Rc<Surface>) {
+    crate::text::invalidate_rendering_params();
     refresh_accent();
     update(surface, settings());
     // The taskbar's colors may have changed: a template tray icon follows.
@@ -260,6 +261,8 @@ pub(crate) fn environment_applied(surface: &Surface) {
     crate::app_window::appearance_changed(surface);
     // Menus follow the scheme; the caption buttons are drawn again.
     crate::chrome::appearance_changed(surface);
+    // Web views follow the scheme (`prefers-color-scheme`).
+    crate::native::appearance_changed(surface);
 }
 
 /// `MountItem::Appearance`: the app forces light or dark (or follows the
@@ -376,6 +379,25 @@ pub(crate) fn lifecycle_changed(surface: &Surface) {
     let mut env: Environment = surface.environment.get();
     env.lifecycle = lifecycle(surface, env.lifecycle);
     surface.set_environment(env);
+    if let Some(surface) = Surface::by_key(surface.key()) {
+        surface.visibility_changed();
+    }
+}
+
+/// Whether any window of `surface` is currently shown on screen (visible, not
+/// minimized, not cloaked on another virtual desktop) and the session/display
+/// can be seen.
+pub(crate) fn is_shown(surface: &Surface) -> bool {
+    let hwnd = surface.hwnd();
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let shown = window_shown(hwnd)
+        || crate::app_window::hwnds(surface)
+            .into_iter()
+            .any(window_shown);
+    let seen = surface.testing() || crate::presence::screen_seen();
+    shown && seen
 }
 
 /// The system woke from sleep: `surface` counts it (`wakeCount()`).
@@ -394,15 +416,32 @@ fn lifecycle(surface: &Surface, current: Lifecycle) -> Lifecycle {
     }
     // SAFETY: plain calls on a window handle.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    // SAFETY: as above.
-    let shown = unsafe { IsWindowVisible(root).as_bool() && !IsIconic(root).as_bool() }
-        && !crate::presence::cloaked(root);
+    // The surface's root, or under window model v2 (whose host window
+    // never shows) one of the app's own windows ([`crate::app_window`]).
+    let shown = window_shown(root)
+        || crate::app_window::hwnds(surface)
+            .into_iter()
+            .any(window_shown);
     // A test's app runs as it does on screen whatever the screen shows (a
     // locked or remote session), so its tests see what they see unlocked.
     let seen = surface.testing() || crate::presence::screen_seen();
     lifecycle_of(shown, seen, crate::session::ending(), || {
         ACTIVE.with(Cell::get).unwrap_or_else(foreground_is_ours)
     })
+}
+
+/// Whether `window` is on screen: visible (including embedded child visibility),
+/// its top-level root neither minimized nor cloaked by the shell (on another
+/// virtual desktop).
+pub(crate) fn window_shown(window: HWND) -> bool {
+    // SAFETY: plain calls on a window handle.
+    unsafe {
+        if !IsWindowVisible(window).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(window, GA_ROOT);
+        !IsIconic(root).as_bool() && !crate::presence::cloaked(root)
+    }
 }
 
 /// The app's state with its window `shown` (not minimized, hidden or on
@@ -609,22 +648,33 @@ fn reading_layout_rtl(value: &str) -> bool {
 /// The OS version (major, minor), as `RtlGetVersion` has it: unlike
 /// `GetVersionEx` it does not depend on the executable's manifest.
 fn os_version() -> (u16, u16) {
+    let (major, minor, _) = os_info();
+    (major, minor)
+}
+
+/// The OS build number (Windows 11's from 22000), read with
+/// [`os_version`].
+pub(crate) fn os_build() -> u32 {
+    os_info().2
+}
+
+fn os_info() -> (u16, u16, u32) {
     thread_local! {
-        static VERSION: (u16, u16) = read_os_version();
+        static VERSION: (u16, u16, u32) = read_os_version();
     }
     VERSION.with(|v| *v)
 }
 
-fn read_os_version() -> (u16, u16) {
+fn read_os_version() -> (u16, u16, u32) {
     type RtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
     // SAFETY: ntdll is loaded in every process; `RtlGetVersion` has the
     // signature above and fills the structure whose size is set.
     unsafe {
         let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
-            return (0, 0);
+            return (0, 0, 0);
         };
         let Some(proc) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
-            return (0, 0);
+            return (0, 0, 0);
         };
         let get: RtlGetVersion = std::mem::transmute(proc);
         let mut info = OSVERSIONINFOW {
@@ -632,11 +682,12 @@ fn read_os_version() -> (u16, u16) {
             ..Default::default()
         };
         if get(&mut info) != 0 {
-            return (0, 0);
+            return (0, 0, 0);
         }
         (
             info.dwMajorVersion.min(u16::MAX as u32) as u16,
             info.dwMinorVersion.min(u16::MAX as u32) as u16,
+            info.dwBuildNumber,
         )
     }
 }
@@ -709,15 +760,61 @@ pub(crate) fn open_url(url: &str) -> bool {
     instance.0 as isize > 32
 }
 
+/// `Linking.openURL`: opens `url` on a thread of its own (a
+/// single-threaded COM apartment, as `ShellExecuteW` asks) and answers
+/// request `id` as a root `OpenUrl` event, as the file requests do
+/// ([`crate::file_requests`]). `ShellExecuteW` runs the shell's handlers,
+/// which pump the calling thread's messages: on the UI thread it ran in the
+/// middle of a batch, and a wake-up dispatched there applied the engine's
+/// next batch inside this one.
+fn open_url_later(surface: &Rc<Surface>, id: u32, url: &str) {
+    let mut control = None;
+    surface.control(|c| control = Some(c.clone()));
+    let url = url.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("nsh-open-url".into())
+        .spawn(move || {
+            let opened = crate::file_requests::with_com(|| open_url(&url)).unwrap_or_else(|e| {
+                log::debug!("windows: no COM for opening a URL: {e}");
+                open_url(&url)
+            });
+            if let Some(control) = control {
+                control.dispatch_event(ROOT_ID, EventKind::OpenUrl, open_url_answer(id, opened));
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("cannot open a URL: {e}");
+        surface.event(ROOT_ID, EventKind::OpenUrl, open_url_answer(id, false));
+    }
+}
+
+/// The answer to `Linking.openURL` request `id`.
+fn open_url_answer(id: u32, opened: bool) -> EventPayload {
+    EventPayload::Map(vec![
+        ("id", PayloadValue::Number(id as f64)),
+        ("opened", PayloadValue::Bool(opened)),
+    ])
+}
+
+/// Reports a clipboard write's result (`clipboard_write_result`).
+fn clipboard_written(surface: &Rc<Surface>, written: bool) {
+    surface.event(
+        ROOT_ID,
+        EventKind::ClipboardWrite,
+        EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+    );
+}
+
 /// A command not addressed to a kind of view.
 pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
     match command {
-        Command::Dialog(dialog) => show_dialog(surface, dialog),
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
-            if !set_clipboard_text(text) {
+            let written = set_clipboard_text(text);
+            if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
+            clipboard_written(surface, written);
         }
         Command::ReadClipboard { id, has_only } => {
             let has = clipboard_has_text();
@@ -733,22 +830,11 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             );
         }
         Command::SetClipboardItem(item) => {
-            let units: Vec<u16> = item.text.encode_utf16().chain(Some(0)).collect();
-            let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-            let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
-            let mut formats = vec![(unicode, text)];
-            if let Some(html) = &item.html {
-                let mut html = clipboard::cf_html(html).into_bytes();
-                html.push(0);
-                formats.push((html_format(), html));
-            }
-            let formats: Vec<(u32, &[u8])> = formats
-                .iter()
-                .map(|(kind, bytes)| (*kind, bytes.as_slice()))
-                .collect();
-            if !set_clipboard_formats(&formats) {
+            let written = set_clipboard_item(&item.text, item.html.as_deref());
+            if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
+            clipboard_written(surface, written);
         }
         Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
             Some(("image/png", bytes)) => {
@@ -795,17 +881,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             *scale,
             *format,
         ),
-        Command::OpenUrl { id, url } => {
-            let opened = open_url(url);
-            surface.event(
-                ROOT_ID,
-                EventKind::OpenUrl,
-                EventPayload::Map(vec![
-                    ("id", PayloadValue::Number(*id as f64)),
-                    ("opened", PayloadValue::Bool(opened)),
-                ]),
-            );
-        }
+        Command::OpenUrl { id, url } => open_url_later(surface, *id, url),
         Command::Back => crate::navigation::default_back(surface),
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
@@ -842,7 +918,12 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
-        other => log::debug!("windows: command {other:?} is not supported"),
+        // The app's design tokens, for the platform's own controls: here
+        // the menus are Win32's and the dialogs keep Windows 11's colors
+        // and the system's accent (`Palette`); the app's views already
+        // have the tokens resolved.
+        Command::Tokens(_) => {}
+        other => nsh_core::platform::warn_unsupported("windows", &other),
     }
 }
 
@@ -972,16 +1053,63 @@ pub(crate) fn clear(surface: &Surface) {
         removed
     });
     for overlay in removed {
-        surface.root.remove_native(&overlay.kind.item());
+        if let Some(root) = overlay_root(surface, &overlay.kind) {
+            root.remove_native(&overlay.kind.item());
+        }
     }
 }
 
-/// Hosts the overlay where it goes in a `width` × `height` surface.
+/// The root view overlay `kind` is hosted in: the window that presented
+/// it, else the main window's (the app root).
+fn overlay_root(surface: &Surface, kind: &OverlayKind) -> Option<NshView> {
+    match kind {
+        OverlayKind::Dialog(d) if d.window != ROOT_ID => {
+            crate::app_window::root_view(surface, d.window)
+        }
+        _ => Some(surface.root.clone()),
+    }
+}
+
+/// Hosts the overlay where it goes in a `width` × `height` surface; one a
+/// window presented fills that window.
 fn place(surface: &Surface, kind: &OverlayKind, width: f32, height: f32) {
+    // Its window is gone: nothing to place it over.
+    let Some(root) = overlay_root(surface, kind) else {
+        return;
+    };
+    let (width, height) = match kind {
+        OverlayKind::Dialog(d) if d.window != ROOT_ID => {
+            let size = root.state().frame.size;
+            (size.width.0, size.height.0)
+        }
+        _ => (width, height),
+    };
     let r = match kind {
         OverlayKind::Dialog(_) => rect(0.0, 0.0, width, height),
     };
-    surface.root.set_native(&kind.item(), r);
+    root.set_native(&kind.item(), r);
+}
+
+/// The window `id` is `width` × `height` points now: the dialogs it
+/// presented follow.
+pub(crate) fn window_resized(surface: &Surface, id: NodeId, width: f32, height: f32) {
+    let ours: Vec<Rc<DialogItem>> = OVERLAYS.with(|o| {
+        o.borrow()
+            .iter()
+            .filter_map(|o| match &o.kind {
+                OverlayKind::Dialog(d) if o.key == surface.key() && d.window == id => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    for d in ours {
+        let kind = OverlayKind::Dialog(d);
+        if let Some(root) = overlay_root(surface, &kind) {
+            root.set_native(&kind.item(), rect(0.0, 0.0, width, height));
+        }
+    }
 }
 
 /// Hosts a new overlay over `surface`'s views and fades it in.
@@ -1004,6 +1132,26 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
     } else {
         kind.opacity().set(0.0);
         fade(surface, serial, 1.0, FADE_IN, false);
+    }
+}
+
+/// Window `id` is closing: the dialogs it showed are dismissed (`-1`), so
+/// nothing is left over another window or takes its keys.
+pub(crate) fn window_closing(surface: &Surface, id: NodeId) {
+    let ours: Vec<Rc<DialogItem>> = OVERLAYS.with(|overlays| {
+        overlays
+            .borrow()
+            .iter()
+            .filter_map(|overlay| match &overlay.kind {
+                OverlayKind::Dialog(d) if overlay.key == surface.key() && d.window == id => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    for dialog in ours {
+        dialog.answer(-1);
     }
 }
 
@@ -1045,8 +1193,10 @@ fn drop_overlay(surface: &Surface, serial: u64) {
         let i = o.iter().position(|o| o.serial == serial)?;
         Some(o.remove(i))
     });
-    if let Some(overlay) = removed {
-        surface.root.remove_native(&overlay.kind.item());
+    if let Some(overlay) = removed
+        && let Some(root) = overlay_root(surface, &overlay.kind)
+    {
+        root.remove_native(&overlay.kind.item());
     }
 }
 
@@ -1066,7 +1216,9 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
         let t = ((now - t0) / secs).clamp(0.0, 1.0) as f32;
         let eased = 1.0 - (1.0 - t) * (1.0 - t);
         kind.opacity().set(from + (to - from) * eased);
-        surface.root.changed();
+        if let Some(root) = overlay_root(surface, &kind) {
+            root.changed();
+        }
         if t < 1.0 {
             // A newer fade took over (a dialog answered while fading in).
             return !matches!(&kind, OverlayKind::Dialog(d) if d.closing.get() && !remove);
@@ -1596,6 +1748,8 @@ struct DialogLayout {
 /// An alert or action sheet, hosted by the root over the whole surface
 /// (it takes every pointer event: the dialog is modal).
 struct DialogItem {
+    /// The window of the app's own showing it (`ROOT_ID`: the main one).
+    window: NodeId,
     key: u64,
     /// The UI thread of the surface: the answer is posted back to it.
     ui: crate::window::UiThread,
@@ -1794,7 +1948,7 @@ impl Hosted for DialogItem {
         }
         if let (Some(footer), Some(card)) = (g.footer, g.cards.first()) {
             // The footer's band, its bottom corners the card's.
-            cx.push_clip_rounded(*card, [RADIUS; 4]);
+            cx.push_clip_rounded_shapes(*card, [RADIUS; 4]);
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc.FillRectangle(
@@ -1969,7 +2123,7 @@ impl Hosted for DialogItem {
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertDialogRequest) {
     // `AlertDialog` always brings the app's actions (it rejects none): no
     // label of NSH's own.
     let buttons = &dialog.buttons[..];
@@ -2021,6 +2175,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
     let default = default_button(&styles, sheet);
     let serial = next_serial();
     let item = Rc::new(DialogItem {
+        window,
         key: surface.key(),
         ui: surface.ui_thread(),
         serial,
@@ -2088,10 +2243,14 @@ pub(crate) fn dialog_point(
 /// Whether a dialog shows over the app: it owns the keyboard, so a view
 /// under it hears no key releases either.
 pub(crate) fn dialog_shown(surface: &Surface) -> bool {
+    // The dialog is modal over the window that showed it, not the app:
+    // another window's keyboard is its own.
+    let window = surface.input_root().id();
     OVERLAYS.with(|overlays| {
         overlays.borrow().iter().any(|overlay| {
             overlay.key == surface.key()
-                && matches!(&overlay.kind, OverlayKind::Dialog(d) if !d.closing.get())
+                && matches!(&overlay.kind, OverlayKind::Dialog(d)
+                    if d.window == window && !d.closing.get())
         })
     })
 }
@@ -2101,9 +2260,16 @@ pub(crate) fn dialog_shown(surface: &Surface) -> bool {
 /// first), Escape cancels, Tab and the arrows move between the buttons.
 /// True when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
+    // The key belongs to the window that received it: a dialog in another
+    // window does not hear it.
+    let window = surface.input_root().id();
     let top = OVERLAYS.with(|o| {
         o.borrow().iter().rev().find_map(|o| match &o.kind {
-            OverlayKind::Dialog(d) if o.key == surface.key() && !d.closing.get() => Some(d.clone()),
+            OverlayKind::Dialog(d)
+                if o.key == surface.key() && d.window == window && !d.closing.get() =>
+            {
+                Some(d.clone())
+            }
             _ => None,
         })
     });
@@ -2118,6 +2284,25 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 
 // ---------------------------------------------------------------------------
 // The clipboard
+
+/// Puts `text` (Unicode text) and, when given, `html` (`HTML Format`) on
+/// the clipboard together.
+pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+    let mut formats = vec![(unicode, text)];
+    if let Some(html) = html {
+        let mut html = clipboard::cf_html(html).into_bytes();
+        html.push(0);
+        formats.push((html_format(), html));
+    }
+    let formats: Vec<(u32, &[u8])> = formats
+        .iter()
+        .map(|(kind, bytes)| (*kind, bytes.as_slice()))
+        .collect();
+    set_clipboard_formats(&formats)
+}
 
 /// Puts `text` on the clipboard (Unicode text).
 pub(crate) fn set_clipboard_text(text: &str) -> bool {
@@ -2239,6 +2424,11 @@ fn html_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("HTML Format")) }
 }
 
+/// The clipboard's HTML fragment (`CF_HTML`), if it holds one.
+pub(crate) fn clipboard_html() -> Option<String> {
+    clipboard_bytes(html_format()).and_then(|bytes| clipboard::cf_html_fragment(&bytes))
+}
+
 /// Puts `bytes` on the clipboard as `format`, replacing what it holds.
 fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
     set_clipboard_formats(&[(format, bytes)])
@@ -2283,21 +2473,56 @@ fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
     }
 }
 
-/// True when the clipboard has an image (a PNG or a bitmap).
+/// Encoded clipboard image formats checked before falling back to `CF_DIB`.
+fn registered_image_formats() -> [u32; 6] {
+    use windows::{Win32::System::DataExchange::RegisterClipboardFormatW, core::w};
+    // SAFETY: plain registrations of constant format names.
+    unsafe {
+        [
+            png_format(),
+            RegisterClipboardFormatW(w!("image/png")),
+            RegisterClipboardFormatW(w!("JPEG")),
+            RegisterClipboardFormatW(w!("image/jpeg")),
+            RegisterClipboardFormatW(w!("image/gif")),
+            RegisterClipboardFormatW(w!("image/webp")),
+        ]
+    }
+}
+
+/// True when the clipboard has an image (an encoded image format or a bitmap).
 pub(crate) fn clipboard_has_image() -> bool {
     use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_DIB};
     // SAFETY: plain queries.
     unsafe {
-        IsClipboardFormatAvailable(png_format()).is_ok()
+        registered_image_formats()
+            .into_iter()
+            .filter(|&format| format != 0)
+            .any(|format| IsClipboardFormatAvailable(format).is_ok())
             || IsClipboardFormatAvailable(u32::from(CF_DIB.0)).is_ok()
     }
 }
 
-/// The clipboard's image: its PNG, else its bitmap as a BMP file.
+/// Picks the first registered image format whose bytes decode as a recognized
+/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as BMP.
+fn select_clipboard_image(
+    formats: &[u32],
+    read: impl Fn(u32) -> Option<Vec<u8>>,
+    dib: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    formats
+        .iter()
+        .copied()
+        .filter(|&format| format != 0)
+        .find_map(|format| read(format).filter(|bytes| clipboard::Image::sniff(bytes).is_some()))
+        .or_else(|| dib().and_then(|dib| bmp_file(&dib)))
+}
+
+/// The clipboard's image: an encoded image format, else its bitmap as a BMP file.
 pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
     use windows::Win32::System::Ole::CF_DIB;
-    clipboard_bytes(png_format())
-        .or_else(|| clipboard_bytes(u32::from(CF_DIB.0)).and_then(|dib| bmp_file(&dib)))
+    select_clipboard_image(&registered_image_formats(), clipboard_bytes, || {
+        clipboard_bytes(u32::from(CF_DIB.0))
+    })
 }
 
 /// A BMP file of a packed device-independent bitmap (`CF_DIB`): the file
@@ -2438,6 +2663,55 @@ mod tests {
         assert_eq!(u32::from_le_bytes(file[2..6].try_into().unwrap()), 62);
         assert_eq!(u32::from_le_bytes(file[10..14].try_into().unwrap()), 54);
         assert_eq!(clipboard::image_size(&file), Some((2, 1)));
+    }
+
+    #[test]
+    fn clipboard_image_skips_unrecognized_encoded_formats_and_falls_back_to_dib() {
+        let formats = registered_image_formats();
+        assert_eq!(formats[0], png_format());
+        assert!(formats.iter().all(|&f| f != 0), "formats: {formats:?}");
+
+        // Valid 2x1 32-bit DIB used as the CF_DIB fallback.
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib.extend([0xFF; 8]);
+
+        // Minimal valid 1x1 GIF89a header (recognized by Image::sniff).
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+
+        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to BMP.
+        let jpeg_fmt = formats[3];
+        let gif_fmt = formats[4];
+        let picked = select_clipboard_image(
+            &formats,
+            |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
+            || Some(dib.clone()),
+        )
+        .expect("fallback to CF_DIB BMP");
+        assert_eq!(&picked[..2], b"BM");
+        assert_eq!(clipboard::image_size(&picked), Some((2, 1)));
+
+        // Corrupt image/jpeg alongside a valid later encoded format (image/gif)
+        // skips the corrupt format and returns the valid encoded image before DIB.
+        let picked = select_clipboard_image(
+            &formats,
+            |fmt| {
+                if fmt == jpeg_fmt {
+                    Some(b"not a jpeg".to_vec())
+                } else if fmt == gif_fmt {
+                    Some(gif.clone())
+                } else {
+                    None
+                }
+            },
+            || Some(dib.clone()),
+        )
+        .expect("select valid encoded image");
+        assert_eq!(picked, gif);
     }
 
     #[test]

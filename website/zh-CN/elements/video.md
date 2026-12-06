@@ -10,6 +10,33 @@ demo: el-video
 
 视频视图用平台自带的播放器播放视频文件或视频流：iOS 和 Mac Catalyst 上是 AVPlayer，Android 上是 MediaPlayer。播放通过属性控制（`paused`、`muted`、`rate` 等），因此播放器会像其他视图一样跟随你的状态。Rust 用 `video(url)` 创建，TSX 用从 `nsh` 导入的 `<Video>`。
 
+```tsx tabs
+import { signal, Text, Video, type VideoRef, View } from "nsh";
+
+function Player() {
+  const paused = signal(true);
+  const time = signal("");
+  let video!: VideoRef;
+  return (
+    <View style={{ gap: 12 }}>
+      <Video
+        ref={video}
+        src="https://example.com/clip.mp4"
+        paused={paused()}
+        repeat
+        style={{ height: 220, backgroundColor: "#000000" }}
+        onProgress={(e) => time.set(`${e.currentTime.toFixed(1)} / ${e.duration.toFixed(1)} s`)}
+      />
+      <View style={{ flexDirection: "row", gap: 16 }}>
+        <Text onPress={() => paused.set(!paused())}>{paused() ? "播放" : "暂停"}</Text>
+        <Text onPress={() => video.seek(0)}>重新播放</Text>
+        <Text>{time()}</Text>
+      </View>
+    </View>
+  );
+}
+```
+
 ```rust tabs
 use nsh_core::prelude::*;
 
@@ -45,33 +72,6 @@ fn player() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { signal, Text, Video, type VideoRef, View } from "nsh";
-
-function Player() {
-  const paused = signal(true);
-  const time = signal("");
-  let video!: VideoRef;
-  return (
-    <View style={{ gap: 12 }}>
-      <Video
-        ref={video}
-        src="https://example.com/clip.mp4"
-        paused={paused()}
-        repeat
-        style={{ height: 220, backgroundColor: "#000000" }}
-        onProgress={(e) => time.set(`${e.currentTime.toFixed(1)} / ${e.duration.toFixed(1)} s`)}
-      />
-      <View style={{ flexDirection: "row", gap: 16 }}>
-        <Text onPress={() => paused.set(!paused())}>{paused() ? "播放" : "暂停"}</Text>
-        <Text onPress={() => video.seek(0)}>重新播放</Text>
-        <Text>{time()}</Text>
-      </View>
-    </View>
-  );
-}
-```
-
 在 TSX 中 `src` 必填（参见 [Video API](../modules/nsh-video.md)）。另见 [Web view 与视频指南](../docs/web-view-and-video.md)。
 
 ## 属性
@@ -81,6 +81,7 @@ function Player() {
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `src` | `video(url)` | `string` | | 视频的 URL（在 Rust 中也可以是资源的 `uri`：`video(CLIP.uri)`）。 |
+| `poster` | `.poster(url)` | `string` | | 视频加载时显示的图片，直到第一帧就绪。 |
 | `paused` | `.paused(..)` | `boolean` | `false` | 暂停播放。 |
 | `muted` | `.muted(..)` | `boolean` | `false` | 静音。 |
 | `volume` | `.volume(..)` | `number` | `1` | 0..1。 |
@@ -103,6 +104,11 @@ function Player() {
 | `onEnd` | `.on_end` | 无 | 播放到结尾（设置了 `repeat` 时，每轮结束都会触发）。 |
 | `onError` | `.on_error` | `{ message, code? }`（`&str`，即消息） | 加载或播放失败；视频源不在应用的能力范围内时 `code` 为 `"ERR_ACCESS_DENIED"`。 |
 
+```tsx tabs
+const ratio = signal(16 / 9);
+<Video src={url} style={{ width: "100%", aspectRatio: ratio() }} onLoad={(e) => ratio.set(e.size.width / e.size.height)} />;
+```
+
 ```rust tabs
 let ratio = signal(16.0_f32 / 9.0);
 
@@ -114,11 +120,6 @@ video(url)
     })
 ```
 
-```tsx tabs
-const ratio = signal(16 / 9);
-<Video src={url} style={{ width: "100%", aspectRatio: ratio() }} onLoad={(e) => ratio.set(e.size.width / e.size.height)} />;
-```
-
 ## ref 方法
 
 | 方法 | Rust | 说明 |
@@ -128,7 +129,7 @@ const ratio = signal(16 / 9);
 ## 能力声明
 
 应用声明了[能力](../docs/sandbox-and-capabilities.md)时，视频源从 `network` 允许的主机加载；指向其他主机的视频源显示为空视图，并触发 `onError`，其 `code` 为 `"ERR_ACCESS_DENIED"`。本地文件（绝对路径或
-`file:` URL）只有在 `fs.read` 包含它时才能在桌面上播放，在移动端和 Web 上不会播放；相对路径只在 Web 上作为页面的路径播放。
+`file:` URL）只有在 `fs.read` 包含它时才能在桌面、iOS 和 Android 上播放，在 Web 上不会播放；相对路径只在 Web 上作为页面的路径播放。
 
 ## 平台说明
 

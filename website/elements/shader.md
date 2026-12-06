@@ -14,6 +14,31 @@ the platform runs it on the GPU at the screen's resolution, over the view's back
 Animated values move it natively, frame by frame, with no work in the app's code. TSX makes one with `<Shader>` from
 `nsh`, Rust with `shader().source(program)`.
 
+```tsx tabs
+import { mount, Shader } from "nsh";
+import { Window } from "nsh/desktop";
+
+const GLOW = /* wgsl */ `
+struct Uniforms { tint: vec4f }
+
+fn shade(uv: vec2f) -> vec4f {
+  let d = distance(uv, vec2f(0.5));
+  let pulse = 0.5 + 0.5 * sin(nsh.time * 2.0);
+  let glow = smoothstep(0.5, 0.0, d) * (0.6 + 0.4 * pulse);
+  return vec4f(uniforms.tint.rgb * glow, 1.0);
+}`;
+
+function Glow() {
+  return <Shader source={GLOW} uniforms={{ tint: "#38bdf8" }} style={{ height: 200, borderRadius: 14 }} />;
+}
+
+mount(() => (
+  <Window id="main">
+    <Glow />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_core::{prelude::*, shader::Shader};
 
@@ -36,26 +61,6 @@ fn glow() -> impl IntoElement {
         .h(px(200.0))
         .rounded(px(14.0))
 }
-```
-
-```tsx tabs
-import { mount, Shader } from "nsh";
-
-const GLOW = /* wgsl */ `
-struct Uniforms { tint: vec4f }
-
-fn shade(uv: vec2f) -> vec4f {
-  let d = distance(uv, vec2f(0.5));
-  let pulse = 0.5 + 0.5 * sin(nsh.time * 2.0);
-  let glow = smoothstep(0.5, 0.0, d) * (0.6 + 0.4 * pulse);
-  return vec4f(uniforms.tint.rgb * glow, 1.0);
-}`;
-
-function Glow() {
-  return <Shader source={GLOW} uniforms={{ tint: "#38bdf8" }} style={{ height: 200, borderRadius: 14 }} />;
-}
-
-mount(() => <Glow />);
 ```
 
 ## The shader
@@ -130,20 +135,6 @@ A uniform may be a [native animated value](../modules/nsh.md#animation), or a no
 on the UI thread: the animation runs at full frame rate however busy the app's code is. Numbers animate `f32`, `i32`
 and `u32` members and the components of a `vec2f`; an interpolation to colors animates a `vec3f` or `vec4f`.
 
-```rust tabs
-use nsh_core::{prelude::*, shader::Shader};
-
-fn ripple(program: Shader) -> impl IntoElement {
-    let wave = animated_value(0.0);
-    wave.timing(1.0, 2200.0, Easing::Linear);
-    shader()
-        .source(program)
-        .uniform("wave", &wave)
-        .uniform("center", [0.5_f32, 0.5])
-        .h(px(200.0))
-}
-```
-
 ```tsx tabs
 import { Animated, cleanup, createAnimatedValue, Easing, Shader } from "nsh";
 
@@ -165,6 +156,20 @@ function Ripple() {
 }
 ```
 
+```rust tabs
+use nsh_core::{prelude::*, shader::Shader};
+
+fn ripple(program: Shader) -> impl IntoElement {
+    let wave = animated_value(0.0);
+    wave.timing(1.0, 2200.0, Easing::Linear);
+    shader()
+        .source(program)
+        .uniform("wave", &wave)
+        .uniform("center", [0.5_f32, 0.5])
+        .h(px(200.0))
+}
+```
+
 ## Pausing
 
 `paused` stops the shader's clock: `nsh.time` keeps its value and the shader holds its picture. Setting it back to
@@ -177,6 +182,23 @@ const paused = signal(false);
 ```
 
 A shader that does not read `nsh.time` draws when its size or its uniforms change, and holds its picture in between.
+
+## Render scale
+
+`renderScale` renders the shader's frames at a fraction of the screen's pixels and stretches them over the box with
+linear filtering. A soft, full-screen background (a gradient, clouds, an aurora) looks the same at half the pixels and
+costs the GPU about a quarter of the work. `nsh.size` stays the box in points and `nsh.scale` reports the pixels per
+point it renders at, so the shader needs no change.
+
+```tsx
+<Shader source={CLOUDS} renderScale={0.5} style={{ flex: 1 }}>
+  <Text style={{ fontSize: 48 }}>21°</Text>
+</Shader>
+```
+
+Only the shader's own frames get fewer pixels: layout, presses and the children (which draw at full resolution over
+it) are as they are, and the rounded corners clip it sharply. Keep it at 1 for fine detail such as thin lines or text
+drawn by the shader.
 
 ## Children and clipping
 
@@ -251,6 +273,10 @@ When the page is pushed or popped, or the dialog shown or closed, the lower side
 the dialog) is `sample_from` and the upper `sample_to`; `nsh.progress` goes from 0 to 1 as the page or the dialog
 comes and from 1 to 0 as it goes, so one shader draws both ways.
 
+```tsx tabs
+<NavPage title="Details" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
+```
+
 ```rust tabs
 use std::time::Duration;
 
@@ -264,10 +290,6 @@ fn details() -> impl IntoElement {
         .transition_shader(TransitionShader::new(ripple).duration(Duration::from_millis(500)))
         .child(text("…"))
 }
-```
-
-```tsx tabs
-<NavPage title="Details" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
 ```
 
 The shader takes the place of the page's or the dialog's `animation`, whatever it is (`"none"` too). The `animation`
@@ -289,6 +311,7 @@ A shader takes the props of a [view](./view.md) plus:
 | `source` | `.source(program)` | `string` | The WGSL source defining `fn shade(uv: vec2f) -> vec4f`. Rust compiles it with `Shader::compile(source)`. |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | The values of the members of `struct Uniforms`, by name: numbers, colors, animated values and lists of them. |
 | `paused` | `.paused(bool)` | `boolean` | Stops the clock of `nsh.time`. Default `false`. |
+| `renderScale` | `.render_scale(n)` | `number` | The fraction of the screen's pixels per point its frames are rendered at, above 0 and at most 1, stretched over the box (`Shader` only). Default 1. |
 
 `ShaderEffect` and `ScreenEffect` take those (`source` optional) plus:
 
@@ -325,13 +348,21 @@ logs a warning naming the uniform, and the other uniforms apply.
 
 Each source compiles once: views that share a source, and a source set again, use the compiled shader.
 
+A valid shader can still be refused by the device when it builds its pipeline. On `<Shader>`,
+`onError={({ message }) => …}` (Rust: `.on_error(|e: &ShaderErrorEvent| …)`) reports that refusal once for
+the current source, so the app can replace just that view with a canvas or image. The event's `message` is
+`"Shader pipeline refused"`, without driver diagnostics. Changing uniforms does not repeat it, and a
+late refusal for a replaced source is ignored. A view kept off the tree hears its refusal when it returns
+with the same source. Waiting for the first frame, a source validation error
+and a device without shader support do not raise this event. It does not change `shadersAvailable()`.
+
 ## Rules and limits
 
 - `shade` has exactly the signature `fn shade(uv: vec2f) -> vec4f`. The source declares its own functions,
   constants, structs and `var<private>` variables; NSH supplies the entry points and the bindings.
 - The source is at most 64 KiB.
 - `struct Uniforms` takes at most 4096 bytes, with members of the types in the table above.
-- A frame is at most 4096 pixels a side: a larger view draws its shader at a lower scale.
+- A frame is at most 4096 pixels a side: a larger view draws its shader at a lower scale, as `renderScale` does.
 
 For noise, hash the integer cell a point is in (`bitcast<vec2u>(vec2i(floor(p)))` mixed with multiplies and
 xor-shifts) rather than `fract(sin(…) * 43758.5)`: integer hashes give the same value for a cell everywhere it is
@@ -344,6 +375,9 @@ platforms, Vulkan, Direct3D 12 or OpenGL elsewhere) at the screen's scale, and s
 children. Rendering runs alongside the UI: a frame appears one or two display frames after it is drawn, and the UI
 stays responsive while the GPU works. On the web, NSH translates the shader to GLSL and draws it with WebGL 2.
 
+On Windows, the first shader opens the GPU device in the background. Until it is ready, a shader view shows its
+background and children, and a page or dialog uses its regular transition rather than waiting for its shader.
+
 Shaders draw at most once per display frame, and only when what they show changes: a shader with fixed uniforms draws
 once, one that reads `nsh.time` every frame, and one with animated uniforms while they move.
 
@@ -355,13 +389,6 @@ the `shader` feature turned off. It starts `true` and turns `false` for good whe
 whose GPU NSH cannot open (a browser without WebGL 2). An app that wants a picture either way shows its shader while it
 holds and its own drawing, a canvas or an image, otherwise:
 
-```rust tabs
-fn backdrop(program: Shader) -> impl IntoElement {
-    when(shaders_available, move || shader().source(program.clone()).size_full())
-        .otherwise(|| canvas(paint_backdrop).size_full())
-}
-```
-
 ```tsx tabs
 function Backdrop() {
   return (
@@ -369,6 +396,13 @@ function Backdrop() {
       <Shader source={BACKDROP} style={{ flex: 1 }} />
     </If>
   );
+}
+```
+
+```rust tabs
+fn backdrop(program: Shader) -> impl IntoElement {
+    when(shaders_available, move || shader().source(program.clone()).size_full())
+        .otherwise(|| canvas(paint_backdrop).size_full())
 }
 ```
 

@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use nsh_base::switch;
-use nsh_core::{EdgeInsets, MountBatch, MountItem, NodeId, Size, element::Root, prelude::*};
+use nsh_core::{EdgeInsets, MountBatch, MountItem, NodeId, Size, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
@@ -15,7 +15,7 @@ type Seen = Arc<Mutex<Vec<MountItem>>>;
 fn start<C: Component<Props = ()>>() -> (Headless, Seen) {
     let config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     let mut app = Headless::start(config).unwrap();
     let seen = Seen::default();
@@ -108,4 +108,32 @@ fn hit_slop_follows_a_binding_and_is_none_by_default() {
     assert_eq!(hit_slop(&seen, grows), expected);
     // A switch without `hitSlop` never gets one.
     assert_eq!(hit_slop(&seen, widen), EdgeInsets::default());
+}
+
+/// A switch the app describes by its help line.
+#[component]
+fn DescribedSwitch() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            switch()
+                .accessibility_label("Alerts")
+                .accessibility_described_by(help)
+                .child(text("Notify me")),
+        )
+        .child(text("Sent to your phone.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_after_the_switch_name() {
+    let (app, _seen) = start::<DescribedSwitch>();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:switch[Alerts]"),
+        Ok(Some(screen.id("text:Sent to your phone.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:switch[Alerts]"),
+        Ok(Some("Sent to your phone.".to_owned()))
+    );
 }

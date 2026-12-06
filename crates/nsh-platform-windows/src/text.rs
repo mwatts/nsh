@@ -26,12 +26,14 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     ffi::c_void,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
@@ -39,10 +41,10 @@ use nsh_core::{
     Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextPosition,
     TextSpan, geometry::px,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use windows::{
     Win32::{
-        Foundation::DWRITE_E_NOCOLOR,
+        Foundation::{DWRITE_E_NOCOLOR, HANDLE, HWND},
         Graphics::{
             Direct2D::{
                 CLSID_D2D1Shadow,
@@ -60,30 +62,34 @@ use windows::{
                 DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
                 DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-                DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_HIT_TEST_METRICS,
+                DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
+                DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
                 DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
                 DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
                 DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_UNDERLINE, DWRITE_UNICODE_RANGE,
                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-                IDWriteFactory2, IDWriteFactory5, IDWriteFontCollection, IDWriteFontCollection1,
-                IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback, IDWriteFontFile,
-                IDWriteInMemoryFontFileLoader, IDWriteInlineObject, IDWriteInlineObject_Impl,
-                IDWritePixelSnapping_Impl, IDWriteTextFormat, IDWriteTextFormat1,
-                IDWriteTextLayout, IDWriteTextLayout1, IDWriteTextRenderer,
+                IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
+                IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
+                IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
+                IDWriteInlineObject_Impl, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
+                IDWriteRenderingParams1, IDWriteRenderingParams2, IDWriteTextFormat,
+                IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1, IDWriteTextRenderer,
                 IDWriteTextRenderer_Impl, IDWriteTypography,
             },
+            Gdi::{AddFontMemResourceEx, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         },
     },
     core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement},
 };
 use windows_core::ComObjectInterface;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
     gfx::Gfx,
@@ -139,16 +145,29 @@ struct Registry {
     files: Vec<(u64, IDWriteFontFile)>,
     /// A collection of all of them.
     collection: Option<IDWriteFontCollection1>,
+    /// Process-private GDI font handles for windowless RichEdit (`<Input>`),
+    /// kept alive for the process lifetime.
+    gdi_handles: Vec<HANDLE>,
+    /// Lowercased family names successfully loaded into GDI via
+    /// `AddFontMemResourceEx`.
+    gdi_families: Option<FxHashSet<String>>,
 }
 
 static REGISTRY: Mutex<Shared<Registry>> = Mutex::new(Shared(Registry {
     loader: None,
     files: Vec::new(),
     collection: None,
+    gdi_handles: Vec::new(),
+    gdi_families: None,
 }));
 
 /// Bumped when a font is registered: engines resolve families again.
 static FONT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The current generation of registered custom fonts.
+pub(crate) fn font_generation() -> u64 {
+    FONT_GENERATION.load(Ordering::Acquire)
+}
 
 fn hash(data: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -170,7 +189,8 @@ fn add_font(data: &[u8]) -> Result<(), String> {
     }
     // SAFETY: COM calls on live objects; without an owner object
     // DirectWrite copies the font data, which only has to live through the
-    // call.
+    // call. `AddFontMemResourceEx` likewise copies `data` into session memory
+    // and writes the installed count to our local `u32`.
     unsafe {
         if r.loader.is_none() {
             let loader = factory
@@ -205,9 +225,43 @@ fn add_font(data: &[u8]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         r.files.push((key, file));
         r.collection = Some(collection);
+        // Also expose the decoded TrueType/OpenType bytes to GDI so windowless
+        // RichEdit (`<Input>`) can resolve process-private memory fonts. A GDI
+        // rejection never fails DirectWrite registration.
+        if let Ok(len) = u32::try_from(data.len()) {
+            let mut installed = 0u32;
+            let handle = AddFontMemResourceEx(
+                data.as_ptr().cast(),
+                len,
+                None,
+                (&raw mut installed).cast_const(),
+            );
+            if !handle.is_invalid() && installed > 0 {
+                r.gdi_handles.push(handle);
+                if let Ok(font) = parse_font(data) {
+                    let set = r.gdi_families.get_or_insert_with(FxHashSet::default);
+                    for s in font_family_names(&font) {
+                        set.insert(s.to_lowercase());
+                    }
+                }
+            } else {
+                log::debug!("GDI AddFontMemResourceEx could not register custom font");
+            }
+        }
     }
     FONT_GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
+}
+
+/// Whether `family` was successfully registered in GDI via
+/// `AddFontMemResourceEx`.
+fn has_gdi_family(family: &str) -> bool {
+    let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    registry
+        .0
+        .gdi_families
+        .as_ref()
+        .is_some_and(|set| set.contains(&family.to_lowercase()))
 }
 
 /// The registered fonts' collection.
@@ -312,14 +366,14 @@ impl Metrics {
     }
 }
 
-/// The metrics of the font of `collection` named `name` nearest to
-/// `weight` and `italic`, if the collection has the family.
-fn find_font(
+/// The font of `collection` named `name` nearest to `weight` and `italic`,
+/// if the collection has the family.
+fn find_matching_font(
     collection: &IDWriteFontCollection,
     name: &str,
     weight: u16,
     italic: bool,
-) -> Option<Metrics> {
+) -> Option<IDWriteFont> {
     let name = HSTRING::from(name);
     let (mut index, mut exists) = (0u32, BOOL(0));
     // SAFETY: COM calls on a live collection with local out values.
@@ -330,7 +384,7 @@ fn find_font(
         if !exists.as_bool() {
             return None;
         }
-        let font = collection
+        collection
             .GetFontFamily(index)
             .ok()?
             .GetFirstMatchingFont(
@@ -338,10 +392,186 @@ fn find_font(
                 DWRITE_FONT_STRETCH_NORMAL,
                 font_style(italic),
             )
-            .ok()?;
-        let mut m = DWRITE_FONT_METRICS::default();
-        font.GetMetrics(&mut m);
-        Some(Metrics::of(&m))
+            .ok()
+    }
+}
+
+/// The metrics of the font of `collection` named `name` nearest to
+/// `weight` and `italic`, if the collection has the family.
+fn find_font(
+    collection: &IDWriteFontCollection,
+    name: &str,
+    weight: u16,
+    italic: bool,
+) -> Option<Metrics> {
+    let font = find_matching_font(collection, name, weight, italic)?;
+    let mut m = DWRITE_FONT_METRICS::default();
+    // SAFETY: COM call on a live font with a local out value.
+    unsafe { font.GetMetrics(&mut m) };
+    Some(Metrics::of(&m))
+}
+
+/// The Win32/GDI family name (Name ID 1) of `font`, if present: GDI
+/// (`AddFontMemResourceEx`) indexes non-RIBBI weights under this name rather
+/// than the DirectWrite typographic family name (Name ID 16).
+fn win32_family_name(font: &IDWriteFont) -> Option<String> {
+    let mut strings = None;
+    let mut exists = BOOL(0);
+    // SAFETY: COM calls on live objects with local out values and sized buffers.
+    unsafe {
+        font.GetInformationalStrings(
+            DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
+            &mut strings,
+            &mut exists,
+        )
+        .ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        let strings = strings?;
+        if strings.GetCount() == 0 {
+            return None;
+        }
+        let mut index = 0u32;
+        let mut found = BOOL(0);
+        if strings
+            .FindLocaleName(&HSTRING::from("en-us"), &mut index, &mut found)
+            .is_err()
+            || !found.as_bool()
+        {
+            index = 0;
+        }
+        let len = strings.GetStringLength(index).ok()? as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        strings.GetString(index, &mut buf).ok()?;
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+/// A `fontFamily` list resolved for a text input (`<Input>`).
+pub(crate) struct ResolvedFamily {
+    /// The primary family name for DirectWrite `CreateTextFormat`.
+    pub(crate) name: HSTRING,
+    /// The face name for RichEdit `CHARFORMAT2W.szFaceName`.
+    pub(crate) gdi_name: String,
+    /// True when `gdi_name` is an app-registered memory font loaded via GDI
+    /// `AddFontMemResourceEx` (RichEdit must render in GDI mode because
+    /// `TXTBIT_D2DDWRITE` only sees DirectWrite's system font collection).
+    pub(crate) gdi_custom: bool,
+    /// The custom font collection when the primary family is app-registered.
+    pub(crate) collection: Option<IDWriteFontCollection>,
+    /// Any remaining installed/registered families in the stack as DirectWrite
+    /// fallback (`None`: the system's alone).
+    pub(crate) fallback: Option<IDWriteFontFallback>,
+}
+
+/// Builds a DirectWrite fallback chain over `families` followed by the
+/// system's fallback (`None` when `families` is empty).
+fn build_fallback(
+    factory: &IDWriteFactory2,
+    families: &[(HSTRING, bool)],
+    custom: Option<&IDWriteFontCollection>,
+) -> Option<IDWriteFontFallback> {
+    if families.is_empty() {
+        return None;
+    }
+    let everything = [DWRITE_UNICODE_RANGE {
+        first: 0,
+        last: 0x10_FFFF,
+    }];
+    // SAFETY: COM calls on live objects; the names outlive the calls.
+    unsafe {
+        let builder = factory.CreateFontFallbackBuilder().ok()?;
+        for (name, registered) in families {
+            let names = [name.as_ptr()];
+            let collection = if *registered { custom } else { None };
+            builder
+                .AddMapping(
+                    &everything,
+                    &names,
+                    collection,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    1.0,
+                )
+                .ok()?;
+        }
+        if let Ok(system) = factory.GetSystemFontFallback() {
+            let _ = builder.AddMappings(&system);
+        }
+        builder.CreateFontFallback().ok()
+    }
+}
+
+/// Resolves a `fontFamily` stack (with CSS generics, Apple-platform aliases,
+/// app-registered custom fonts, and system fonts) using the same rules as
+/// [`DWriteTextEngine`].
+pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) -> ResolvedFamily {
+    thread_local! {
+        static UI: Arc<str> = ui_family();
+    }
+    let ui = UI.with(Arc::clone);
+    let factory = crate::gfx::dwrite();
+    let custom = custom_collection();
+    let mut system = None;
+    // SAFETY: a COM call with a local out value.
+    let _ = unsafe { factory.GetSystemFontCollection(&mut system, false) };
+    let names = match family {
+        Some(name) => family_names(name, &ui),
+        None => vec![ui.to_string()],
+    };
+    let find = |name: &str| -> Option<(String, String, bool)> {
+        if let Some(c) = &custom
+            && let Some(font) = find_matching_font(c, name, weight, italic)
+        {
+            let gdi = win32_family_name(&font).unwrap_or_else(|| name.to_owned());
+            return Some((name.to_owned(), gdi, true));
+        }
+        find_matching_font(system.as_ref()?, name, weight, italic)?;
+        Some((name.to_owned(), name.to_owned(), false))
+    };
+    let (primary, mut gdi_name, is_custom) = names
+        .iter()
+        .find_map(|n| find(n))
+        .or_else(|| names.iter().find_map(|n| alias(n).and_then(find)))
+        .unwrap_or_else(|| (ui.to_string(), ui.to_string(), false));
+    let mut gdi_custom = is_custom && (has_gdi_family(&gdi_name) || has_gdi_family(&primary));
+    // If DirectWrite accepted the custom font but GDI rejected it, keep the
+    // custom font for DirectWrite (`CreateTextFormat`) while giving RichEdit
+    // the next installed system family in the stack (or the UI font).
+    if is_custom && !gdi_custom {
+        let find_system = |name: &str| -> Option<String> {
+            find_matching_font(system.as_ref()?, name, weight, italic)?;
+            Some(name.to_owned())
+        };
+        gdi_name = names
+            .iter()
+            .find_map(|n| find_system(n))
+            .or_else(|| names.iter().find_map(|n| alias(n).and_then(find_system)))
+            .unwrap_or_else(|| ui.to_string());
+        gdi_custom = false;
+    }
+    let primary_h = HSTRING::from(&primary);
+    let mut others: Vec<(HSTRING, bool)> = Vec::new();
+    for (found, _, registered) in names
+        .iter()
+        .filter_map(|n| find(n).or_else(|| alias(n).and_then(find)))
+    {
+        let h = HSTRING::from(&found);
+        if h != primary_h && !others.iter().any(|(n, _)| *n == h) {
+            others.push((h, registered));
+        }
+    }
+    let fallback = build_fallback(&factory, &others, custom.as_ref());
+    ResolvedFamily {
+        name: primary_h,
+        gdi_name,
+        gdi_custom,
+        collection: if is_custom { custom } else { None },
+        fallback,
     }
 }
 
@@ -526,6 +756,9 @@ struct Recording {
 struct Recorder {
     /// The attachments' inline objects (their pointers), in order.
     placeholders: Vec<usize>,
+    /// The leading margins' inline objects (their pointers): they draw
+    /// nothing and are no attachment.
+    indents: Vec<usize>,
     out: RefCell<Recording>,
     /// While an ellipsis sign draws: the offset its glyphs stand for.
     sign: Cell<Option<u32>>,
@@ -673,6 +906,9 @@ impl IDWriteTextRenderer_Impl for Recorder_Impl {
     ) -> windows::core::Result<()> {
         let object = object.ok()?;
         let ptr = object.as_raw() as usize;
+        if self.indents.contains(&ptr) {
+            return Ok(());
+        }
         if let Some(n) = self.placeholders.iter().position(|p| *p == ptr) {
             self.out.borrow_mut().objects.push((n, x, y));
             return Ok(());
@@ -802,10 +1038,169 @@ type Ink = Option<(f32, f32)>;
 struct Cut {
     layout: IDWriteTextLayout,
     placeholders: Vec<IDWriteInlineObject>,
+    /// Its leading margins, where they are in its text.
+    indents: Vec<(u32, IDWriteInlineObject)>,
     /// The parts of the original text it holds.
     pieces: Vec<Piece>,
     /// Its text.
     text: Vec<u16>,
+}
+
+/// The paragraphs of `text` as `(start, content end, end)` UTF-16 ranges:
+/// `end` includes the break characters that start the next paragraph, and
+/// a paragraph with no content has `start == content end`.
+fn paragraphs(text: &[u16]) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let break_len = match text[i] {
+            // CR LF is one break.
+            0x0D => {
+                if text.get(i + 1) == Some(&0x0A) {
+                    2
+                } else {
+                    1
+                }
+            }
+            0x0A | 0x2029 => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let content_end = i;
+        i += break_len;
+        out.push((start as u32, content_end as u32, i as u32));
+        start = i;
+    }
+    if start < text.len() {
+        out.push((start as u32, text.len() as u32, text.len() as u32));
+    }
+    out
+}
+
+/// A text with its leading margins (`textIndent`): what a layout is made of,
+/// the parts of the original in it, the original offset of each of its
+/// offsets, and where its margins are.
+struct Indented {
+    /// The text the layout is made of (empty when there are no margins: the
+    /// original text is then the layout's).
+    text: Vec<u16>,
+    /// The parts of the original text in [`Self::text`].
+    pieces: Vec<Piece>,
+    /// The original offset of each offset of [`Self::text`] (empty: the
+    /// same).
+    map: Vec<u32>,
+    /// Where the leading margins are in [`Self::text`].
+    indent_at: Vec<u32>,
+    /// Width of each leading margin (points).
+    indent_width: f32,
+}
+
+impl Indented {
+    /// A text without margins: layouts are made of the original text itself.
+    fn plain(len: u32) -> Self {
+        Self {
+            text: Vec::new(),
+            pieces: vec![(0, len, 0)],
+            map: Vec::new(),
+            indent_at: Vec::new(),
+            indent_width: 0.0,
+        }
+    }
+
+    /// The text a layout is made of: `text` itself unless margins were
+    /// added.
+    fn laid<'a>(&'a self, text: &'a [u16]) -> &'a [u16] {
+        if self.indent_at.is_empty() {
+            text
+        } else {
+            &self.text
+        }
+    }
+
+    /// Builds the zero-height DirectWrite inline objects for every leading
+    /// margin on demand.
+    fn inline_objects(&self) -> Vec<(u32, IDWriteInlineObject)> {
+        self.indent_at
+            .iter()
+            .map(|&at| {
+                (
+                    at,
+                    Placeholder {
+                        width: self.indent_width,
+                        height: 0.0,
+                    }
+                    .into(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// What `DWriteTextEngine::build` lays out: the text (a cut's own when it
+/// is one), the parts of the original in it, its ellipsis and its inline
+/// objects.
+struct Block<'a> {
+    /// The text the layout is made of.
+    text: &'a [u16],
+    /// The parts of the original text in it.
+    pieces: &'a [Piece],
+    /// The ellipsis set at its offset, in the style there.
+    ellipsis: Option<(u32, ResolvedTextStyle)>,
+    /// The attachments' inline objects.
+    placeholders: &'a [IDWriteInlineObject],
+    /// The leading margins, where they are in [`Self::text`].
+    indents: &'a [(u32, IDWriteInlineObject)],
+}
+
+/// `text` with a leading margin of `indent` points before every non-empty
+/// paragraph (`textIndent`).
+fn indented(text: &[u16], indent: f32) -> Indented {
+    let mut laid: Vec<u16> = Vec::with_capacity(text.len() + 8);
+    let mut pieces = Vec::new();
+    let mut indent_at = Vec::new();
+    for (start, content_end, end) in paragraphs(text) {
+        let margin = start < content_end;
+        if margin {
+            let at = laid.len() as u32;
+            laid.push(0xFFFC);
+            indent_at.push(at);
+        }
+        let at = laid.len() as u32;
+        laid.extend_from_slice(&text[start as usize..end as usize]);
+        pieces.push((start, end, at));
+    }
+    let map = offset_map(&pieces, laid.len());
+    Indented {
+        text: laid,
+        pieces,
+        map,
+        indent_at,
+        indent_width: indent,
+    }
+}
+
+/// The original offset of each offset of a layout made of `pieces`: each
+/// piece's own offsets, and the character before it for what stands
+/// between pieces (a margin's paragraph starts right after it, and an
+/// ellipsis stands for the first character it cuts), as [`from_cut`].
+fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
+    let mut map = vec![0u32; len + 1];
+    let mut next = 0usize;
+    let mut before = 0u32;
+    for &(s, e, at) in pieces {
+        let (s, e, at) = (s as usize, e as usize, at as usize);
+        map[next..at].fill(before);
+        for (k, slot) in map[at..at + (e - s)].iter_mut().enumerate() {
+            *slot = (s + k) as u32;
+        }
+        next = at + (e - s);
+        before = e as u32;
+    }
+    map[next.min(len)..].fill(before);
+    map
 }
 
 /// True for the characters that end a line (DirectWrite gives them
@@ -833,32 +1228,223 @@ fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) 
     buf.truncate(count as usize);
 }
 
+/// Maximum number of recently width-reflowed text nodes allowed to keep their
+/// DirectWrite shaping state resident across live-resize / split-view drag
+/// frames. Static initial layouts and same-width re-layouts release
+/// immediately; hot entries also expire after [`HOT_REFLOW_TTL`] of quiet.
+const MAX_HOT_REFLOW: usize = 128;
+const HOT_REFLOW_TTL: Duration = Duration::from_secs(2);
+
+/// Transient DirectWrite resources for measuring and laying out a
+/// [`Prepared`] text: built lazily on first `measure` / `layout`, released
+/// once static `layout` finishes recording glyph runs into [`WinLayout`], and
+/// retained in the engine's bounded [`HotReflowCache`] while the node is
+/// actively reflowing across width changes.
+struct DWriteState {
+    layout: IDWriteTextLayout,
+    format: IDWriteTextFormat,
+    placeholders: Vec<IDWriteInlineObject>,
+    indents: Vec<(u32, IDWriteInlineObject)>,
+    /// The width of an ellipsis at the end of a paragraph (0: none).
+    ellipsis_width: f32,
+}
+
+/// Engine-thread-only transient shaping state shared weakly with
+/// [`HotReflowCache`] so LRU eviction or idle expiry can release COM layouts
+/// and line-metrics capacity without holding strong references to [`Prepared`].
+struct PreparedTransient {
+    dwrite: RefCell<Option<DWriteState>>,
+    /// Line metrics of the last configuration (a reused buffer).
+    lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
+    /// Latest sequence token registered in [`HotReflowCache`], or `0` when
+    /// not tracked there.
+    hot_seq: Cell<u64>,
+}
+
+impl PreparedTransient {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            dwrite: RefCell::new(None),
+            lines: RefCell::new(Vec::new()),
+            hot_seq: Cell::new(0),
+        })
+    }
+
+    fn release(&self) {
+        *self.dwrite.borrow_mut() = None;
+        let mut lines = self.lines.borrow_mut();
+        lines.clear();
+        lines.shrink_to_fit();
+        self.hot_seq.set(0);
+    }
+}
+
+struct HotReflowEntry {
+    seq: u64,
+    touched_at: Instant,
+    slot: Weak<PreparedTransient>,
+}
+
+/// Bounded LRU + idle-TTL cache of recently width-reflowed [`Prepared`] nodes
+/// so live window resize / split-view drag reuses `IDWriteTextLayout` without
+/// paying per-frame COM reconstruction while resting text keeps zero layouts.
+#[derive(Default)]
+struct HotReflowCache {
+    next_seq: u64,
+    ring: VecDeque<HotReflowEntry>,
+}
+
+impl HotReflowCache {
+    fn touch(&mut self, slot: &Rc<PreparedTransient>, now: Instant) {
+        self.sweep_expired(now);
+        let current = slot.hot_seq.get();
+        if current != 0
+            && let Some(back) = self.ring.back_mut()
+            && back.seq == current
+        {
+            back.touched_at = now;
+            return;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        let seq = self.next_seq;
+        slot.hot_seq.set(seq);
+        self.ring.push_back(HotReflowEntry {
+            seq,
+            touched_at: now,
+            slot: Rc::downgrade(slot),
+        });
+        if self.ring.len() > MAX_HOT_REFLOW {
+            self.compact();
+            while self.ring.len() > MAX_HOT_REFLOW {
+                if let Some(entry) = self.ring.pop_front()
+                    && let Some(old) = entry.slot.upgrade()
+                    && old.hot_seq.get() == entry.seq
+                {
+                    old.release();
+                }
+            }
+        }
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        while let Some(front) = self.ring.front() {
+            match front.slot.upgrade() {
+                None => {
+                    self.ring.pop_front();
+                }
+                Some(slot) if slot.hot_seq.get() != front.seq => {
+                    self.ring.pop_front();
+                }
+                Some(slot) if now.saturating_duration_since(front.touched_at) >= HOT_REFLOW_TTL => {
+                    self.ring.pop_front();
+                    slot.release();
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        self.ring.retain(|entry| {
+            entry
+                .slot
+                .upgrade()
+                .is_some_and(|slot| slot.hot_seq.get() == entry.seq)
+        });
+    }
+
+    fn clear(&mut self) {
+        while let Some(entry) = self.ring.pop_front() {
+            if let Some(slot) = entry.slot.upgrade()
+                && slot.hot_seq.get() == entry.seq
+            {
+                slot.release();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReleasePolicy {
+    /// Keep DirectWrite state resident without updating reflow width history
+    /// (used by `first_baseline` so the following `layout` reuses it).
+    Keep,
+    /// Release immediately on initial layout or same-width re-layout; keep in
+    /// the bounded [`HotReflowCache`] on width-changing reflows.
+    Adaptive,
+}
+
+fn width_bits(w: f32) -> u32 {
+    if w == 0.0 { 0 } else { w.to_bits() }
+}
+
 /// What [`DWriteTextEngine::prepare`] makes.
 pub struct Prepared {
     text: Vec<u16>,
-    /// The layout every measurement re-breaks (engine thread only).
-    layout: Option<IDWriteTextLayout>,
-    /// Its format (cut layouts of `head` / `middle` ellipses).
-    format: Option<IDWriteTextFormat>,
-    /// The attachments' inline objects, in order.
-    placeholders: Vec<IDWriteInlineObject>,
+    /// The text a layout is made of: the block's own, with a leading margin
+    /// in front of every non-empty paragraph when it has a `textIndent`.
+    indented: Indented,
+    rtl: bool,
+    paragraphs: bool,
+    ellipsis: bool,
+    /// Lazily created DirectWrite layout/format and line-metrics buffer
+    /// (engine thread only).
+    transient: Rc<PreparedTransient>,
+    /// Most recent `max_width` constraint passed to [`TextEngine::measure`]
+    /// prior to [`TextEngine::layout`].
+    pending_measure_width: Cell<Option<u32>>,
+    /// `(layout_width_bits, measure_width_bits)` of the most recent
+    /// [`TextEngine::layout`] call, used to distinguish static / same-width
+    /// layouts from active width reflows (even when a short line's measured
+    /// intrinsic width stays constant while the container width changes).
+    last_layout_key: Cell<Option<(u32, Option<u32>)>>,
     spans: Vec<SpanBox>,
-    /// The line box of text without spans.
+    /// The line box empty text falls back to: the root font's natural box,
+    /// or its strut box with a fixed `lineHeight`.
     base: (f32, f32),
+    /// The root paragraph's fixed strut box (`lineHeight`; `None`: none),
+    /// the minimum of every line.
+    strut: Option<(f32, f32)>,
     /// The attachments, in order.
     attachments: Vec<AttachmentBox>,
     no_wrap: bool,
     max_lines: u32,
     /// `head` / `middle` ellipses are made by cutting the text (one line).
     cut: bool,
-    /// The content, for cut layouts.
-    attributed: Option<Box<AttributedText>>,
-    /// Line metrics of the last configuration (a reused buffer).
-    lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
+    /// The content, kept to build DirectWrite state lazily on demand (and
+    /// rebuild after `layout` releases it, e.g. on resize) and for cut layouts.
+    attributed: Box<AttributedText>,
     /// The base style's size (lines without runs).
     base_size: f32,
-    /// The width of an ellipsis at the end of a paragraph (0: none).
-    ellipsis_width: f32,
+}
+
+impl Prepared {
+    /// The text its layout is made of.
+    fn laid(&self) -> &[u16] {
+        self.indented.laid(&self.text)
+    }
+
+    /// The original offset of the offset `laid` of its layout.
+    fn orig(&self, laid: u32) -> u32 {
+        self.indented
+            .map
+            .get(laid as usize)
+            .copied()
+            .unwrap_or(laid)
+    }
+
+    #[cfg(test)]
+    fn has_dwrite(&self) -> bool {
+        self.transient.dwrite.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    fn lines_capacity(&self) -> usize {
+        self.transient.lines.borrow().capacity()
+    }
 }
 
 /// What resolves a family: `(fontFamily, weight, italic)`.
@@ -878,6 +1464,8 @@ pub struct DWriteTextEngine {
     typographies: RefCell<FxHashMap<u8, IDWriteTypography>>,
     /// The registered fonts as of [`FONT_GENERATION`].
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
+    /// Bounded LRU/TTL retention set for nodes currently reflowing width.
+    hot_reflow: RefCell<HotReflowCache>,
 }
 
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
@@ -950,7 +1538,27 @@ impl DWriteTextEngine {
             fonts: RefCell::default(),
             typographies: RefCell::default(),
             custom: RefCell::new((u64::MAX, None)),
+            hot_reflow: RefCell::default(),
         }
+    }
+
+    fn sweep_hot_reflow(&self) {
+        if !self.hot_reflow.borrow().ring.is_empty() {
+            self.hot_reflow.borrow_mut().sweep_expired(Instant::now());
+        }
+    }
+
+    #[cfg(test)]
+    fn sweep_hot_reflow_at(&self, now: Instant) {
+        self.hot_reflow.borrow_mut().sweep_expired(now);
+    }
+
+    /// The height of a line in `style` when it sets no line height, as this
+    /// engine stacks lines: its font's ascent and descent, whatever font a
+    /// character falls back to.
+    pub(crate) fn natural_line_height(&self, style: &ResolvedTextStyle) -> f32 {
+        let m = self.face(style).metrics;
+        (m.ascent + m.descent) * style.font_size.0
     }
 
     /// The registered fonts' collection, current.
@@ -961,6 +1569,7 @@ impl DWriteTextEngine {
             *custom = (generation, custom_collection());
             // Families resolve differently now (one may have been missing).
             self.faces.borrow_mut().clear();
+            self.hot_reflow.borrow_mut().clear();
         }
         custom.1.clone()
     }
@@ -1039,35 +1648,7 @@ impl DWriteTextEngine {
         families: &[(HSTRING, bool)],
         custom: Option<&IDWriteFontCollection>,
     ) -> Option<IDWriteFontFallback> {
-        if families.is_empty() {
-            return None;
-        }
-        let everything = [DWRITE_UNICODE_RANGE {
-            first: 0,
-            last: 0x10_FFFF,
-        }];
-        // SAFETY: COM calls on live objects; the names outlive the calls.
-        unsafe {
-            let builder = self.factory.CreateFontFallbackBuilder().ok()?;
-            for (name, registered) in families {
-                let names = [name.as_ptr()];
-                let collection = if *registered { custom } else { None };
-                builder
-                    .AddMapping(
-                        &everything,
-                        &names,
-                        collection,
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        1.0,
-                    )
-                    .ok()?;
-            }
-            if let Ok(system) = self.factory.GetSystemFontFallback() {
-                let _ = builder.AddMappings(&system);
-            }
-            builder.CreateFontFallback().ok()
-        }
+        build_fallback(&self.factory, families, custom)
     }
 
     fn typography(&self, variant: nsh_core::FontVariant) -> Option<IDWriteTypography> {
@@ -1095,12 +1676,13 @@ impl DWriteTextEngine {
 
     /// The paragraph format of `t`.
     fn format(&self, t: &AttributedText, rtl: bool) -> Option<IDWriteTextFormat> {
-        let base = t
-            .spans
-            .first()
-            .map_or_else(ResolvedTextStyle::default, |s| s.style);
+        let base = t.paragraph_strut_or_first();
         let face = self.face(&base);
         let custom = if face.custom { self.custom() } else { None };
+        let locale_name = t
+            .locale
+            .map(|locale| HSTRING::from(locale.as_str()))
+            .unwrap_or_default();
         // SAFETY: COM calls on live objects with valid strings.
         unsafe {
             let format = self
@@ -1112,7 +1694,7 @@ impl DWriteTextEngine {
                     font_style(base.italic),
                     DWRITE_FONT_STRETCH_NORMAL,
                     base.font_size.0.max(0.1),
-                    &HSTRING::new(),
+                    &locale_name,
                 )
                 .ok()?;
             if let Some(fallback) = &face.fallback
@@ -1167,22 +1749,18 @@ impl DWriteTextEngine {
         }
     }
 
-    /// A layout of `text` made of `pieces` of `t` (with an ellipsis set in
-    /// `ellipsis`'s style at its offset).
+    /// A layout of `block`'s text in `format`, with `t`'s spans.
     fn build(
         &self,
-        text: &[u16],
-        format: &IDWriteTextFormat,
         t: &AttributedText,
-        pieces: &[Piece],
-        ellipsis: Option<(u32, ResolvedTextStyle)>,
-        placeholders: &[IDWriteInlineObject],
+        format: &IDWriteTextFormat,
+        block: &Block<'_>,
     ) -> Option<IDWriteTextLayout> {
         // SAFETY: COM calls on live objects with ranges inside the text.
         unsafe {
             let layout = self
                 .factory
-                .CreateTextLayout(text, format, UNBOUNDED_WIDTH, UNBOUNDED)
+                .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
             let spacing: Option<IDWriteTextLayout1> = layout.cast().ok();
             let apply = |r: DWRITE_TEXT_RANGE, style: &ResolvedTextStyle| {
@@ -1208,31 +1786,98 @@ impl DWriteTextEngine {
                     let _ = layout.SetTypography(&typography, r);
                 }
             };
-            for span in &t.spans {
-                for &(s, e, at) in pieces {
+            // A merge walk: spans and pieces in order, whatever their
+            // number (an indented text has a piece per paragraph).
+            for &(s, e, at) in block.pieces {
+                let mut i = t.spans.partition_point(|span| span.end <= s);
+                while let Some(span) = t.spans.get(i) {
+                    if span.start >= e {
+                        break;
+                    }
                     let (a, b) = (span.start.max(s), span.end.min(e));
                     if a < b {
                         apply(range(at + a - s, at + b - s), &span.style);
                     }
+                    i += 1;
                 }
             }
-            if let Some((at, style)) = ellipsis {
+            if let Some((at, style)) = block.ellipsis {
                 apply(range(at, at + 1), &style);
             }
-            for (a, object) in t.attachments.iter().zip(placeholders) {
-                if let Some(at) = to_cut(pieces, a.index) {
+            for (a, object) in t.attachments.iter().zip(block.placeholders) {
+                if let Some(at) = to_cut(block.pieces, a.index) {
                     let _ = layout.SetInlineObject(object, range(at, at + 1));
                 }
+            }
+            // The leading margins: a zero-height object that takes the
+            // first line's start, so DirectWrite breaks and justifies the
+            // rest of the line within what it leaves.
+            for (at, object) in block.indents {
+                let _ = layout.SetInlineObject(object, range(*at, *at + 1));
             }
             Some(layout)
         }
     }
 
-    /// Sets `p`'s layout up for `width` (`None`: unbounded) and returns
-    /// how many of its lines show; their metrics are in `p.lines`.
-    fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
-        let Some(layout) = &p.layout else { return 0 };
-        let mut lines = p.lines.borrow_mut();
+    /// Builds `p`'s DirectWrite layout and format on demand if not currently
+    /// resident; false when DirectWrite cannot create them.
+    fn ensure_dwrite(&self, p: &Prepared) -> bool {
+        if p.transient.dwrite.borrow().is_some() {
+            return true;
+        }
+        let t = &p.attributed;
+        let Some(format) = self.format(t, p.rtl) else {
+            return false;
+        };
+        let placeholders: Vec<IDWriteInlineObject> = t
+            .attachments
+            .iter()
+            .map(|a| {
+                Placeholder {
+                    width: a.width.0,
+                    height: a.height.0,
+                }
+                .into()
+            })
+            .collect();
+        let indents = p.indented.inline_objects();
+        let Some(layout) = self.build(
+            t,
+            &format,
+            &Block {
+                text: p.laid(),
+                pieces: &p.indented.pieces,
+                ellipsis: None,
+                placeholders: &placeholders,
+                indents: &indents,
+            },
+        ) else {
+            return false;
+        };
+        let ellipsis_width = if p.ellipsis && p.paragraphs {
+            self.ellipsis_width(&format)
+        } else {
+            0.0
+        };
+        *p.transient.dwrite.borrow_mut() = Some(DWriteState {
+            layout,
+            format,
+            placeholders,
+            indents,
+            ellipsis_width,
+        });
+        true
+    }
+
+    /// Sets `layout` up for `width` (`None`: unbounded) and returns
+    /// how many of its lines show; their metrics are in `p.transient.lines`.
+    fn configure_layout(
+        &self,
+        p: &Prepared,
+        layout: &IDWriteTextLayout,
+        width: Option<f32>,
+    ) -> usize {
+        let mut lines = p.transient.lines.borrow_mut();
         // SAFETY: COM calls on the engine thread's layout.
         unsafe {
             let _ = layout.SetMaxWidth(width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0)));
@@ -1246,6 +1891,18 @@ impl DWriteTextEngine {
             0 => lines.len(),
             n => lines.len().min(n as usize),
         }
+    }
+
+    #[cfg(test)]
+    fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
+        if !self.ensure_dwrite(p) {
+            return 0;
+        }
+        let dwrite = p.transient.dwrite.borrow();
+        let Some(dw) = dwrite.as_ref() else {
+            return 0;
+        };
+        self.configure_layout(p, &dw.layout, width)
     }
 
     /// The width of an ellipsis in `format`'s font.
@@ -1267,9 +1924,9 @@ impl DWriteTextEngine {
     /// True when the last of `shown` configured lines of `p` ends a
     /// paragraph that lines after it continue: it gets an ellipsis of its
     /// own ([`DWriteTextEngine::paragraph_cut`]).
-    fn ends_paragraph(p: &Prepared, shown: usize) -> bool {
-        let lines = p.lines.borrow();
-        p.ellipsis_width > 0.0
+    fn ends_paragraph(p: &Prepared, ellipsis_width: f32, shown: usize) -> bool {
+        let lines = p.transient.lines.borrow();
+        ellipsis_width > 0.0
             && lines.len() > shown
             && shown > 0
             && lines[shown - 1].newlineLength > 0
@@ -1279,8 +1936,7 @@ impl DWriteTextEngine {
     /// `start` to `end` (UTF-16): those of the spans in it (spans that only
     /// hold attachments there aside) and of its attachments.
     fn line_box(p: &Prepared, start: u32, end: u32) -> (f32, f32) {
-        let mut ascent = f32::NEG_INFINITY;
-        let mut descent = f32::NEG_INFINITY;
+        let (mut ascent, mut descent) = p.strut.unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
         let placeholders = |a: u32, b: u32| {
             p.attachments
                 .iter()
@@ -1295,7 +1951,9 @@ impl DWriteTextEngine {
                     .partition_point(|s| s.end < start)
                     .min(p.spans.len().saturating_sub(1)),
             ) {
-                (ascent, descent) = s.extents();
+                let (up, down) = s.extents();
+                ascent = ascent.max(up);
+                descent = descent.max(down);
             }
         } else {
             let first = p.spans.partition_point(|s| s.end <= start);
@@ -1323,9 +1981,8 @@ impl DWriteTextEngine {
 
     /// The width of the first `shown` lines of `p`'s configured layout,
     /// the last one `extra` wider.
-    fn lines_width(p: &Prepared, shown: usize, extra: f32) -> f32 {
-        let Some(layout) = &p.layout else { return 0.0 };
-        let lines = p.lines.borrow();
+    fn lines_width(p: &Prepared, layout: &IDWriteTextLayout, shown: usize, extra: f32) -> f32 {
+        let lines = p.transient.lines.borrow();
         let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 16];
         let mut width = 0.0f32;
         let mut start = 0;
@@ -1475,9 +2132,14 @@ impl DWriteTextEngine {
     }
 
     /// Draws `layout` into a recorder.
-    fn record(layout: &IDWriteTextLayout, placeholders: &[IDWriteInlineObject]) -> Recording {
+    fn record(
+        layout: &IDWriteTextLayout,
+        placeholders: &[IDWriteInlineObject],
+        indents: &[(u32, IDWriteInlineObject)],
+    ) -> Recording {
         let recorder = windows_core::ComObject::new(Recorder {
             placeholders: placeholders.iter().map(|p| p.as_raw() as usize).collect(),
+            indents: indents.iter().map(|(_, o)| o.as_raw() as usize).collect(),
             out: RefCell::default(),
             sign: Cell::new(None),
         });
@@ -1491,12 +2153,37 @@ impl DWriteTextEngine {
 
     /// A layout of `p`'s text up to `end` (the end of the paragraph its
     /// last shown line ends) with an ellipsis, `shown` lines high.
-    fn paragraph_cut(&self, p: &Prepared, end: u32, width: f32, shown: usize) -> Option<Cut> {
-        let t = p.attributed.as_deref()?;
-        let format = p.format.as_ref()?;
-        let mut text = p.text.get(..end as usize)?.to_vec();
+    fn paragraph_cut(
+        &self,
+        p: &Prepared,
+        dw: &DWriteState,
+        end: u32,
+        width: f32,
+        shown: usize,
+    ) -> Option<Cut> {
+        let t = &p.attributed;
+        let format = &dw.format;
+        // The piece the cut ends in, and where it ends in the layout's
+        // text (the piece's paragraphs' margins come first).
+        let k = p
+            .indented
+            .pieces
+            .partition_point(|&(start, _, _)| start <= end)
+            .checked_sub(1)?;
+        let &(start, _, at) = p.indented.pieces.get(k)?;
+        let laid_end = at + (end - start);
+        let mut text = p.laid().get(..laid_end as usize)?.to_vec();
         text.push(0x2026);
-        let pieces = vec![(0, end, 0)];
+        // The pieces up to the paragraph, the last one cut before its
+        // line break.
+        let mut pieces = p.indented.pieces[..=k].to_vec();
+        pieces[k].1 = end;
+        let indents: Vec<(u32, IDWriteInlineObject)> = dw
+            .indents
+            .iter()
+            .take_while(|(at, _)| *at < laid_end)
+            .cloned()
+            .collect();
         let style = t
             .spans
             .get(span_at(&t.spans, end.saturating_sub(1)))
@@ -1512,7 +2199,17 @@ impl DWriteTextEngine {
                 .into()
             })
             .collect();
-        let layout = self.build(&text, format, t, &pieces, Some((end, style)), &placeholders)?;
+        let layout = self.build(
+            t,
+            format,
+            &Block {
+                text: &text,
+                pieces: &pieces,
+                ellipsis: Some((laid_end, style)),
+                placeholders: &placeholders,
+                indents: &indents,
+            },
+        )?;
         // SAFETY: COM calls on a layout of this thread.
         unsafe {
             let _ = layout.SetMaxWidth(width.max(0.0));
@@ -1521,6 +2218,7 @@ impl DWriteTextEngine {
         Some(Cut {
             layout,
             placeholders,
+            indents,
             pieces,
             text,
         })
@@ -1528,10 +2226,12 @@ impl DWriteTextEngine {
 
     /// A layout of `p`'s single line with its middle or head cut out for
     /// an ellipsis, as wide as fits in `width`; the pieces it is made of.
-    fn cut(&self, p: &Prepared, width: f32) -> Option<Cut> {
-        let t = p.attributed.as_deref()?;
-        let format = p.format.as_ref()?;
+    fn cut(&self, p: &Prepared, dw: &DWriteState, width: f32) -> Option<Cut> {
+        let t = &p.attributed;
+        let format = &dw.format;
         let head = t.ellipsize == EllipsizeMode::Head;
+        // The leading margin the layout starts with (`textIndent`).
+        let shift = u32::from(dw.indents.first().is_some_and(|&(at, _)| at == 0));
         // Character boundaries (UTF-16).
         let mut bounds: Vec<u32> = Vec::with_capacity(t.text.len() + 1);
         let mut at = 0u32;
@@ -1547,7 +2247,7 @@ impl DWriteTextEngine {
                 .map_or_else(ResolvedTextStyle::default, |s| s.style)
         };
         let make = |keep: usize| {
-            let (pieces, ellipsis_at): (Vec<Piece>, u32) = if head {
+            let (mut pieces, ellipsis_at): (Vec<Piece>, u32) = if head {
                 (vec![(bounds[chars - keep], at, 1)], 0)
             } else {
                 let front = keep.div_ceil(2);
@@ -1557,7 +2257,15 @@ impl DWriteTextEngine {
                     a,
                 )
             };
-            let mut text = Vec::with_capacity(keep * 2 + 1);
+            // The margin stands in front of them, one unit.
+            for piece in &mut pieces {
+                piece.2 += shift;
+            }
+            let ellipsis_at = ellipsis_at + shift;
+            let mut text = Vec::with_capacity(keep * 2 + 1 + shift as usize);
+            if shift == 1 {
+                text.push(0xFFFC);
+            }
             for &(s, e, piece_at) in &pieces {
                 if piece_at > text.len() as u32 {
                     text.push(0x2026);
@@ -1565,6 +2273,10 @@ impl DWriteTextEngine {
                 text.extend_from_slice(&p.text[s as usize..e as usize]);
             }
             let first_cut = from_cut(&pieces, ellipsis_at);
+            let indents: Vec<(u32, IDWriteInlineObject)> = match shift {
+                1 => vec![(0, dw.indents[0].1.clone())],
+                _ => Vec::new(),
+            };
             let placeholders: Vec<IDWriteInlineObject> = t
                 .attachments
                 .iter()
@@ -1577,12 +2289,15 @@ impl DWriteTextEngine {
                 })
                 .collect();
             let layout = self.build(
-                &text,
-                format,
                 t,
-                &pieces,
-                Some((ellipsis_at, style_at(first_cut))),
-                &placeholders,
+                format,
+                &Block {
+                    text: &text,
+                    pieces: &pieces,
+                    ellipsis: Some((ellipsis_at, style_at(first_cut))),
+                    placeholders: &placeholders,
+                    indents: &indents,
+                },
             )?;
             // SAFETY: COM calls on a layout of this thread.
             let fits = unsafe {
@@ -1604,6 +2319,7 @@ impl DWriteTextEngine {
                 Cut {
                     layout,
                     placeholders,
+                    indents,
                     pieces,
                     text,
                 },
@@ -1621,6 +2337,262 @@ impl DWriteTextEngine {
         }
         make(lo).map(|(cut, _)| cut)
     }
+
+    fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
+        if !self.ensure_dwrite(p) {
+            return TextLayout(Arc::new(WinLayout::default()));
+        }
+        let out = {
+            let dwrite = p.transient.dwrite.borrow();
+            let Some(dw) = dwrite.as_ref() else {
+                return TextLayout(Arc::new(WinLayout::default()));
+            };
+            let layout = &dw.layout;
+            let shown = self.configure_layout(p, layout, Some(size.width.0));
+            let metrics: Vec<DWRITE_LINE_METRICS> = p.transient.lines.borrow()[..shown].to_vec();
+            let cut = if p.cut {
+                metrics
+                    .first()
+                    .is_some_and(|l| l.isTrimmed.as_bool())
+                    .then(|| self.cut(p, dw, size.width.0))
+                    .flatten()
+            } else if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                // DirectWrite (as Pango) only trims a line its paragraph goes
+                // on past: one that ends a paragraph gets the ellipsis instead
+                // of the line break.
+                let laid_end = metrics.iter().map(|l| l.length).sum::<u32>()
+                    - metrics.last().map_or(0, |l| l.newlineLength);
+                self.paragraph_cut(p, dw, p.orig(laid_end), size.width.0, shown)
+            } else {
+                None
+            };
+            let (drawn, recording, text) = match &cut {
+                Some(c) => (
+                    &c.layout,
+                    Self::record(&c.layout, &c.placeholders, &c.indents),
+                    &c.text[..],
+                ),
+                None => (
+                    layout,
+                    Self::record(layout, &dw.placeholders, &dw.indents),
+                    p.laid(),
+                ),
+            };
+            // The original offset of each offset of the drawn text (the same
+            // offsets when nothing stands in it). A cut has a text of its own,
+            // whose offsets are not the layout's.
+            let drawn_map: std::borrow::Cow<'_, [u32]> = match &cut {
+                Some(c) => offset_map(&c.pieces, c.text.len()).into(),
+                None if !p.indented.map.is_empty() => p.indented.map.as_slice().into(),
+                _ => (&[][..]).into(),
+            };
+            let drawn_orig = |laid: u32| drawn_map.get(laid as usize).copied().unwrap_or(laid);
+            // Where each line's trailing whitespace and line break start, in
+            // the drawn layout's text (a cut one has its own).
+            let mut ends = Vec::new();
+            line_metrics(drawn, &mut ends);
+            let mut at = 0;
+            let ends: Vec<(u32, u32)> = ends
+                .iter()
+                .map(|l| {
+                    at += l.length;
+                    (at - l.trailingWhitespaceLength, at - l.newlineLength)
+                })
+                .collect();
+            // The lines stacked from their spans, and their ranges in the
+            // original text.
+            let mut tops = Vec::with_capacity(shown);
+            let mut origins = Vec::with_capacity(shown);
+            let mut y = 0.0;
+            let mut start = 0;
+            for l in &metrics {
+                let end = start + l.length;
+                // The line's range in the original text: its layout offsets
+                // leave out the margins a cut may have removed.
+                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
+                // A line ends before its line break, as Pango's.
+                tops.push((start, end - l.newlineLength, y, a, d));
+                origins.push((p.orig(start), p.orig(end - l.newlineLength)));
+                y += a + d;
+                start = end;
+            }
+            let line_of = |dwrite_baseline: f32| {
+                ((dwrite_baseline - PITCH_BASELINE) / PITCH)
+                    .round()
+                    .max(0.0) as usize
+            };
+            // Runs by line, with the extent of their glyphs that are not
+            // trailing whitespace.
+            let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
+            for mut raw in recording.runs {
+                let line = line_of(raw.y);
+                let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
+                    continue;
+                };
+                let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
+                if !raw.sign {
+                    // Line breaks have glyphs too, at the end in text order.
+                    let keep = raw
+                        .indices
+                        .iter()
+                        .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
+                        .map_or(0, |k| k + 1);
+                    if keep == 0 {
+                        continue;
+                    }
+                    raw.glyphs.truncate(keep);
+                    raw.advances.truncate(keep);
+                    raw.offsets.truncate(keep);
+                    raw.indices.truncate(keep);
+                }
+                let font = self.font_info(&raw.face, raw.size);
+                let layers = if font.color {
+                    self.color_layers(&raw)
+                } else {
+                    None
+                };
+                let ink = {
+                    let rtl = raw.bidi % 2 == 1;
+                    let mut pen = 0.0;
+                    let mut ink: Option<(f32, f32)> = None;
+                    for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
+                        let x = if rtl { raw.x - pen - w } else { raw.x + pen };
+                        pen += w;
+                        if raw.sign || i < blank {
+                            ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
+                        }
+                    }
+                    ink
+                };
+                let indices: Box<[u32]> = if drawn_map.is_empty() {
+                    raw.indices.into()
+                } else {
+                    raw.indices.iter().map(|&i| drawn_orig(i)).collect()
+                };
+                runs.push((
+                    line,
+                    Run {
+                        font,
+                        x: raw.x,
+                        baseline: top + ascent,
+                        bidi: raw.bidi,
+                        glyphs: raw.glyphs.into(),
+                        advances: raw.advances.into(),
+                        offsets: raw.offsets.into(),
+                        indices,
+                        layers,
+                        sign: raw.sign,
+                    },
+                    ink,
+                ));
+            }
+            runs.sort_by_key(|(line, _, _)| *line);
+            let mut out = WinLayout {
+                attachments: vec![None; p.attachments.len()],
+                ..WinLayout::default()
+            };
+            let mut objects = vec![None; p.attachments.len()];
+            for &(n, x, oy) in &recording.objects {
+                let Some(a) = p.attachments.get(n) else {
+                    continue;
+                };
+                // The placeholder stands on DirectWrite's baseline (its
+                // `GetMetrics`); the lines are stacked from their boxes.
+                let line = line_of(oy + a.height);
+                if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
+                    out.attachments[n] = Some((x, top + ascent - a.top));
+                    out.inline.push(Inline {
+                        index: a.index,
+                        x,
+                        width: a.width,
+                    });
+                    objects[n] = Some((line, x));
+                }
+            }
+            let mut runs = runs.into_iter().peekable();
+            for (k, (&(start, _end, top, ascent, descent), &(source, source_end))) in
+                tops.iter().zip(&origins).enumerate()
+            {
+                let first = out.runs.len();
+                let mut left = f32::INFINITY;
+                let mut right = f32::NEG_INFINITY;
+                let mut em = 0.0f32;
+                let mut cap_x = None;
+                while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
+                    if let Some((a, b)) = ink {
+                        left = left.min(a);
+                        right = right.max(b);
+                    }
+                    if run.font.size > em {
+                        em = run.font.size;
+                        cap_x = Some(run.font.cap_x);
+                    }
+                    out.runs.push(run);
+                }
+                for (i, o) in objects.iter().enumerate() {
+                    if let Some((line, x)) = o
+                        && *line == k
+                    {
+                        let w = p.attachments.get(i).map_or(0.0, |a| a.width);
+                        left = left.min(*x);
+                        right = right.max(*x + w);
+                    }
+                }
+                if left > right {
+                    let (mut px, mut py) = (0.0, 0.0);
+                    let mut m = DWRITE_HIT_TEST_METRICS::default();
+                    // SAFETY: a COM call with local out values.
+                    let _ = unsafe {
+                        layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m)
+                    };
+                    (left, right) = (px, px);
+                }
+                let (cap_height, x_height) =
+                    cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
+                out.lines.push(Line {
+                    info: TextLine {
+                        text: String::new(),
+                        start: source,
+                        end: source_end,
+                        x: Points(left),
+                        y: Points(top),
+                        width: Points(right - left),
+                        height: Points(ascent + descent),
+                        ascender: Points(ascent),
+                        descender: Points(descent),
+                        cap_height: Points(cap_height),
+                        x_height: Points(x_height),
+                    },
+                    runs: first..out.runs.len(),
+                });
+            }
+            out
+        };
+        match policy {
+            ReleasePolicy::Keep => {}
+            ReleasePolicy::Adaptive => {
+                let key = (width_bits(size.width.0), p.pending_measure_width.get());
+                let prev = p.last_layout_key.replace(Some(key));
+                if prev.is_some_and(|old| old != key) {
+                    // Either the laid-out width or the container's measure
+                    // constraint changed since the previous layout (live window
+                    // resize or split-view drag): retain DirectWrite state in
+                    // the bounded hot-reflow cache so subsequent drag frames
+                    // reuse the COM layout without rebuilding it.
+                    self.hot_reflow
+                        .borrow_mut()
+                        .touch(&p.transient, Instant::now());
+                } else {
+                    // Initial static layout or same-width re-layout: glyph runs
+                    // and line metrics are now in `WinLayout`, so drop COM
+                    // state immediately and sweep any idle hot-reflow entries.
+                    p.transient.release();
+                    self.sweep_hot_reflow();
+                }
+            }
+        }
+        TextLayout(Arc::new(out))
+    }
 }
 
 impl Default for DWriteTextEngine {
@@ -1631,22 +2603,14 @@ impl Default for DWriteTextEngine {
     }
 }
 
-impl TextEngine for DWriteTextEngine {
-    type Prepared = Prepared;
-
-    fn draws_colors_from_text(&self) -> bool {
-        // Colors and decorations are read from the drawn text's spans.
-        true
-    }
-
-    fn prepare(&self, t: &AttributedText) -> Prepared {
-        self.prepare_aligned(t, &nsh_core::AttachmentAlignments::default())
-    }
-
-    fn prepare_aligned(
+impl DWriteTextEngine {
+    /// The text as `prepare`, with the first line of every paragraph
+    /// `indent` in from its leading edge (`textIndent`).
+    fn prepare_options(
         &self,
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
+        indent: Option<Points>,
     ) -> Prepared {
         let text: Vec<u16> = t.text.encode_utf16().collect();
         let rtl = t
@@ -1667,53 +2631,48 @@ impl TextEngine for DWriteTextEngine {
                 }
             })
             .collect();
-        let base_style = t
-            .spans
-            .first()
-            .map_or_else(ResolvedTextStyle::default, |s| s.style);
-        let base = spans.first().map_or_else(
-            || {
-                let m = self.face(&base_style).metrics;
-                (
-                    m.ascent * base_style.font_size.0,
-                    m.descent * base_style.font_size.0,
-                )
-            },
-            SpanBox::extents,
-        );
-        let placeholders: Vec<IDWriteInlineObject> = t
-            .attachments
-            .iter()
-            .map(|a| {
-                Placeholder {
-                    width: a.width.0,
-                    height: a.height.0,
-                }
-                .into()
-            })
-            .collect();
-        let format = self.format(t, rtl);
+        let root_strut = t.paragraph_strut_or_first();
+        let base = {
+            let m = self.face(&root_strut).metrics;
+            let size = root_strut.font_size.0;
+            let (ascent, descent) = (m.ascent * size, m.descent * size);
+            if root_strut.line_height.0 > 0.0 {
+                let half = (root_strut.line_height.0 - ascent - descent) / 2.0;
+                (ascent + half, descent + half)
+            } else {
+                (ascent, descent)
+            }
+        };
+        let strut = (root_strut.line_height.0 > 0.0).then_some(base);
         let len = text.len() as u32;
-        let layout = format
-            .as_ref()
-            .and_then(|f| self.build(&text, f, t, &[(0, len, 0)], None, &placeholders));
+        // `textIndent`: a leading margin before every non-empty paragraph,
+        // which DirectWrite breaks and justifies the first line within.
+        let indent = indent.map_or(0.0, |indent| indent.0);
+        let margin = indent > 0.0 && !text.is_empty();
+        let indented = if margin {
+            indented(&text, indent)
+        } else {
+            Indented::plain(len)
+        };
         let paragraphs = t.text.contains(['\n', '\r', '\u{2029}']);
         let ellipsis = t.max_lines > 0 && t.ellipsize != EllipsizeMode::Clip;
         let cut = matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
             && t.max_lines > 0
             && (t.max_lines == 1 || t.no_wrap)
             && !paragraphs;
-        let ellipsis_width = match &format {
-            Some(f) if ellipsis && paragraphs => self.ellipsis_width(f),
-            _ => 0.0,
-        };
+        self.sweep_hot_reflow();
         Prepared {
             text,
-            layout,
-            format,
-            placeholders,
+            indented,
+            rtl,
+            paragraphs,
+            ellipsis,
+            transient: PreparedTransient::new(),
+            pending_measure_width: Cell::new(None),
+            last_layout_key: Cell::new(None),
             spans,
             base,
+            strut,
             attachments: t
                 .attachments
                 .iter()
@@ -1746,37 +2705,72 @@ impl TextEngine for DWriteTextEngine {
             no_wrap: t.no_wrap,
             max_lines: t.max_lines,
             cut,
-            attributed: (cut || ellipsis && paragraphs).then(|| Box::new(t.clone())),
-            lines: RefCell::default(),
-            base_size: base_style.font_size.0,
-            ellipsis_width,
+            attributed: Box::new(t.clone()),
+            base_size: root_strut.font_size.0,
         }
+    }
+}
+
+impl TextEngine for DWriteTextEngine {
+    type Prepared = Prepared;
+
+    fn draws_colors_from_text(&self) -> bool {
+        // Colors and decorations are read from the drawn text's spans.
+        true
+    }
+
+    fn prepare(&self, t: &AttributedText) -> Prepared {
+        self.prepare_options(t, &nsh_core::AttachmentAlignments::default(), None)
+    }
+
+    fn prepare_aligned(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+    ) -> Prepared {
+        self.prepare_options(t, alignments, None)
+    }
+
+    fn prepare_with(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        self.prepare_options(t, alignments, options.indent)
     }
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
-        let shown = self.configure(p, max_width);
-        let Some(layout) = &p.layout else {
+        p.pending_measure_width.set(max_width.map(width_bits));
+        if !self.ensure_dwrite(p) {
+            return Size::new(px(0.0), px(0.0));
+        }
+        let dwrite = p.transient.dwrite.borrow();
+        let Some(dw) = dwrite.as_ref() else {
             return Size::new(px(0.0), px(0.0));
         };
+        let layout = &dw.layout;
+        let shown = self.configure_layout(p, layout, max_width);
         let mut height = 0.0;
         let mut start = 0;
         let total = {
-            let lines = p.lines.borrow();
+            let lines = p.transient.lines.borrow();
             for l in &lines[..shown] {
-                let (a, d) = Self::line_box(p, start, start + l.length);
+                let end = start + l.length;
+                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
                 height += a + d;
-                start += l.length;
+                start = end;
             }
             lines.len()
         };
         let mut width = if shown < total {
-            let extra = if Self::ends_paragraph(p, shown) {
-                p.ellipsis_width
+            let extra = if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                dw.ellipsis_width
             } else {
                 0.0
             };
-            Self::lines_width(p, shown, extra)
+            Self::lines_width(p, layout, shown, extra)
         } else {
             let mut m = DWRITE_TEXT_METRICS::default();
             // SAFETY: a COM call with a local out value.
@@ -1795,219 +2789,16 @@ impl TextEngine for DWriteTextEngine {
         // Typeset at the size it measures `width` wide, as the text is laid
         // out: the baseline of its first line (a run's is the same `top +
         // ascent`; the line, as a line of only a break or an attachment has
-        // no runs).
-        let layout = self.layout(p, self.measure(p, Some(width)));
+        // no runs). Keep DirectWrite state alive for the subsequent `layout`.
+        let measured = self.measure(p, Some(width));
+        let layout = self.layout_inner(p, measured, ReleasePolicy::Keep);
         let layout = layout.downcast::<WinLayout>()?;
         let first = &layout.lines.first()?.info;
         Some(first.y + first.ascender)
     }
 
     fn layout(&self, p: &Prepared, size: Size<Points>) -> TextLayout {
-        let shown = self.configure(p, Some(size.width.0));
-        let Some(layout) = &p.layout else {
-            return TextLayout(Arc::new(WinLayout::default()));
-        };
-        let metrics: Vec<DWRITE_LINE_METRICS> = p.lines.borrow()[..shown].to_vec();
-        let cut = if p.cut {
-            metrics
-                .first()
-                .is_some_and(|l| l.isTrimmed.as_bool())
-                .then(|| self.cut(p, size.width.0))
-                .flatten()
-        } else if Self::ends_paragraph(p, shown) {
-            // DirectWrite (as Pango) only trims a line its paragraph goes
-            // on past: one that ends a paragraph gets the ellipsis instead
-            // of the line break.
-            let end = metrics.iter().map(|l| l.length).sum::<u32>()
-                - metrics.last().map_or(0, |l| l.newlineLength);
-            self.paragraph_cut(p, end, size.width.0, shown)
-        } else {
-            None
-        };
-        let (drawn, recording, pieces, text) = match &cut {
-            Some(c) => (
-                &c.layout,
-                Self::record(&c.layout, &c.placeholders),
-                Some(&c.pieces[..]),
-                &c.text[..],
-            ),
-            None => (
-                layout,
-                Self::record(layout, &p.placeholders),
-                None,
-                &p.text[..],
-            ),
-        };
-        // Where each line's trailing whitespace and line break start, in
-        // the drawn layout's text (a cut one has its own).
-        let mut ends = Vec::new();
-        line_metrics(drawn, &mut ends);
-        let mut at = 0;
-        let ends: Vec<(u32, u32)> = ends
-            .iter()
-            .map(|l| {
-                at += l.length;
-                (at - l.trailingWhitespaceLength, at - l.newlineLength)
-            })
-            .collect();
-        // The lines stacked from their spans.
-        let mut tops = Vec::with_capacity(shown);
-        let mut y = 0.0;
-        let mut start = 0;
-        for l in &metrics {
-            let (a, d) = Self::line_box(p, start, start + l.length);
-            // A line ends before its line break, as Pango's.
-            tops.push((start, start + l.length - l.newlineLength, y, a, d));
-            y += a + d;
-            start += l.length;
-        }
-        let line_of = |dwrite_baseline: f32| {
-            ((dwrite_baseline - PITCH_BASELINE) / PITCH)
-                .round()
-                .max(0.0) as usize
-        };
-        // Runs by line, with the extent of their glyphs that are not
-        // trailing whitespace.
-        let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
-        for mut raw in recording.runs {
-            let line = line_of(raw.y);
-            let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
-                continue;
-            };
-            let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
-            if !raw.sign {
-                // Line breaks have glyphs too, at the end in text order.
-                let keep = raw
-                    .indices
-                    .iter()
-                    .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
-                    .map_or(0, |k| k + 1);
-                if keep == 0 {
-                    continue;
-                }
-                raw.glyphs.truncate(keep);
-                raw.advances.truncate(keep);
-                raw.offsets.truncate(keep);
-                raw.indices.truncate(keep);
-            }
-            let font = self.font_info(&raw.face, raw.size);
-            let layers = if font.color {
-                self.color_layers(&raw)
-            } else {
-                None
-            };
-            let ink = {
-                let rtl = raw.bidi % 2 == 1;
-                let mut pen = 0.0;
-                let mut ink: Option<(f32, f32)> = None;
-                for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
-                    let x = if rtl { raw.x - pen - w } else { raw.x + pen };
-                    pen += w;
-                    if raw.sign || i < blank {
-                        ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
-                    }
-                }
-                ink
-            };
-            let indices: Box<[u32]> = match pieces {
-                Some(pieces) => raw.indices.iter().map(|&i| from_cut(pieces, i)).collect(),
-                None => raw.indices.into(),
-            };
-            runs.push((
-                line,
-                Run {
-                    font,
-                    x: raw.x,
-                    baseline: top + ascent,
-                    bidi: raw.bidi,
-                    glyphs: raw.glyphs.into(),
-                    advances: raw.advances.into(),
-                    offsets: raw.offsets.into(),
-                    indices,
-                    layers,
-                    sign: raw.sign,
-                },
-                ink,
-            ));
-        }
-        runs.sort_by_key(|(line, _, _)| *line);
-        let mut out = WinLayout {
-            attachments: vec![None; p.attachments.len()],
-            ..WinLayout::default()
-        };
-        let mut objects = vec![None; p.attachments.len()];
-        for &(n, x, oy) in &recording.objects {
-            let Some(a) = p.attachments.get(n) else {
-                continue;
-            };
-            // The placeholder stands on DirectWrite's baseline (its
-            // `GetMetrics`); the lines are stacked from their boxes.
-            let line = line_of(oy + a.height);
-            if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
-                out.attachments[n] = Some((x, top + ascent - a.top));
-                out.inline.push(Inline {
-                    index: a.index,
-                    x,
-                    width: a.width,
-                });
-                objects[n] = Some((line, x));
-            }
-        }
-        let mut runs = runs.into_iter().peekable();
-        for (k, &(start, end, top, ascent, descent)) in tops.iter().enumerate() {
-            let first = out.runs.len();
-            let mut left = f32::INFINITY;
-            let mut right = f32::NEG_INFINITY;
-            let mut em = 0.0f32;
-            let mut cap_x = None;
-            while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
-                if let Some((a, b)) = ink {
-                    left = left.min(a);
-                    right = right.max(b);
-                }
-                if run.font.size > em {
-                    em = run.font.size;
-                    cap_x = Some(run.font.cap_x);
-                }
-                out.runs.push(run);
-            }
-            for (i, o) in objects.iter().enumerate() {
-                if let Some((line, x)) = o
-                    && *line == k
-                {
-                    let w = p.attachments.get(i).map_or(0.0, |a| a.width);
-                    left = left.min(*x);
-                    right = right.max(*x + w);
-                }
-            }
-            if left > right {
-                let (mut px, mut py) = (0.0, 0.0);
-                let mut m = DWRITE_HIT_TEST_METRICS::default();
-                // SAFETY: a COM call with local out values.
-                let _ =
-                    unsafe { layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m) };
-                (left, right) = (px, px);
-            }
-            let (cap_height, x_height) =
-                cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
-            out.lines.push(Line {
-                info: TextLine {
-                    text: String::new(),
-                    start,
-                    end,
-                    x: Points(left),
-                    y: Points(top),
-                    width: Points(right - left),
-                    height: Points(ascent + descent),
-                    ascender: Points(ascent),
-                    descender: Points(descent),
-                    cap_height: Points(cap_height),
-                    x_height: Points(x_height),
-                },
-                runs: first..out.runs.len(),
-            });
-        }
-        TextLayout(Arc::new(out))
+        self.layout_inner(p, size, ReleasePolicy::Adaptive)
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
@@ -2053,12 +2844,8 @@ impl TextEngine for DWriteTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let has_family = face.names().into_iter().any(|n| {
-            (n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY
-                || n.name_id == ttf_parser::name_id::FAMILY)
-                && n.to_string().is_some_and(|s| !s.is_empty())
-        });
+        let font = parse_font(data)?;
+        let has_family = font_family_names(&font).next().is_some();
         if !has_family {
             return Err("the font has no family name".to_owned());
         }
@@ -2083,9 +2870,15 @@ pub(crate) struct DrawnText {
     /// The part of a selectable view's selection in this text (UTF-16,
     /// `start < end`), which [`crate::selectable_view`] sets.
     pub(crate) area_range: Cell<Option<(u32, u32)>>,
-    /// The text shadow's effect, made on first draw (and again on a new
-    /// device).
-    shadow: RefCell<Option<(u64, ID2D1Effect)>>,
+    /// The text shadow's effect, cached for the recording's settings.
+    shadow: RefCell<Option<CachedShadow>>,
+}
+
+struct CachedShadow {
+    generation: u64,
+    scale: f32,
+    text_params: Option<IDWriteRenderingParams>,
+    effect: ID2D1Effect,
 }
 
 /// `Text`: a text view's content changed.
@@ -2132,6 +2925,144 @@ pub(crate) fn set(
     view.changed();
 }
 
+/// Minimum display gamma for DirectWrite text rendering. Windows' uncalibrated
+/// default (`1.8`) renders lighter and thinner than Chromium/Skia and macOS;
+/// `2.0` matches Chrome's effective optical weight on both light and dark
+/// backgrounds while preserving any higher value set in ClearType Tuner.
+const MIN_TEXT_GAMMA: f32 = 2.0;
+
+/// Minimum enhanced contrast for DirectWrite text rendering (ClearType and
+/// grayscale). Windows' uncalibrated default (`0.5` ClearType) washes out stem
+/// weight; `1.0` matches Chrome without over-bolding light-mode text while
+/// preserving any higher value set in ClearType Tuner.
+const MIN_TEXT_CONTRAST: f32 = 1.0;
+
+thread_local! {
+    /// Cached DirectWrite rendering params per monitor handle (`HMONITOR` as
+    /// `isize`, or `0` for the default monitor). Kept thread-local so COM
+    /// references release on the UI thread exit rather than inside
+    /// `ExitProcess`, and cleared on `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`,
+    /// and device loss.
+    static RENDERING_PARAMS: RefCell<FxHashMap<isize, IDWriteRenderingParams>> =
+        RefCell::new(FxHashMap::default());
+    /// Bumped whenever [`invalidate_rendering_params`] clears the cache so
+    /// command-list caches (such as canvas recordings) know to re-record.
+    static RENDERING_PARAMS_GENERATION: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Drops the cached DirectWrite rendering params so the next frame picks up
+/// updated ClearType, font-smoothing, or monitor settings.
+pub(crate) fn invalidate_rendering_params() {
+    let _ = RENDERING_PARAMS.try_with(|m| m.borrow_mut().clear());
+    let _ = RENDERING_PARAMS_GENERATION.try_with(|g| g.set(g.get() + 1));
+}
+
+/// Generation bumped whenever [`invalidate_rendering_params`] runs.
+pub(crate) fn rendering_params_generation() -> u64 {
+    RENDERING_PARAMS_GENERATION.with(Cell::get)
+}
+
+/// Whether Windows font smoothing ("Smooth edges of screen fonts") is enabled.
+///
+/// `CreateRenderingParams` / `CreateMonitorRenderingParams` leave
+/// `GetRenderingMode()` as `DWRITE_RENDERING_MODE_DEFAULT` even when font
+/// smoothing is disabled, so overriding `DEFAULT` to `NATURAL_SYMMETRIC`
+/// checks `SPI_GETFONTSMOOTHING` explicitly to preserve aliased rendering.
+fn font_smoothing_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETFONTSMOOTHING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut enabled = BOOL(1);
+    // SAFETY: a BOOL out value, as `SPI_GETFONTSMOOTHING` expects.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFONTSMOOTHING,
+            0,
+            Some(&mut enabled as *mut BOOL as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    !ok || enabled.as_bool()
+}
+
+/// DirectWrite rendering params for the monitor displaying `hwnd` (or the
+/// default params when `hwnd` is invalid).
+///
+/// Starts from the monitor's ClearType Tuner settings (preserving gamma,
+/// contrast, grid-fit mode, and aliased mode when font smoothing is
+/// disabled), switches smoothed text to symmetric antialiasing
+/// (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`) so curves and CJK strokes are
+/// antialiased on both axes at 1x and 1.5x DPI, and applies minimum gamma and
+/// contrast floors matching Chromium/Skia.
+///
+/// Text is grayscale-antialiased (ClearType level `0`, flat pixel geometry),
+/// as Windows 11's own title bars and WinUI text: subpixel ClearType leaves
+/// blue and red fringes on light text over dark backgrounds, and would differ
+/// from text drawn where ClearType has no background (translucent layers,
+/// canvas recordings), which is grayscale anyway.
+pub(crate) fn rendering_params(hwnd: HWND) -> Option<IDWriteRenderingParams> {
+    let monitor = if hwnd.is_invalid() {
+        HMONITOR::default()
+    } else {
+        // SAFETY: `MonitorFromWindow` accepts any `HWND` and returns a valid
+        // monitor handle (or null when unavailable).
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    };
+    let key = monitor.0 as isize;
+    if let Some(cached) = RENDERING_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
+        return Some(cached);
+    }
+    let params = build_rendering_params(monitor)?;
+    RENDERING_PARAMS.with_borrow_mut(|m| {
+        m.insert(key, params.clone());
+    });
+    Some(params)
+}
+
+fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
+    let factory = crate::gfx::dwrite();
+    // SAFETY: COM calls on the live free-threaded DirectWrite factory.
+    unsafe {
+        let base = if !monitor.is_invalid() {
+            factory
+                .CreateMonitorRenderingParams(monitor)
+                .or_else(|_| factory.CreateRenderingParams())
+        } else {
+            factory.CreateRenderingParams()
+        }
+        .ok()?;
+        let gamma = base.GetGamma().max(MIN_TEXT_GAMMA);
+        let enhanced_contrast = base.GetEnhancedContrast().max(MIN_TEXT_CONTRAST);
+        let grayscale_contrast = base
+            .cast::<IDWriteRenderingParams1>()
+            .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast())
+            .max(MIN_TEXT_CONTRAST);
+        let base_mode = base.GetRenderingMode();
+        let grid_fit_mode = base
+            .cast::<IDWriteRenderingParams2>()
+            .map_or(DWRITE_GRID_FIT_MODE_DEFAULT, |p2| p2.GetGridFitMode());
+        let rendering_mode =
+            if base_mode == DWRITE_RENDERING_MODE_ALIASED || !font_smoothing_enabled() {
+                DWRITE_RENDERING_MODE_ALIASED
+            } else {
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+            };
+        let custom = factory
+            .CreateCustomRenderingParams(
+                gamma,
+                enhanced_contrast,
+                grayscale_contrast,
+                0.0,
+                DWRITE_PIXEL_GEOMETRY_FLAT,
+                rendering_mode,
+                grid_fit_mode,
+            )
+            .ok()?;
+        Some(custom.into())
+    }
+}
+
 /// Device resources text drawing shares (per device).
 struct Resources {
     generation: u64,
@@ -2148,6 +3079,11 @@ struct Resources {
 
 thread_local! {
     static RESOURCES: RefCell<Option<Rc<Resources>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_thread_cache() {
+    let _ = RESOURCES.try_with(|r| r.borrow_mut().take());
+    invalidate_rendering_params();
 }
 
 fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
@@ -2211,11 +3147,34 @@ struct Painter<'a> {
     dc: &'a ID2D1DeviceContext,
     brush: &'a ID2D1SolidColorBrush,
     res: &'a Resources,
+    /// Context world transform, to snap glyph baselines and decorations to
+    /// device pixels under axis-aligned transforms.
+    transform: Matrix3x2,
+    /// Pixels per point.
+    scale: f32,
     /// One device pixel (points): decorations snap to whole pixels.
     px: f32,
 }
 
 impl Painter<'_> {
+    /// Snaps a local Y coordinate to the nearest whole device pixel when the
+    /// current world transform is axis-aligned (no rotation or shear).
+    ///
+    /// `DrawGlyphRun` does not snap baselines to pixels the way
+    /// `DrawTextLayout` does; under `NATURAL_SYMMETRIC` vertical
+    /// antialiasing, fractional baselines (from font metrics, flexbox
+    /// centering, or fractional DPI scales like 125% / 150%) blur horizontal
+    /// strokes and baselines.
+    fn snap_y(&self, y: f32) -> f32 {
+        let t = &self.transform;
+        if t.M12.abs() < 1e-5 && t.M21.abs() < 1e-5 && t.M22.abs() > 1e-5 {
+            let dev_y = (t.M22 * y + t.M32) * self.scale;
+            (dev_y.round() / self.scale - t.M32) / t.M22
+        } else {
+            y
+        }
+    }
+
     fn color(&self, c: Color) -> &ID2D1SolidColorBrush {
         // SAFETY: a COM call on a live brush.
         unsafe { self.brush.SetColor(&crate::render::color_f(c)) };
@@ -2281,7 +3240,7 @@ impl Painter<'_> {
                 .map_or(&default, |s| &s.style)
         };
         for run in &layout.runs {
-            let baseline = oy + run.baseline;
+            let baseline = self.snap_y(oy + run.baseline);
             let rtl = run.rtl();
             let n = run.glyphs.len();
             if let (Some(layers), None) = (&run.layers, over) {
@@ -2404,7 +3363,7 @@ impl Painter<'_> {
         }
         let line = |top: f32, thickness: f32| {
             let t = pixels(style.decoration_thickness.map_or(thickness, |t| t.0));
-            let top = (top / px).round() * px;
+            let top = self.snap_y(top);
             let mid = top + t / 2.0;
             let brush = self.color(color);
             let stroke = |style: &ID2D1StrokeStyle1| {
@@ -2526,11 +3485,14 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     }
     let Some(res) = resources(cx.gfx) else { return };
     let brush = cx.solid(Color::BLACK).clone();
+    let scale = cx.scale.max(0.01);
     let painter = Painter {
         dc: cx.dc,
         brush: &brush,
         res: &res,
-        px: 1.0 / cx.scale.max(0.01),
+        transform: cx.transform.to_3x2(),
+        scale,
+        px: 1.0 / scale,
     };
     if let Some(shadow) = drawn.text.shadow
         && !shadow.color.is_transparent()
@@ -2556,8 +3518,8 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     painter.paint(&drawn.text, layout, ox, oy, color);
 }
 
-/// Draws a blurred text shadow: the glyphs recorded into a command list
-/// once, through Direct2D's shadow effect.
+/// Draws a blurred text shadow from a cached glyph recording through
+/// Direct2D's shadow effect.
 fn draw_shadow(
     cx: &DrawCx<'_>,
     res: &Resources,
@@ -2566,13 +3528,20 @@ fn draw_shadow(
     shadow: nsh_core::TextShadow,
 ) {
     let generation = crate::gfx::generation();
+    let scale = cx.scale.max(0.01);
     let mut cache = drawn.shadow.borrow_mut();
-    if cache.as_ref().is_none_or(|(g, _)| *g != generation) {
+    if cache.as_ref().is_none_or(|shadow| {
+        shadow.generation != generation
+            || shadow.scale != scale
+            || shadow.text_params != cx.text_params
+    }) {
         let painter = Painter {
             dc: &res.recorder,
             brush: &res.brush,
             res,
-            px: 1.0 / cx.scale.max(0.01),
+            transform: Matrix3x2::identity(),
+            scale,
+            px: 1.0 / scale,
         };
         // SAFETY: COM calls on live objects; the recorder's BeginDraw is
         // closed by its EndDraw and its target unset.
@@ -2580,9 +3549,9 @@ fn draw_shadow(
             (|| -> windows::core::Result<ID2D1Effect> {
                 let list = res.recorder.CreateCommandList()?;
                 res.recorder.SetTarget(&list);
+                res.recorder.SetTextRenderingParams(cx.text_params.as_ref());
                 res.recorder.BeginDraw();
-                res.recorder
-                    .SetTransform(&windows_numerics::Matrix3x2::identity());
+                res.recorder.SetTransform(&Matrix3x2::identity());
                 painter.paint(
                     &drawn.text,
                     layout,
@@ -2617,17 +3586,24 @@ fn draw_shadow(
             })()
         };
         match made {
-            Ok(effect) => *cache = Some((generation, effect)),
+            Ok(effect) => {
+                *cache = Some(CachedShadow {
+                    generation,
+                    scale,
+                    text_params: cx.text_params.clone(),
+                    effect,
+                });
+            }
             Err(err) => {
                 log::debug!("text: no shadow: {err}");
                 return;
             }
         }
     }
-    let Some((_, effect)) = &*cache else { return };
+    let Some(cached) = &*cache else { return };
     // SAFETY: COM calls between BeginDraw and EndDraw.
     unsafe {
-        if let Ok(output) = effect.GetOutput() {
+        if let Ok(output) = cached.effect.GetOutput() {
             cx.dc.DrawImage(
                 &output,
                 Some(&Vector2 {
@@ -2790,6 +3766,28 @@ pub(crate) fn clear_selected() {
     }
 }
 
+/// Drops any TLS selection owned by `surface_key` when that surface stops or
+/// drops so a removed text view (and its cached D2D shadow effect) cannot
+/// outlive its surface.
+pub(crate) fn clear_selected_for(surface_key: u64) {
+    let removed = SELECTED
+        .try_with(|s| {
+            let mut slot = s.borrow_mut();
+            if slot.as_ref().is_some_and(|(k, _)| *k == surface_key) {
+                slot.take()
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some((_, view)) = removed
+        && let Some(sel) = view_selection(&view)
+    {
+        sel.range.take();
+    }
+}
+
 /// True when the text can be selected (`selectable`).
 pub(crate) fn selectable(state: &ViewState) -> bool {
     state.text.as_ref().is_some_and(|t| t.text.is_selectable())
@@ -2936,9 +3934,19 @@ fn dragged(key: u64, view: &NshView, s: &Selection, dx: f32, dy: f32, x: f32, y:
         let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
             return;
         };
-        let caret = layout
-            .hit_test(x - drawn.content.origin.x.0, y - drawn.content.origin.y.0)
-            .offset;
+        // Above the text its start, below it its end, as a browser selects
+        // when the pointer leaves a text up or down; beside it, on the
+        // nearest line (past a line's end, its end).
+        let content = drawn.content;
+        let caret = if y < content.top().0 {
+            0
+        } else if y >= content.bottom().0 {
+            drawn.text.text.encode_utf16().count() as u32
+        } else {
+            layout
+                .hit_test(x - content.origin.x.0, y - content.origin.y.0)
+                .offset
+        };
         extend(&drawn.text.text, s.anchor.get(), caret, s.unit.get())
     };
     select(key, view, Some(range));
@@ -2978,8 +3986,8 @@ pub(crate) fn context_menu(surface: &Rc<crate::surface::Surface>, view: &NshView
     );
 }
 
-/// The selected text of `view`, without attachments' placeholders and
-/// hidden runs.
+/// The selected text of `view` as a copy gives it
+/// ([`nsh_core::AttributedText::copied_text`]).
 fn selected_text(view: &NshView) -> Option<String> {
     let (a, b) = view_selection(view)?.range.get()?;
     let state = view.state();
@@ -3352,6 +4360,34 @@ impl WinLayout {
     }
 }
 
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's non-empty family names in Unicode encodings (the Unicode
+/// platform, or Windows' symbol or BMP encoding): typographic (name 16)
+/// and family (name 1).
+fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> + 'a {
+    use skrifa::raw::{TableProvider as _, types::NameId};
+    let name = font.name().ok();
+    let data = name.as_ref().map(|n| n.string_data());
+    name.into_iter()
+        .flat_map(|n| n.name_record().iter())
+        .filter(|r| {
+            matches!(
+                r.name_id(),
+                NameId::TYPOGRAPHIC_FAMILY_NAME | NameId::FAMILY_NAME
+            ) && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .filter_map(move |r| r.string(data?).ok())
+        .map(|s| s.chars().collect::<String>())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3427,6 +4463,18 @@ mod tests {
         assert_eq!(first_strong("123 שלום"), Some(true));
         assert_eq!(first_strong("مرحبا hello"), Some(true));
         assert_eq!(first_strong("123 !"), None);
+    }
+
+    /// [`offset_map`] answers what [`from_cut`] does, margins and cuts alike.
+    #[test]
+    fn offset_maps_match_cut_offsets() {
+        let pieces = [(0, 2, 0), (4, 6, 3)];
+        assert_eq!(offset_map(&pieces, 5), [0, 1, 2, 4, 5, 6]);
+        let head = [(4, 6, 1)];
+        assert_eq!(offset_map(&head, 3), [0, 4, 5, 6]);
+        // "ab\u{FFFC}cde": the margin stands for the paragraph's start.
+        let margin = [(0, 2, 0), (2, 5, 3)];
+        assert_eq!(offset_map(&margin, 6), [0, 1, 2, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -3659,6 +4707,52 @@ mod tests {
         assert!(top + 15.0 < up, "{top} {up}");
     }
 
+    /// The paragraph's fixed line height is its root strut's, not the line
+    /// height of a smaller inline span that happens to start the text.
+    #[test]
+    fn the_paragraph_line_height_is_the_root_struts() {
+        let root = ResolvedTextStyle {
+            font_size: px(14.0),
+            line_height: px(22.75),
+            ..Default::default()
+        };
+        let small = ResolvedTextStyle {
+            font_size: px(12.6),
+            line_height: px(20.475),
+            ..Default::default()
+        };
+        let make = |first_small| {
+            let mut t = if first_small {
+                text(&[("`code`", small), (" 中文正文", root)])
+            } else {
+                text(&[("中文正文 ", root), ("`code`", small)])
+            };
+            t.paragraph_strut = Some(root);
+            t
+        };
+        let engine = engine();
+        let measure = |first_small| {
+            let t = make(first_small);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, Some(px(300.0)));
+            let baseline = engine
+                .first_baseline(&prepared, px(300.0))
+                .expect("a first line");
+            (size.height.0, baseline.0)
+        };
+        let small_first = measure(true);
+        let plain_first = measure(false);
+        assert!(
+            (small_first.0 - plain_first.0).abs() < 0.01,
+            "height: small first {small_first:?}, plain first {plain_first:?}"
+        );
+        assert!(
+            (small_first.1 - plain_first.1).abs() < 0.01,
+            "baseline: small first {small_first:?}, plain first {plain_first:?}"
+        );
+        assert!((plain_first.0 - 23.0).abs() < 0.01, "{plain_first:?}");
+    }
+
     /// A text's first baseline (what `align-items: baseline` lines it up
     /// by) is where its first line is drawn, wrapped or not, and grows
     /// with the font.
@@ -3826,6 +4920,128 @@ mod tests {
         assert!(x(&hebrew) > 200.0);
         hebrew.align = TextAlign::Left;
         assert!(x(&hebrew) < 1.0);
+    }
+
+    /// CSS's `text-indent`: the first line of every paragraph starts
+    /// `indent` in from its leading edge, has that much less room, and a
+    /// measure counts it in.
+    #[test]
+    fn text_indent_starts_each_paragraphs_first_line_in() {
+        let engine = engine();
+        let t = text(&[(
+            "one two three four five six seven eight nine ten\n\
+             second paragraph starts here too",
+            plain(16.0),
+        )]);
+        let prepared = |indent: Option<f32>| {
+            let options = nsh_core::TextOptions::default().indent(indent.map(px));
+            engine.prepare_with(&t, &Default::default(), &options)
+        };
+        let lines = |indent: Option<f32>, width: Option<f32>| {
+            let p = prepared(indent);
+            let size = engine.measure(&p, width.map(px));
+            engine.lines(&engine.layout(&p, size))
+        };
+        let flush = lines(None, Some(220.0));
+        let indented = lines(Some(30.0), Some(220.0));
+        assert!(flush[0].x.0 < 0.5, "flush left by default: {flush:?}");
+        assert!(
+            (indented[0].x.0 - 30.0).abs() < 0.5,
+            "the first line starts 30 in: {indented:?}"
+        );
+        // The first line has that much less room: one the box leaves 70
+        // points holds a word where the flush one holds several.
+        let wide = lines(Some(150.0), Some(220.0));
+        assert!(
+            wide[0].end < flush[0].end,
+            "a wider indent holds less text: {wide:?} vs {flush:?}"
+        );
+        // The line it wraps onto starts at the box's edge, and the first
+        // line breaks inside the box the indent leaves it.
+        assert!(indented[1].x.0 < 0.5, "a wrapped line: {indented:?}");
+        assert!(
+            indented[0].x.0 + indented[0].width.0 <= 220.5,
+            "the first line breaks inside the box: {indented:?}"
+        );
+        // The second paragraph's first line starts in too.
+        let second = t.text.find('\n').map_or(0, |at| at as u32 + 1);
+        let at = indented
+            .iter()
+            .position(|l| l.start >= second)
+            .expect("a second paragraph");
+        assert!(
+            (indented[at].x.0 - 30.0).abs() < 0.5,
+            "the second paragraph's first line: {indented:?}"
+        );
+        // The margins stand in the layout's text, not in the text's: no run
+        // reports one, so selection, copying and hit testing see none.
+        let layout = {
+            let p = prepared(Some(30.0));
+            let size = engine.measure(&p, Some(px(220.0)));
+            engine.layout(&p, size)
+        };
+        let shown = drawn(&t, &layout);
+        assert!(!shown.contains('\u{FFFC}'), "{shown:?}");
+        assert_eq!(shown, t.text.replace('\n', ""));
+        // A measure counts the indent in: the box has to hold the margin
+        // beside the line it starts.
+        let measured = |indent: Option<f32>| {
+            let p = prepared(indent);
+            engine.measure(&p, None).width.0
+        };
+        assert!(
+            (measured(Some(30.0)) - measured(None) - 30.0).abs() < 0.5,
+            "{} wide indented, {} flush",
+            measured(Some(30.0)),
+            measured(None)
+        );
+    }
+
+    /// A justified first line fills the box the indent leaves it.
+    #[test]
+    fn a_justified_indented_first_line_fills_the_box() {
+        let engine = engine();
+        let mut t = text(&[(
+            "Justified text spreads the spaces of every line but the last one of a paragraph",
+            plain(16.0),
+        )]);
+        t.align = TextAlign::Justify;
+        let options = nsh_core::TextOptions::default().indent(px(30.0));
+        let p = engine.prepare_with(&t, &Default::default(), &options);
+        let size = engine.measure(&p, Some(px(300.0)));
+        let lines = engine.lines(&engine.layout(&p, size));
+        assert!((lines[0].x.0 - 30.0).abs() < 0.5, "{:?}", lines[0]);
+        assert!(
+            (lines[0].x.0 + lines[0].width.0 - size.width.0).abs() < 1.0,
+            "{:?} {size:?}",
+            lines[0]
+        );
+    }
+
+    /// A right-to-left first line ends the indent before the box's far
+    /// edge, its leading edge being the right one.
+    #[test]
+    fn a_right_to_left_first_line_ends_before_the_indent() {
+        let engine = engine();
+        let mut t = text(&[(
+            "שלום עולם, זהו טקסט ארוך מאוד בעברית שלא נכנס בשורה אחת",
+            plain(16.0),
+        )]);
+        t.rtl = true;
+        let options = nsh_core::TextOptions::default().indent(px(30.0));
+        let p = engine.prepare_with(&t, &Default::default(), &options);
+        let size = engine.measure(&p, Some(px(300.0)));
+        let lines = engine.lines(&engine.layout(&p, size));
+        assert!(
+            (lines[0].x.0 + lines[0].width.0 - (size.width.0 - 30.0)).abs() < 0.5,
+            "{:?} {size:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].x.0 + lines[1].width.0 > size.width.0 - 0.5,
+            "{:?}",
+            lines[1]
+        );
     }
 
     /// A `fontFamily` list sets text in its first family the system has,
@@ -4148,5 +5364,568 @@ mod tests {
             TextPosition::default()
         );
         assert!(engine.caret_rect(&other, p).is_none());
+    }
+
+    #[test]
+    fn rendering_params_use_grayscale_symmetric_antialiasing_and_floors() {
+        let factory = crate::gfx::dwrite();
+        // SAFETY: COM calls on the live DirectWrite factory.
+        let base = unsafe { factory.CreateRenderingParams() }.unwrap();
+        let params = rendering_params(HWND::default()).expect("rendering params");
+        // SAFETY: COM calls on live rendering params objects.
+        unsafe {
+            assert!(params.GetGamma() >= MIN_TEXT_GAMMA);
+            assert!(params.GetEnhancedContrast() >= MIN_TEXT_CONTRAST);
+            let p1: IDWriteRenderingParams1 = params.cast().unwrap();
+            assert!(p1.GetGrayscaleEnhancedContrast() >= MIN_TEXT_CONTRAST);
+            assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
+            assert_eq!(params.GetClearTypeLevel(), 0.0);
+            let expected_mode = if base.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED
+                || !font_smoothing_enabled()
+            {
+                DWRITE_RENDERING_MODE_ALIASED
+            } else {
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+            };
+            assert_eq!(params.GetRenderingMode(), expected_mode);
+        }
+        // Cached on repeat calls; rebuilt after invalidation.
+        let again = rendering_params(HWND::default()).unwrap();
+        assert_eq!(params.as_raw(), again.as_raw());
+        let gen_before = rendering_params_generation();
+        invalidate_rendering_params();
+        assert_ne!(rendering_params_generation(), gen_before);
+        let rebuilt = rendering_params(HWND::default()).unwrap();
+        assert_ne!(params.as_raw(), rebuilt.as_raw());
+    }
+
+    #[test]
+    fn baseline_snap_aligns_device_rows_across_fractional_offsets() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let Some(res) = resources(&gfx) else {
+            return;
+        };
+        // SAFETY: COM call on the live context.
+        let brush = unsafe {
+            gfx.dc
+                .CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)
+        }
+        .unwrap();
+
+        // Axis-aligned transforms snap in device pixels (including fractional
+        // M32 and 1.5x DPI); rotated transforms leave Y untouched.
+        for (scale, m32, y) in [
+            (1.0f32, 0.35f32, 12.992f32),
+            (1.5, 0.2, 11.0),
+            (1.25, 10.4, 15.107),
+        ] {
+            let transform = Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: 0.0,
+                M32: m32,
+            };
+            let painter = Painter {
+                dc: &gfx.dc,
+                brush: &brush,
+                res: &res,
+                transform,
+                scale,
+                px: 1.0 / scale,
+            };
+            let snapped = painter.snap_y(y);
+            let dev_y = (snapped + m32) * scale;
+            assert!(
+                (dev_y - dev_y.round()).abs() < 1e-4,
+                "scale={scale} m32={m32} y={y}: dev_y={dev_y}"
+            );
+        }
+        let rotated = Painter {
+            dc: &gfx.dc,
+            brush: &brush,
+            res: &res,
+            transform: Matrix3x2 {
+                M11: 0.866,
+                M12: 0.5,
+                M21: -0.5,
+                M22: 0.866,
+                M31: 0.0,
+                M32: 0.3,
+            },
+            scale: 1.5,
+            px: 1.0 / 1.5,
+        };
+        assert_eq!(rotated.snap_y(12.345), 12.345);
+
+        // End-to-end draw at 1.0x and 1.5x: two fractional view Y offsets that
+        // round to the same device row produce identical pixels.
+        let engine = engine();
+        let t = Arc::new(text(&[("Hamburgefonstiv 0123456789", plain(14.0))]));
+        let (_, layout) = layout_of(&engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        let baseline = l.runs[0].baseline;
+        for scale in [1.0f32, 1.5] {
+            let w_px = (220.0 * scale).round() as u32;
+            let h_px = (40.0 * scale).round() as u32;
+            let render_at = |m32: f32| -> Vec<u8> {
+                let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode:
+                            windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0 * scale,
+                    dpiY: 96.0 * scale,
+                    bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                // SAFETY: COM calls on the live context and bitmaps.
+                unsafe {
+                    let bmp = gfx
+                        .dc
+                        .CreateBitmap(
+                            windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                                width: w_px,
+                                height: h_px,
+                            },
+                            None,
+                            0,
+                            &props,
+                        )
+                        .unwrap();
+                    gfx.dc.SetTarget(&bmp);
+                    gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+                    gfx.dc
+                        .SetTextRenderingParams(rendering_params(HWND::default()).as_ref());
+                    gfx.dc.BeginDraw();
+                    let transform = Matrix3x2 {
+                        M11: 1.0,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: 1.0,
+                        M31: 8.0,
+                        M32: m32,
+                    };
+                    gfx.dc.SetTransform(&transform);
+                    gfx.dc.Clear(Some(&crate::render::color_f(Color::rgba(
+                        255, 255, 255, 255,
+                    ))));
+                    let painter = Painter {
+                        dc: &gfx.dc,
+                        brush: &brush,
+                        res: &res,
+                        transform,
+                        scale,
+                        px: 1.0 / scale,
+                    };
+                    painter.paint(&t, l, 0.0, 0.0, None);
+                    gfx.dc.EndDraw(None, None).unwrap();
+                    gfx.dc.SetTarget(None);
+                    let read = gfx
+                        .dc
+                        .CreateBitmap(
+                            windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                                width: w_px,
+                                height: h_px,
+                            },
+                            None,
+                            0,
+                            &windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                                dpiX: 96.0,
+                                dpiY: 96.0,
+                                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                ..props
+                            },
+                        )
+                        .unwrap();
+                    read.CopyFromBitmap(None, &bmp, None).unwrap();
+                    let mapped = read
+                        .Map(windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ)
+                        .unwrap();
+                    let mut pixels = Vec::with_capacity((w_px * h_px * 4) as usize);
+                    for row in 0..h_px {
+                        let start = mapped.bits.add((row * mapped.pitch) as usize);
+                        pixels.extend_from_slice(std::slice::from_raw_parts(
+                            start,
+                            (w_px * 4) as usize,
+                        ));
+                    }
+                    read.Unmap().unwrap();
+                    pixels
+                }
+            };
+            // Choose an exact integer device baseline and perturb by ±0.2 device
+            // pixels: both must snap to the same device row and yield identical pixels.
+            let exact_m32 = (20.0f32 / scale) - baseline;
+            let a = render_at(exact_m32);
+            let b = render_at(exact_m32 + 0.2 / scale);
+            let c = render_at(exact_m32 - 0.2 / scale);
+            assert_eq!(a, b, "scale={scale} +0.2px should snap identically");
+            assert_eq!(a, c, "scale={scale} -0.2px should snap identically");
+        }
+    }
+
+    #[test]
+    fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
+        let engine = engine();
+        let t = text(&[(
+            "Lazy DirectWrite state should not sit on resting text nodes",
+            plain(14.0),
+        )]);
+        let prepared = engine.prepare(&t);
+        assert!(
+            !prepared.has_dwrite(),
+            "prepare must not eagerly allocate DirectWrite layout"
+        );
+        let size = engine.measure(&prepared, Some(px(160.0)));
+        assert!(
+            prepared.has_dwrite(),
+            "measure populates DirectWrite state for subsequent baseline/layout"
+        );
+        assert!(engine.first_baseline(&prepared, size.width).is_some());
+        assert!(
+            prepared.has_dwrite(),
+            "first_baseline keeps DirectWrite state alive for layout"
+        );
+        let first = engine.layout(&prepared, size);
+        assert!(
+            !prepared.has_dwrite(),
+            "initial static layout must release DirectWrite COM state once glyph runs are recorded"
+        );
+        assert_eq!(prepared.lines_capacity(), 0);
+
+        // Width-changing reflow retains DirectWrite state in the hot-reflow
+        // cache so live resize frames avoid rebuilding COM layouts.
+        let wider = engine.measure(&prepared, Some(px(320.0)));
+        assert!(prepared.has_dwrite());
+        let second = engine.layout(&prepared, wider);
+        assert!(
+            prepared.has_dwrite(),
+            "width-changing reflow keeps DirectWrite state resident for consecutive resize frames"
+        );
+        assert!(engine.lines(&first).len() >= engine.lines(&second).len());
+
+        // Re-laying out at the same width (resting) releases immediately.
+        let _ = engine.layout(&prepared, wider);
+        assert!(
+            !prepared.has_dwrite(),
+            "same-width re-layout must release DirectWrite state"
+        );
+        assert_eq!(prepared.lines_capacity(), 0);
+
+        // Short single-line text whose measured intrinsic width stays constant
+        // while container `max_width` changes across live-resize steps must
+        // still stay cached in the hot-reflow set.
+        let short = engine.prepare(&text(&[("Status OK", plain(14.0))]));
+        let s0 = engine.measure(&short, Some(px(240.0)));
+        let _ = engine.layout(&short, s0);
+        assert!(
+            !short.has_dwrite(),
+            "initial layout of short label releases"
+        );
+        let s1 = engine.measure(&short, Some(px(320.0)));
+        assert_eq!(s0.width, s1.width);
+        let _ = engine.layout(&short, s1);
+        assert!(
+            short.has_dwrite(),
+            "changing measure max_width keeps short label cached during live resize"
+        );
+        let s2 = engine.measure(&short, Some(px(400.0)));
+        let _ = engine.layout(&short, s2);
+        assert!(short.has_dwrite());
+        let s3 = engine.measure(&short, Some(px(400.0)));
+        let _ = engine.layout(&short, s3);
+        assert!(
+            !short.has_dwrite(),
+            "repeating the same measure and layout widths releases again"
+        );
+
+        // Indented paragraphs (`textIndent`) also defer COM inline objects and release them.
+        let mut options = nsh_core::TextOptions::default();
+        options.indent = Some(px(24.0));
+        let indented = engine.prepare_with(
+            &text(&[(
+                "First indented paragraph wraps across multiple lines.\nSecond indented paragraph.",
+                plain(14.0),
+            )]),
+            &nsh_core::AttachmentAlignments::default(),
+            &options,
+        );
+        assert!(!indented.has_dwrite());
+        let indented_size = engine.measure(&indented, Some(px(180.0)));
+        assert!(indented.has_dwrite());
+        let laid = engine.layout(&indented, indented_size);
+        assert!(!indented.has_dwrite());
+        let laid_lines = engine.lines(&laid);
+        assert!(laid_lines.len() >= 2);
+        assert!(laid_lines[0].x.0 >= 23.0);
+    }
+
+    #[test]
+    fn hot_reflow_cache_bounds_capacity_and_expires_after_idle() {
+        let engine = engine();
+        let style = plain(14.0);
+        let total = MAX_HOT_REFLOW + 24;
+        let nodes: Vec<Prepared> = (0..total)
+            .map(|i| {
+                let s = format!("Node #{i:03} — Live resize bounded DirectWrite retention test");
+                engine.prepare(&text(&[(&s, style)]))
+            })
+            .collect();
+
+        // Initial static layout leaves zero DirectWrite layouts resident.
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(180.0)));
+            let _ = engine.layout(p, m);
+        }
+        assert_eq!(nodes.iter().filter(|p| p.has_dwrite()).count(), 0);
+
+        // Width-changing reflow retains at most `MAX_HOT_REFLOW` most recent nodes.
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(300.0)));
+            let _ = engine.layout(p, m);
+        }
+        assert_eq!(
+            nodes.iter().filter(|p| p.has_dwrite()).count(),
+            MAX_HOT_REFLOW,
+            "hot-reflow cache must strictly cap resident DirectWrite layouts at MAX_HOT_REFLOW"
+        );
+        assert!(
+            nodes[..24].iter().all(|p| !p.has_dwrite()),
+            "oldest evicted nodes must have released DirectWrite state"
+        );
+        assert!(
+            nodes[24..].iter().all(|p| p.has_dwrite()),
+            "most recently reflowed nodes stay resident during live resize"
+        );
+
+        // Once quiet past `HOT_REFLOW_TTL`, sweeping releases all remaining layouts.
+        engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+        assert_eq!(
+            nodes.iter().filter(|p| p.has_dwrite()).count(),
+            0,
+            "idle expiry must drop hot-reflow layouts back to zero"
+        );
+        assert!(nodes.iter().all(|p| p.lines_capacity() == 0));
+    }
+
+    /// Microbenchmark measuring repeated text reflow (`measure` + `layout`
+    /// across cycling widths on mixed CJK/ASCII strings) comparing the
+    /// adaptive lazy-release + hot-reflow policy (`ReleasePolicy::Adaptive`)
+    /// against always retaining DirectWrite COM state (`ReleasePolicy::Keep`),
+    /// plus resting node footprint.
+    #[test]
+    #[ignore = "microbenchmark; run with cargo test --release -p nsh-platform-windows --lib bench_text_reflow_lazy_release_vs_retained -- --ignored --nocapture"]
+    fn bench_text_reflow_lazy_release_vs_retained() {
+        use std::hint::black_box;
+
+        let engine = engine();
+        let style = plain(14.0);
+
+        let short_t = text(&[("Order Summary #2026-0418 — Status Confirmed", style)]);
+        let medium_t = text(&[(
+            "Release checklist v2.4: verify layout wrapping, mixed English and 中文 typography, font fallback metrics, and line trimming across narrow and wide desktop containers.",
+            style,
+        )]);
+        let long_t = text(&[(
+            "1. Overview: desktop forms and scrollable lists often mount hundreds of static text labels whose DirectWrite layouts are only needed during measure and layout.\n\
+             2. Scope: cover single-line labels, wrapped multi-line fields, multi-paragraph notes with mixed CJK/ASCII runs, and tail-ellipsized summaries.\n\
+             3. Trade-off: compare repeated container reflow latency when releasing COM layouts at rest while keeping hot-reflow nodes cached versus retaining every layout forever.",
+            style,
+        )]);
+        let mut ellipsized_t = medium_t.clone();
+        ellipsized_t.max_lines = 2;
+        ellipsized_t.ellipsize = EllipsizeMode::Tail;
+
+        let profiles: [(&str, &AttributedText); 4] = [
+            ("short_label", &short_t),
+            ("medium_field_cjk_ascii", &medium_t),
+            ("long_note_3para", &long_t),
+            ("ellipsized_2line", &ellipsized_t),
+        ];
+        let widths = [
+            140.0f32, 180.0, 220.0, 260.0, 320.0, 400.0, 480.0, 360.0, 280.0, 200.0,
+        ];
+        const REFLOWS: usize = 1000;
+
+        eprintln!("\n=== High-Frequency Text Reflow Benchmark ({REFLOWS} reflows/profile) ===");
+        for (name, sample) in profiles {
+            let p_rel = engine.prepare(sample);
+            let p_keep = engine.prepare(sample);
+
+            let w0 = engine.measure(&p_rel, Some(px(widths[0])));
+            black_box(engine.layout(&p_rel, w0));
+            let w0k = engine.measure(&p_keep, Some(px(widths[0])));
+            black_box(engine.layout_inner(&p_keep, w0k, ReleasePolicy::Keep));
+
+            let mut rel_measure_ns = 0u128;
+            let mut rel_layout_ns = 0u128;
+            let t_rel = Instant::now();
+            for i in 0..REFLOWS {
+                let w = px(widths[i % widths.len()]);
+                let tm = Instant::now();
+                let measured = engine.measure(&p_rel, Some(w));
+                rel_measure_ns += tm.elapsed().as_nanos();
+                let tl = Instant::now();
+                black_box(engine.layout(&p_rel, measured));
+                rel_layout_ns += tl.elapsed().as_nanos();
+            }
+            let rel_total = t_rel.elapsed();
+
+            let mut keep_measure_ns = 0u128;
+            let mut keep_layout_ns = 0u128;
+            let t_keep = Instant::now();
+            for i in 0..REFLOWS {
+                let w = px(widths[i % widths.len()]);
+                let tm = Instant::now();
+                let measured = engine.measure(&p_keep, Some(w));
+                keep_measure_ns += tm.elapsed().as_nanos();
+                let tl = Instant::now();
+                black_box(engine.layout_inner(&p_keep, measured, ReleasePolicy::Keep));
+                keep_layout_ns += tl.elapsed().as_nanos();
+            }
+            let keep_total = t_keep.elapsed();
+
+            let rel_us = rel_total.as_secs_f64() * 1e6 / REFLOWS as f64;
+            let keep_us = keep_total.as_secs_f64() * 1e6 / REFLOWS as f64;
+            let rel_m_us = rel_measure_ns as f64 / 1e3 / REFLOWS as f64;
+            let rel_l_us = rel_layout_ns as f64 / 1e3 / REFLOWS as f64;
+            let keep_m_us = keep_measure_ns as f64 / 1e3 / REFLOWS as f64;
+            let keep_l_us = keep_layout_ns as f64 / 1e3 / REFLOWS as f64;
+
+            eprintln!(
+                "  {name:26} | adaptive     : {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | always_keep  : {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | overhead={:+.1} us ({:.2}x)",
+                rel_us,
+                rel_m_us,
+                rel_l_us,
+                keep_us,
+                keep_m_us,
+                keep_l_us,
+                rel_us - keep_us,
+                rel_us / keep_us.max(0.001),
+            );
+            assert!(p_rel.has_dwrite(), "hot reflow keeps layout resident");
+            engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+            assert!(!p_rel.has_dwrite(), "idle sweep drops layout back to 0");
+            assert_eq!(p_rel.lines_capacity(), 0);
+            assert!(p_keep.has_dwrite());
+        }
+
+        const NODES: usize = 1000;
+        let samples: Vec<AttributedText> = (0..NODES)
+            .map(|i| {
+                let s = format!("Item #{i:04} — Standard Widget Component / 列表行 {i:03}");
+                text(&[(&s, style)])
+            })
+            .collect();
+
+        let t_prep = Instant::now();
+        let prepared_rel: Vec<Prepared> = samples.iter().map(|s| engine.prepare(s)).collect();
+        let prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
+        let resident_after_prepare = prepared_rel.iter().filter(|p| p.has_dwrite()).count();
+
+        let t_lay_rel = Instant::now();
+        for p in &prepared_rel {
+            let m = engine.measure(p, Some(px(260.0)));
+            black_box(engine.layout(p, m));
+        }
+        let lay_rel_ms = t_lay_rel.elapsed().as_secs_f64() * 1e3;
+        let resident_rel = prepared_rel.iter().filter(|p| p.has_dwrite()).count();
+        let lines_bytes_rel: usize = prepared_rel
+            .iter()
+            .map(|p| p.lines_capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
+            .sum();
+
+        let prepared_keep: Vec<Prepared> = samples.iter().map(|s| engine.prepare(s)).collect();
+        let t_lay_keep = Instant::now();
+        for p in &prepared_keep {
+            let m = engine.measure(p, Some(px(260.0)));
+            black_box(engine.layout_inner(p, m, ReleasePolicy::Keep));
+        }
+        let lay_keep_ms = t_lay_keep.elapsed().as_secs_f64() * 1e3;
+        let resident_keep = prepared_keep.iter().filter(|p| p.has_dwrite()).count();
+        let lines_bytes_keep: usize = prepared_keep
+            .iter()
+            .map(|p| p.lines_capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
+            .sum();
+
+        eprintln!("\n=== Resting Static Text Nodes ({NODES} distinct cells) ===");
+        eprintln!(
+            "  prepare_only (display:none): {prep_ms:.2} ms | resident_dwrite={resident_after_prepare}/{NODES}"
+        );
+        eprintln!(
+            "  initial_layout adaptive    : {lay_rel_ms:.2} ms | resident_dwrite={resident_rel}/{NODES} | lines_vec_bytes={lines_bytes_rel}"
+        );
+        eprintln!(
+            "  initial_layout always_keep : {lay_keep_ms:.2} ms | resident_dwrite={resident_keep}/{NODES} | lines_vec_bytes={lines_bytes_keep}"
+        );
+        assert_eq!(resident_after_prepare, 0);
+        assert_eq!(resident_rel, 0);
+        assert_eq!(lines_bytes_rel, 0);
+        assert_eq!(resident_keep, NODES);
+    }
+
+    #[test]
+    fn dropping_surface_clears_only_its_tls_text_selection() {
+        std::thread::spawn(|| {
+            let engine = engine();
+            let s1 = crate::surface::Surface::new(Default::default());
+            let s2 = crate::surface::Surface::new(Default::default());
+
+            let make_text = |id| {
+                let view = NshView::new(id, nsh_core::ViewKind::Text);
+                let mut t = text(&[("Hello selectable world", plain(15.0))]);
+                t.selectable = Some(true);
+                let t = Arc::new(t);
+                let (size, layout) = layout_of(&engine, &t, None);
+                set(
+                    &view,
+                    &t,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view
+            };
+
+            let v1 = make_text(101);
+            let v2 = make_text(102);
+
+            select(s1.key(), &v1, Some((0, 5)));
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s1.key() && *v == v1))
+            );
+
+            // Dropping s2 must not clear s1's selection.
+            let s2_key = s2.key();
+            drop(s2);
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s1.key() && *v == v1))
+            );
+
+            // Dropping s1 releases its strong NshView from TLS SELECTED.
+            drop(s1);
+            assert!(SELECTED.with_borrow(|s| s.is_none()));
+            assert_eq!(view_selection(&v1).unwrap().range.get(), None);
+
+            // Clearing another key when v2 is selected leaves v2 intact.
+            let s3 = crate::surface::Surface::new(Default::default());
+            select(s3.key(), &v2, Some((0, 5)));
+            clear_selected_for(s2_key);
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s3.key() && *v == v2))
+            );
+            drop(s3);
+            assert!(SELECTED.with_borrow(|s| s.is_none()));
+        })
+        .join()
+        .expect("isolated text selection teardown thread panicked");
     }
 }

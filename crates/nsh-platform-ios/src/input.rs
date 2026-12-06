@@ -1,6 +1,9 @@
 //! Text inputs: a `UITextField` (one line) or `UITextView` (`multiline`)
 //! inside a container view that carries the decoration (background,
-//! border, corners, shadow) like any other view.
+//! border, corners, shadow) like any other view. A field fills the
+//! container and insets its text by the padding; a text view sits at the
+//! content box, so its scrolled text is clipped there, and takes touches
+//! on the padding too.
 
 use std::{
     cell::{Cell, RefCell},
@@ -23,16 +26,19 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+#[cfg(feature = "dev")]
+use objc2_foundation::NSDictionary;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSObject, NSRange, NSSet,
-    NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSMutableAttributedString,
+    NSMutableDictionary, NSObject, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
-    NSFontAttributeName, NSForegroundColorAttributeName, NSTextAlignment, UIColor, UIControl,
-    UIControlEvents, UIEdgeInsets, UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress,
-    UIPressesEvent, UIResponder, UIReturnKeyType, UITextAutocapitalizationType,
-    UITextAutocorrectionType, UITextField, UITextSmartDashesType, UITextSmartQuotesType,
-    UITextView, UIView, UIViewAutoresizing,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, NSTextAlignment,
+    UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets,
+    UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder,
+    UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
+    UITextInlinePredictionType, UITextSmartDashesType, UITextSmartQuotesType,
+    UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -40,11 +46,16 @@ use crate::{target::EventTarget, text};
 /// Limits shared by both input classes, read synchronously by delegate
 /// callbacks (which cannot wait for the mounter).
 pub(crate) struct InputIvars {
+    /// The input's padding and border around the content box: a field
+    /// insets its text by them; a text area, at the content box, takes
+    /// touches on them too.
     insets: Cell<UIEdgeInsets>,
     /// Maximum length in UTF-16 units.
     max_length: Cell<Option<u32>>,
     /// No caret is drawn (`caret={false}`).
     caret_hidden: Cell<bool>,
+    /// The input is another view's sink ([`is_sink`]).
+    sink: Cell<bool>,
     /// What return does (`InputConfig::submit`).
     submit: Cell<SubmitBehavior>,
     /// A line break typed with a modifier (Shift / Option+Return) is being
@@ -56,9 +67,18 @@ pub(crate) struct InputIvars {
     paste_listens: Cell<bool>,
     /// A paste inserts its text (`pasteBehavior`).
     paste_inserts: Cell<bool>,
-    /// A built-in bar of the app's takes the text area's scroll indicator's
-    /// place (`InputConfig::replaced`): its scrolling is reported.
-    scroll_replaced: Cell<bool>,
+    /// The largest pasted file read (`pasteMaxSize`; `None`: all).
+    paste_max_size: Cell<Option<u64>>,
+    /// The app listens to the keyboard's trackpad (`onFloatingCursor`).
+    floating_listens: Cell<bool>,
+    /// The keyboard's trackpad is being reported ([`floating_cursor`]):
+    /// until its end, which UIKit reports to the input that has the focus
+    /// then, so stale once this one lost it.
+    floating: Cell<bool>,
+    /// A bar of the app's follows the text area (its built-in bar, or one
+    /// that watches it; `InputConfig::report_scroll`): its scrolling is
+    /// reported.
+    scroll_reports: Cell<bool>,
     /// The scrolling last reported (offset y, content width and height,
     /// viewport width and height): only changes are reported again.
     scroll_reported: Cell<Option<[CGFloat; 5]>>,
@@ -75,6 +95,12 @@ pub(crate) struct InputIvars {
     edit_menu: RefCell<Option<(Vec<EditAction>, CGRect)>>,
     /// `UIEditMenuInteraction` (iOS 16), made on first use.
     edit_interaction: RefCell<Option<Retained<AnyObject>>>,
+    /// The whole text is selected when the input takes the focus
+    /// (`selectTextOnFocus`).
+    select_on_focus: Cell<bool>,
+    /// `autoFocus` was asked for while the view had no window, where UIKit
+    /// answers `false` to `becomeFirstResponder`: taken once it is in one.
+    focus_when_shown: Cell<bool>,
 }
 
 impl Default for InputIvars {
@@ -88,16 +114,22 @@ impl Default for InputIvars {
             }),
             max_length: Cell::new(None),
             caret_hidden: Cell::new(false),
+            sink: Cell::new(false),
             submit: Cell::new(SubmitBehavior::Newline),
             line_break: Cell::new(false),
             caret: Cell::new(Bounds::default()),
             paste_listens: Cell::new(false),
             paste_inserts: Cell::new(true),
-            scroll_replaced: Cell::new(false),
+            paste_max_size: Cell::new(None),
+            floating_listens: Cell::new(false),
+            floating: Cell::new(false),
+            scroll_reports: Cell::new(false),
             scroll_reported: Cell::new(None),
             target: RefCell::default(),
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
+            select_on_focus: Cell::new(false),
+            focus_when_shown: Cell::new(false),
         }
     }
 }
@@ -139,6 +171,71 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink ([`is_sink`]: an editor's, which holds the text itself)
+        /// is often empty: it says it has text, as UIKit repeats a held
+        /// Delete only while the input has text.
+        #[unsafe(method(hasText))]
+        fn has_text(&self) -> Bool {
+            if self.ivars().sink.get() {
+                return Bool::YES;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), hasText] }
+        }
+
+        /// A sink has no rect for its text ([`sink_text_rect`]).
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &AnyObject) -> CGRect {
+            if let Some(rect) = sink_text_rect(self.as_ref(), self.ivars()) {
+                return rect;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), firstRectForRange: range] }
+        }
+
+        /// The keyboard's trackpad (the space bar held, two fingers on an
+        /// iPad's keyboard) is the app's while it listens
+        /// ([`floating_cursor`]): UIKit's floating cursor moves through the
+        /// input's own text, and a sink holds only some of the text before
+        /// the caret, laid out a point wide.
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "start", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), beginFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "move", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), updateFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "end", None) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), endFloatingCursor] };
+            }
+        }
+
+        /// While the app has the trackpad, every point is at the caret: the
+        /// keyboard also selects the input's text at each point the
+        /// trackpad moves to, which would walk the caret through it.
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position(&self, point: CGPoint) -> Option<Retained<AnyObject>> {
+            let view: &UIView = self.as_ref();
+            if self.ivars().floating.get() && view.isFirstResponder() {
+                caret_position(view)
+            } else {
+                // SAFETY: calling the superclass implementation.
+                unsafe { msg_send![super(self), closestPositionToPoint: point] }
+            }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -244,6 +341,13 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
         }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
+        }
     }
 );
 
@@ -251,7 +355,7 @@ impl Area {
     /// Reports the scrolling through the delegate, the event target, which
     /// holds the engine's control.
     fn scroll_changed(&self) {
-        if !self.ivars().scroll_replaced.get() {
+        if !self.ivars().scroll_reports.get() {
             return;
         }
         if let Some(target) = self.ivars().target.borrow().load() {
@@ -317,6 +421,26 @@ define_class!(
     pub(crate) struct Area;
 
     impl Area {
+        /// A touch on the input's padding, outside the text view at the
+        /// content box, edits at the nearest point, as one on the text.
+        #[unsafe(method(pointInside:withEvent:))]
+        fn point_inside(&self, point: CGPoint, _event: Option<&AnyObject>) -> Bool {
+            let pad = self.ivars().insets.get();
+            let outset = UIEdgeInsets {
+                top: -pad.top,
+                left: -pad.left,
+                bottom: -pad.bottom,
+                right: -pad.right,
+            };
+            let r = inset(self.bounds(), outset);
+            Bool::new(
+                point.x >= r.origin.x
+                    && point.y >= r.origin.y
+                    && point.x < r.origin.x + r.size.width
+                    && point.y < r.origin.y + r.size.height,
+            )
+        }
+
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             if self.ivars().caret_hidden.get() {
@@ -331,6 +455,71 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink ([`is_sink`]: an editor's, which holds the text itself)
+        /// is often empty: it says it has text, as UIKit repeats a held
+        /// Delete only while the input has text.
+        #[unsafe(method(hasText))]
+        fn has_text(&self) -> Bool {
+            if self.ivars().sink.get() {
+                return Bool::YES;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), hasText] }
+        }
+
+        /// A sink has no rect for its text ([`sink_text_rect`]).
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &AnyObject) -> CGRect {
+            if let Some(rect) = sink_text_rect(self.as_ref(), self.ivars()) {
+                return rect;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), firstRectForRange: range] }
+        }
+
+        /// The keyboard's trackpad (the space bar held, two fingers on an
+        /// iPad's keyboard) is the app's while it listens
+        /// ([`floating_cursor`]): UIKit's floating cursor moves through the
+        /// input's own text, and a sink holds only some of the text before
+        /// the caret, laid out a point wide.
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "start", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), beginFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "move", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), updateFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "end", None) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), endFloatingCursor] };
+            }
+        }
+
+        /// While the app has the trackpad, every point is at the caret: the
+        /// keyboard also selects the input's text at each point the
+        /// trackpad moves to, which would walk the caret through it.
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position(&self, point: CGPoint) -> Option<Retained<AnyObject>> {
+            let view: &UIView = self.as_ref();
+            if self.ivars().floating.get() && view.isFirstResponder() {
+                caret_position(view)
+            } else {
+                // SAFETY: calling the superclass implementation.
+                unsafe { msg_send![super(self), closestPositionToPoint: point] }
+            }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -470,6 +659,13 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
         }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
+        }
     }
 );
 
@@ -518,7 +714,7 @@ fn pasting(view: &UIView, ivars: &InputIvars) -> bool {
 /// [`pasting`] from `board`.
 fn pasting_from(view: &UIView, ivars: &InputIvars, board: &objc2_ui_kit::UIPasteboard) -> bool {
     if ivars.paste_listens.get() {
-        let paste = crate::system::pasted(board);
+        let paste = crate::system::pasted(board, ivars.paste_max_size.get());
         report_paste(view, paste);
     }
     // SAFETY: a plain getter (no paste notice).
@@ -544,6 +740,52 @@ pub(crate) fn test_paste(
             return Err("no input of the app has the focus".into());
         };
     let board = objc2_ui_kit::UIPasteboard::pasteboardWithUniqueName();
+    if content
+        .files
+        .iter()
+        .any(|file| image_type(&file.mime).is_none())
+    {
+        // Other files carry their names, as Files copies a document: as
+        // item providers.
+        set_providers(&board, content);
+    } else {
+        set_items(&board, content);
+    }
+    if pasting_from(view, ivars, &board) {
+        paste_text(view, &board);
+    }
+    // SAFETY: a plain getter; the test's pasteboard is not used again.
+    objc2_ui_kit::UIPasteboard::removePasteboardWithName(&*unsafe { board.name() });
+    Ok(())
+}
+
+/// The input of the app that has the keyboard focus, if one has it
+/// (`nsh test --target ios`): typing or a paste into it needs no tap, which
+/// would move its caret or, on a word, select it.
+#[cfg(feature = "dev")]
+pub(crate) fn test_focused(window: &objc2_ui_kit::UIWindow) -> Option<NodeId> {
+    let responder = crate::synth::first_responder(window)?;
+    let view: &UIView = match responder.downcast_ref::<Field>() {
+        Some(field) => field.as_ref(),
+        None => responder.downcast_ref::<Area>()?.as_ref(),
+    };
+    Some(view.tag() as NodeId)
+}
+
+/// The pasteboard type of an image of MIME type `mime` that a test pastes.
+#[cfg(feature = "dev")]
+fn image_type(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("public.png"),
+        "image/jpeg" => Some("public.jpeg"),
+        "image/gif" => Some("com.compuserve.gif"),
+        _ => None,
+    }
+}
+
+/// A test's paste of `content` as pasteboard items (type to value).
+#[cfg(feature = "dev")]
+fn set_items(board: &objc2_ui_kit::UIPasteboard, content: &nsh_core::PasteEvent) {
     let mut items: Vec<Retained<NSDictionary<NSString, AnyObject>>> = Vec::new();
     let item = |kind: &str, value: &AnyObject| {
         NSDictionary::from_slices(&[&*NSString::from_str(kind)], &[value])
@@ -565,12 +807,7 @@ pub(crate) fn test_paste(
         items.push(NSDictionary::from_slices(&kinds, &values));
     }
     for file in &content.files {
-        let kind = match file.mime.as_str() {
-            "image/png" => "public.png",
-            "image/jpeg" => "public.jpeg",
-            "image/gif" => "com.compuserve.gif",
-            _ => "public.data",
-        };
+        let kind = image_type(&file.mime).unwrap_or("public.data");
         items.push(item(
             kind,
             &objc2_foundation::NSData::with_bytes(&file.data),
@@ -582,13 +819,55 @@ pub(crate) fn test_paste(
         }
     }
     // SAFETY: UIPasteboard's setter of items (type to value).
-    let _: () = unsafe { msg_send![&board, setItems: &*NSArray::from_retained_slice(&items)] };
-    if pasting_from(view, ivars, &board) {
-        paste_text(view, &board);
+    let _: () = unsafe { msg_send![board, setItems: &*NSArray::from_retained_slice(&items)] };
+}
+
+/// A test's paste of `content` as item providers, one an item: its text,
+/// its HTML, each file under the type of its name (else of its MIME type)
+/// with its name suggested, and each `file:` URL.
+#[cfg(feature = "dev")]
+fn set_providers(board: &objc2_ui_kit::UIPasteboard, content: &nsh_core::PasteEvent) {
+    let Some(class) = AnyClass::get(c"NSItemProvider") else {
+        return;
+    };
+    let provider = |item: &AnyObject, kind: &str| -> Retained<AnyObject> {
+        let kind = NSString::from_str(kind);
+        // SAFETY: NSItemProvider's documented initializer (iOS 8); the item
+        // (a string, data or URL) is secure coding.
+        unsafe {
+            let alloc: Allocated<AnyObject> = msg_send![class, alloc];
+            msg_send![alloc, initWithItem: item, typeIdentifier: &*kind]
+        }
+    };
+    let mut providers = Vec::new();
+    if !content.text.is_empty() {
+        providers.push(provider(
+            &NSString::from_str(&content.text),
+            "public.utf8-plain-text",
+        ));
     }
-    // SAFETY: a plain getter; the test's pasteboard is not used again.
-    objc2_ui_kit::UIPasteboard::removePasteboardWithName(&*unsafe { board.name() });
-    Ok(())
+    if !content.html.is_empty() {
+        providers.push(provider(&NSString::from_str(&content.html), "public.html"));
+    }
+    for file in &content.files {
+        let kind = image_type(&file.mime).map_or_else(
+            || crate::file_drop::type_of_file(&file.name, &file.mime),
+            str::to_owned,
+        );
+        let item = provider(&objc2_foundation::NSData::with_bytes(&file.data), &kind);
+        let name = NSString::from_str(&file.name);
+        // SAFETY: NSItemProvider's `suggestedName` setter (iOS 11).
+        let _: () = unsafe { msg_send![&item, setSuggestedName: &*name] };
+        providers.push(item);
+    }
+    for uri in &content.uris {
+        if let Some(url) = objc2_foundation::NSURL::URLWithString(&NSString::from_str(uri)) {
+            providers.push(provider(&url, "public.file-url"));
+        }
+    }
+    // SAFETY: UIPasteboard's setter of item providers (iOS 11).
+    let _: () =
+        unsafe { msg_send![board, setItemProviders: &*NSArray::from_retained_slice(&providers)] };
 }
 
 /// Pastes `board`'s text into input `view`, cut to what `maxLength` leaves
@@ -601,22 +880,7 @@ fn paste_text(view: &UIView, board: &objc2_ui_kit::UIPasteboard) {
         return;
     };
     let range = NSRange::new(start as usize, (end - start) as usize);
-    let current = view
-        .downcast_ref::<Field>()
-        .and_then(|f| f.text())
-        .or_else(|| view.downcast_ref::<Area>().map(|a| a.text()))
-        .unwrap_or_default();
-    let room = max_length(view).map_or(usize::MAX, |max| {
-        (max as usize).saturating_sub(kept_chars(&current, range))
-    });
-    // A text of no more UTF-16 units than there is room for characters
-    // fits as it is.
-    let text = if room < text.length() {
-        let units = utf16(&text, NSRange::new(0, text.length()));
-        NSString::from_str(clip_chars(&String::from_utf16_lossy(&units), room))
-    } else {
-        text
-    };
+    let text = clipped_paste(view, range, text);
     if text.length() == 0 {
         return;
     }
@@ -638,11 +902,57 @@ fn paste_text(view: &UIView, board: &objc2_ui_kit::UIPasteboard) {
     }
 }
 
+/// The part of a paste that fits after replacing the native UTF-16 selection.
+fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Retained<NSString> {
+    let current = view
+        .downcast_ref::<Field>()
+        .and_then(|f| f.text())
+        .or_else(|| view.downcast_ref::<Area>().map(|a| a.text()))
+        .unwrap_or_default();
+    let room = max_length(view).map_or(usize::MAX, |max| {
+        (max as usize).saturating_sub(kept_chars(&current, range))
+    });
+    // A text of no more UTF-16 units than there is room for characters
+    // fits as it is.
+    if room < text.length() {
+        let units = utf16(&text, NSRange::new(0, text.length()));
+        NSString::from_str(clip_chars(&String::from_utf16_lossy(&units), room))
+    } else {
+        text
+    }
+}
+
 /// The ivars of input view `view` (a field or a text area).
 fn ivars_of(view: &UIView) -> Option<&InputIvars> {
     view.downcast_ref::<Field>()
         .map(|f| f.ivars())
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))
+}
+
+/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
+/// `becomeFirstResponder` for a view that has no window yet, and that answer
+/// used to be dropped: an input mounted together with the container it arrives
+/// in (a field made with the panel it sits in) got no keyboard at all, and
+/// nothing tried again, since configuration runs once. What UIKit refuses is
+/// kept on the input and taken in `didMoveToWindow`.
+fn auto_focus_now(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    } else {
+        ivars.focus_when_shown.set(true);
+    }
+}
+
+/// Takes a focus UIKit refused while the input had no window, now that it has
+/// one (`didMoveToWindow`).
+fn take_owed_focus(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if ivars.focus_when_shown.get() && view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    }
 }
 
 /// What a component's edit menu offers of `action`, while it has one open
@@ -682,6 +992,53 @@ fn edit_menu_chose(view: &UIView, ivars: &InputIvars, action: EditAction) -> boo
         );
     }
     true
+}
+
+/// Reports the keyboard's trackpad on input `view` (`onFloatingCursor`):
+/// `phase` and the trackpad's `point` in the input, none at the end, while
+/// the app listens ([`reports_trackpad`]); whether it did. A gesture whose
+/// start was reported is reported to its end.
+fn floating_cursor(
+    view: &UIView,
+    ivars: &InputIvars,
+    phase: &'static str,
+    point: Option<CGPoint>,
+) -> bool {
+    if phase == "start" {
+        let selection_display = AnyClass::get(c"UITextSelectionDisplayInteraction").is_some();
+        let reports = reports_trackpad(ivars.floating_listens.get(), selection_display);
+        ivars.floating.set(reports);
+    }
+    if !ivars.floating.get() {
+        return false;
+    }
+    if phase == "end" {
+        ivars.floating.set(false);
+    }
+    if let Some(target) = target_of(view) {
+        target.floating_cursor(view.tag() as NodeId, phase, point);
+    }
+    true
+}
+
+/// Whether the keyboard's trackpad is reported to an input
+/// ([`floating_cursor`]): while the app listens, where UIKit has
+/// `UITextSelectionDisplayInteraction` (iOS 17 and later). Before it,
+/// UIKit's legacy selection view bounds the trackpad's point to the input
+/// (`-[UITextSelectionView floatingCursorPositionForPoint:lineSnapping:]`),
+/// a point by 16 for a sink, where it would hardly move: UIKit keeps the
+/// gesture there.
+fn reports_trackpad(listens: bool, selection_display: bool) -> bool {
+    listens && selection_display
+}
+
+/// The position of the caret of input `view`: the end of its selection.
+fn caret_position(view: &UIView) -> Option<Retained<AnyObject>> {
+    // SAFETY: UITextField and UITextView adopt UITextInput.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        msg_send![&range?, end]
+    }
 }
 
 /// Opens the system's edit menu on input `view` over `rect` (in the
@@ -760,9 +1117,15 @@ pub(crate) fn close_edit_menu(view: &UIView) {
 fn can_paste_more(view: &UIView, ivars: &InputIvars) -> bool {
     let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
     // SAFETY: plain getters, which show no paste notice.
+    // An item that is no text, image or link is a file held as data
+    // (a document copied in Files), which the paste reports.
     ivars.paste_listens.get()
         && view.isFirstResponder()
-        && unsafe { board.hasImages() || board.hasURLs() }
+        && unsafe {
+            board.hasImages()
+                || board.hasURLs()
+                || (board.numberOfItems() > 0 && !board.hasStrings())
+        }
 }
 
 /// Reports `paste` to the app (`onPaste`), through the input's delegate,
@@ -774,14 +1137,14 @@ pub(crate) fn report_paste(view: &UIView, paste: nsh_core::PasteEvent) {
 }
 
 /// Reports how far text area `view` scrolled (`EngineControl::input_scroll`)
-/// while a built-in bar takes the place of its indicator, if the offset, the
-/// text's size or the viewport changed since the last report.
+/// while a bar of the app's follows it, if the offset, the text's size or
+/// the viewport changed since the last report.
 pub(crate) fn report_scroll(view: &UIView, control: &EngineControl) {
     let Some(area) = view.downcast_ref::<Area>() else {
         return;
     };
     let ivars = area.ivars();
-    if !ivars.scroll_replaced.get() {
+    if !ivars.scroll_reports.get() {
         return;
     }
     let offset = area.contentOffset();
@@ -853,7 +1216,7 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
 }
 
 /// The caret at the end of the selection of an input view, in the input's
-/// coordinates (its container, which the editor fills), drawn or not.
+/// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
     // SAFETY: UITextField and UITextView adopt UITextInput; both input
     // classes answer `nshCaretRectForPosition:`.
@@ -896,6 +1259,38 @@ pub(crate) fn target_of(view: &UIView) -> Option<Retained<EventTarget>> {
         .map(|f| f.ivars())
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))?;
     ivars.target.borrow().load()
+}
+
+/// Input `view` took the focus (its delegate's did-begin-editing): with
+/// `selectTextOnFocus` its whole text is selected, however the focus came.
+///
+/// UIKit calls did-begin-editing from `becomeFirstResponder`, before the tap
+/// that focused the input places its caret, so the text is selected on the
+/// next main-queue turn. A selection the focusing gesture made by then (a
+/// drag, a Shift-click) is the user's and stays.
+pub(crate) fn began_editing(view: &UIView) {
+    if !ivars_of(view).is_some_and(|i| i.select_on_focus.get()) {
+        return;
+    }
+    let began = selection(view);
+    let mtm = MainThreadMarker::from(view);
+    let weak = dispatch2::MainThreadBound::new(Weak::from(view), mtm);
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let mtm = MainThreadMarker::new().expect("main queue");
+        let Some(view) = weak.into_inner(mtm).load() else {
+            return;
+        };
+        // Blurred meanwhile, or the prop was turned off.
+        if !view.isFirstResponder() || !ivars_of(&view).is_some_and(|i| i.select_on_focus.get()) {
+            return;
+        }
+        let now = selection(&view);
+        if now != began && now.is_some_and(|(start, end)| start != end) {
+            return;
+        }
+        // Reported as any other selection change, by the delegate.
+        set_selection(&view, 0, u32::MAX);
+    });
 }
 
 /// Selects `start..end` (UTF-16 units, clamped to the text).
@@ -1044,10 +1439,21 @@ pub(crate) struct Input {
     /// progress: setting it then would end the input method's session and
     /// commit what it composes, so it waits for the composition to end.
     pending: Option<(String, u32)>,
+    /// Last locale applied to the active editor (`None` until applied once).
+    applied_locale: Option<Option<nsh_core::platform::Locale>>,
+    /// A locale update arrived during an IME composition and waits until the
+    /// composition ends before touching editor attributes or text storage.
+    pending_locale: bool,
+    /// The focused input's keyboard traits changed during an IME
+    /// composition: the keyboard shows them once it ends
+    /// ([`Self::reload_keyboard`]).
+    pending_reload: bool,
     config: Option<InputConfig>,
     content: Bounds<Points>,
     /// The app listens to pastes (`onPaste`).
     paste_listens: bool,
+    /// The app listens to the keyboard's trackpad (`onFloatingCursor`).
+    floating_listens: bool,
 }
 
 impl Input {
@@ -1063,9 +1469,13 @@ impl Input {
             known: String::new(),
             composition: None,
             pending: None,
+            applied_locale: None,
+            pending_locale: false,
+            pending_reload: false,
             config: None,
             content: Bounds::default(),
             paste_listens: false,
+            floating_listens: false,
         };
         input.attach(target);
         input
@@ -1076,7 +1486,7 @@ impl Input {
     }
 
     /// Characters that waited while focus moved, at the caret.
-    pub(crate) fn insert_text(&self, text: &str) {
+    pub(crate) fn insert_waiting_text(&self, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -1084,6 +1494,29 @@ impl Input {
         let string = NSString::from_str(text);
         // SAFETY: both editors implement `UIKeyInput.insertText:`.
         let _: () = unsafe { msg_send![view, insertText: &*string] };
+    }
+
+    /// Applies an app-accepted paste through UITextInput's selected range.
+    pub(crate) fn insert_text(&self, text: &str) {
+        let view = self.editor_view();
+        let Some(config) = &self.config else { return };
+        if !config.editable || marked_text(view).is_some() {
+            return;
+        }
+        let Some((start, end)) = selection(view) else {
+            return;
+        };
+        let text = nsh_core::text_edit::pasted(text, config.multiline);
+        let range = NSRange::new(start as usize, (end - start) as usize);
+        let text = clipped_paste(view, range, NSString::from_str(&text));
+        // UITextInput's replacement applies one edit without interpreting a
+        // pasted newline as the Return key. Both editor classes adopt it.
+        unsafe {
+            let selected: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+            if let Some(selected) = selected {
+                let _: () = msg_send![view, replaceRange: &*selected, withText: &*text];
+            }
+        }
     }
 
     /// The view that edits (first responder).
@@ -1146,6 +1579,16 @@ impl Input {
         set_paste(self.editor_view(), listens, inserts);
     }
 
+    /// Whether the app listens to the keyboard's trackpad
+    /// (`onFloatingCursor`): its gestures are reported, and move nothing in
+    /// the input.
+    pub(crate) fn set_floating_listens(&mut self, listens: bool) {
+        self.floating_listens = listens;
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.floating_listens.set(listens);
+        }
+    }
+
     /// Selects `start..end` of the text.
     pub(crate) fn select(&self, start: u32, end: u32) {
         set_selection(self.editor_view(), start, end);
@@ -1158,10 +1601,16 @@ impl Input {
         target: &EventTarget,
         mtm: MainThreadMarker,
     ) {
+        let reload = self
+            .config
+            .as_ref()
+            .is_some_and(|old| keyboard_traits_changed(old, &config));
         let multiline = matches!(self.editor, Editor::Area { .. });
         if config.multiline != multiline {
             let text = self.text();
             let focused = self.editor_view().isFirstResponder();
+            let label = self.editor_view().accessibilityLabel(mtm);
+            let identifier = self.editor_view().accessibilityIdentifier();
             self.editor_view().removeFromSuperview();
             self.editor = if config.multiline {
                 Editor::Area {
@@ -1171,7 +1620,13 @@ impl Input {
             } else {
                 Editor::Line(Field::new(mtm))
             };
+            self.applied_locale = None;
+            self.pending_locale = false;
             self.attach(target);
+            self.editor_view()
+                .setAccessibilityLabel(label.as_deref(), mtm);
+            self.editor_view()
+                .setAccessibilityIdentifier(identifier.as_deref());
             self.set_text(&text);
             self.set_content(self.content);
             if focused {
@@ -1187,8 +1642,14 @@ impl Input {
             TextAlign::Center => NSTextAlignment::Center,
             TextAlign::Right => NSTextAlignment::Right,
         };
-        // UIKit tints the caret and the selection with one color.
-        let tint = config.caret_color.or(config.selection_color).map(ui_color);
+        // UIKit tints the caret and the selection with one color. It also
+        // draws an input method's marked range and a caret of its own in
+        // the tint while composing, whatever `caretRectForPosition:` says:
+        // on a sink they would show over the editor's own drawing.
+        let tint = match is_sink(&config) {
+            true => Some(UIColor::clearColor()),
+            false => config.caret_color.or(config.selection_color).map(ui_color),
+        };
         match &self.editor {
             Editor::Line(field) => {
                 field.setFont(Some(&font));
@@ -1197,10 +1658,11 @@ impl Input {
                 field.setEnabled(config.editable);
                 // SAFETY: a plain setter; `None` restores the default.
                 unsafe { field.setTintColor(tint.as_deref()) };
-                field.setAttributedPlaceholder(Some(&placeholder(&config, &font)));
+                field.setAttributedPlaceholder(Some(&placeholder_attributed(&config, &font)));
                 traits(field.as_ref(), &config);
                 field.ivars().max_length.set(config.max_length);
                 field.ivars().caret_hidden.set(config.caret_hidden);
+                field.ivars().sink.set(is_sink(&config));
             }
             Editor::Area { view, placeholder } => {
                 view.setFont(Some(&font));
@@ -1218,20 +1680,26 @@ impl Input {
                             .unwrap_or_else(UIColor::placeholderTextColor),
                     ));
                 }
-                placeholder.setTextAlignment(align);
                 placeholder.setNumberOfLines(0);
-                placeholder.setText(Some(&NSString::from_str(&config.placeholder)));
+                placeholder.setAttributedText(Some(&placeholder_attributed(&config, &font)));
+                placeholder.setTextAlignment(align);
                 traits(view.as_ref(), &config);
                 view.ivars().max_length.set(config.max_length);
                 view.ivars().caret_hidden.set(config.caret_hidden);
+                view.ivars().sink.set(is_sink(&config));
                 view.ivars().submit.set(config.submit());
                 // A built-in bar of the app's takes the indicator's place;
                 // the text still scrolls.
                 view.setShowsVerticalScrollIndicator(config.scrollbar_visible);
-                view.ivars().scroll_replaced.set(config.replaced);
+                view.ivars().scroll_reports.set(config.report_scroll);
                 // Reported again once the configuration is applied.
                 view.ivars().scroll_reported.set(None);
             }
+        }
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.select_on_focus.set(config.select_text_on_focus);
+            ivars.paste_max_size.set(config.paste_max_size);
+            ivars.floating_listens.set(self.floating_listens);
         }
         crate::mount::mirror(self.editor_view(), config.rtl);
         set_paste(
@@ -1241,14 +1709,18 @@ impl Input {
         );
         let first = self.config.is_none();
         let auto_focus = config.auto_focus;
-        let replaced = config.replaced;
+        let reports = config.report_scroll;
         self.config = Some(config);
+        self.sync_locale(false);
         self.update_placeholder();
-        if replaced {
+        if reload {
+            self.reload_keyboard();
+        }
+        if reports {
             target.input_scrolled(self.editor_view());
         }
         if first && auto_focus {
-            self.editor_view().becomeFirstResponder();
+            auto_focus_now(self.editor_view());
         }
     }
 
@@ -1296,16 +1768,19 @@ impl Input {
     }
 
     /// Sets the text from JS unless the user typed since JS saw `count`;
-    /// during a composition the value waits for it to end.
-    pub(crate) fn set_value(&mut self, text: &str, count: u32) {
+    /// during a composition the value waits for it to end. True when it is
+    /// dropped as stale now: a selection JS set with it is stale too.
+    pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
         // The marked text is read too: the callback reporting a composition
         // that just started may still be queued behind this batch.
         if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
             self.pending = Some((text.to_owned(), count));
-            return;
+            return false;
         }
         self.pending = None;
+        let stale = count != self.count;
         self.apply_value(text, count);
+        stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
@@ -1332,7 +1807,51 @@ impl Input {
         {
             self.apply_value(&text, count);
         }
+        if self.pending_locale {
+            self.sync_locale(true);
+        }
+        if self.pending_reload {
+            self.reload_keyboard();
+        }
         Some((false, String::new()))
+    }
+
+    /// Shows the keyboard traits the focused input was given since it
+    /// became first responder, the only time UIKit reads them on its own (a
+    /// RichEditor's sink stops correcting and capitalizing in a code
+    /// block). An IME composition ends first, as for the value and the
+    /// locale: the keyboard is not reconfigured under its marked text.
+    fn reload_keyboard(&mut self) {
+        let view = self.editor_view();
+        let focused = view.isFirstResponder();
+        let composing = self.composition.is_some() || marked_text(view).is_some();
+        self.pending_reload = focused && composing;
+        if focused && !composing {
+            self.editor_view().reloadInputViews();
+        }
+    }
+
+    /// Applies `config.locale` to the active editor when it changed (or when
+    /// `force` is set after replacing text / ending composition). Defers
+    /// without mutating attributes or storage while IME marked text is active.
+    fn sync_locale(&mut self, force: bool) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if !force && self.applied_locale == Some(config.locale) {
+            self.pending_locale = false;
+            return;
+        }
+        if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
+            self.pending_locale = true;
+            return;
+        }
+        match &self.editor {
+            Editor::Line(field) => apply_field_locale(field, config),
+            Editor::Area { view, .. } => apply_text_view_locale(view, config.locale),
+        }
+        self.applied_locale = Some(config.locale);
+        self.pending_locale = false;
     }
 
     fn set_text(&mut self, text: &str) {
@@ -1342,6 +1861,7 @@ impl Input {
             Editor::Line(field) => field.setText(Some(&text)),
             Editor::Area { view, .. } => view.setText(Some(&text)),
         }
+        self.sync_locale(true);
         self.update_placeholder();
     }
 
@@ -1362,19 +1882,34 @@ impl Input {
                 field.setNeedsLayout();
             }
             Editor::Area { view, placeholder } => {
-                view.setTextContainerInset(insets);
-                placeholder.setFrame(CGRect::new(
+                // At the content box, as every platform's editor is: the
+                // scroll view clips its text there, so text scrolled past
+                // it never shows in the padding or under the border. Its
+                // autoresizing keeps the padding as the input resizes.
+                view.ivars().insets.set(insets);
+                view.setFrame(CGRect::new(
                     CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
                     CGSize::new(
                         content.size.width.0 as CGFloat,
                         content.size.height.0 as CGFloat,
                     ),
                 ));
+                view.setTextContainerInset(UIEdgeInsets {
+                    top: 0.0,
+                    left: 0.0,
+                    bottom: 0.0,
+                    right: 0.0,
+                });
+                let width = content.size.width.0 as CGFloat;
+                placeholder.setFrame(CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(width, content.size.height.0 as CGFloat),
+                ));
                 placeholder.sizeToFit();
                 let size = placeholder.frame().size;
                 placeholder.setFrame(CGRect::new(
-                    CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
-                    CGSize::new(content.size.width.0 as CGFloat, size.height),
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(width, size.height),
                 ));
             }
         }
@@ -1460,8 +1995,21 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     } else {
         (UITextSmartQuotesType::No.0, UITextSmartDashesType::No.0)
     };
+    // A sink's text is drawn by its editor, not by the sink: spelling
+    // underlines and inline predictions (iOS 17) would show at the sink
+    // instead, on top of the editor's text.
+    let sink = is_sink(config);
+    let (spelling, predictions) = if sink {
+        (UITextSpellCheckingType::No, UITextInlinePredictionType::No)
+    } else {
+        (
+            UITextSpellCheckingType::Default,
+            UITextInlinePredictionType::Default,
+        )
+    };
     // SAFETY: UITextField and UITextView adopt UITextInputTraits; each
-    // setter takes the NSInteger-backed enum (BOOL, or string) passed here.
+    // setter takes the NSInteger-backed enum (BOOL, or string) passed here;
+    // `inlinePredictionType`, new in iOS 17, only where the view has it.
     unsafe {
         send(view, sel!(setSecureTextEntry:), Bool::new(config.secure));
         send(view, sel!(setKeyboardType:), keyboard.0);
@@ -1471,6 +2019,11 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         send(view, sel!(setAutocorrectionType:), correct.0);
         send(view, sel!(setSmartQuotesType:), smart.0);
         send(view, sel!(setSmartDashesType:), smart.1);
+        send(view, sel!(setSpellCheckingType:), spelling.0);
+        let predicts: bool = msg_send![view, respondsToSelector: sel!(setInlinePredictionType:)];
+        if predicts {
+            send(view, sel!(setInlinePredictionType:), predictions.0);
+        }
         let content_type =
             content_type(config.auto_fill).map_or(std::ptr::null(), |t| t as *const NSString);
         send(view, sel!(setTextContentType:), content_type);
@@ -1535,17 +2088,141 @@ fn ios17_content_type(name: &CStr) -> Option<&'static NSString> {
     }
 }
 
-fn placeholder(config: &InputConfig, font: &objc2_ui_kit::UIFont) -> Retained<NSAttributedString> {
+fn language_attr_key() -> Retained<NSAttributedStringKey> {
+    // Toll-free bridged with CoreText's kCTLanguageAttributeName.
+    NSString::from_str("NSLanguage")
+}
+
+/// Whether every character in `attr` already carries `NSLanguage` matching
+/// `wanted` (`None` meaning absent).
+fn attributed_matches_language(
+    attr: &NSAttributedString,
+    key: &NSAttributedStringKey,
+    wanted: Option<&NSString>,
+) -> bool {
+    let len = attr.length();
+    let mut index = 0;
+    while index < len {
+        let mut effective = NSRange::new(0, 0);
+        // SAFETY: `index < len` and `effective` is a valid writable out-pointer.
+        let current = unsafe { attr.attribute_atIndex_effectiveRange(key, index, &mut effective) };
+        let matches = match (current, wanted) {
+            (None, None) => true,
+            (Some(found), Some(expected)) => found
+                .downcast_ref::<NSString>()
+                .is_some_and(|s| s == expected),
+            _ => false,
+        };
+        if !matches {
+            return false;
+        }
+        index = effective
+            .location
+            .saturating_add(effective.length)
+            .max(index + 1);
+    }
+    true
+}
+
+/// Applies `config.locale` to a single-line `UITextField`. Caller must ensure
+/// no IME marked text is active (`setDefaultTextAttributes:` updates existing
+/// text as well as subsequent typing).
+fn apply_field_locale(field: &UITextField, config: &InputConfig) {
+    let key = language_attr_key();
+    let wanted = config.locale.map(|l| NSString::from_str(l.as_str()));
+    let sel = selection(field.as_ref());
+    let defaults = NSMutableDictionary::dictionaryWithDictionary(&field.defaultTextAttributes());
+    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
+    unsafe {
+        match &wanted {
+            Some(value) => defaults.insert(&*key, &**value),
+            None => defaults.removeObjectForKey(&*key),
+        }
+        field.setDefaultTextAttributes(&defaults);
+    }
+    if let Some(typing) = field.typingAttributes() {
+        let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
+        // SAFETY: same valid key/value types as above.
+        unsafe {
+            match &wanted {
+                Some(value) => updated.insert(&*key, &**value),
+                None => updated.removeObjectForKey(&*key),
+            }
+            field.setTypingAttributes(Some(&updated));
+        }
+    }
+    if !config.secure
+        && let Some(current) = field.attributedText()
+        && current.length() > 0
+        && !attributed_matches_language(&current, &key, wanted.as_deref())
+    {
+        let mutable = NSMutableAttributedString::initWithAttributedString(
+            NSMutableAttributedString::alloc(),
+            &current,
+        );
+        let range = NSRange::new(0, mutable.length());
+        // SAFETY: `range` covers `mutable`; `NSLanguage` takes an `NSString`.
+        unsafe {
+            match &wanted {
+                Some(value) => mutable.addAttribute_value_range(&key, value, range),
+                None => mutable.removeAttribute_range(&key, range),
+            }
+        }
+        field.setAttributedText(Some(&mutable));
+    }
+    if let Some((a, b)) = sel {
+        set_selection(field.as_ref(), a, b);
+    }
+}
+
+/// Applies `locale` to a multiline `UITextView`'s typing attributes and
+/// existing `textStorage`. Caller must ensure no IME marked text is active.
+fn apply_text_view_locale(view: &UITextView, locale: Option<nsh_core::platform::Locale>) {
+    let key = language_attr_key();
+    let wanted = locale.map(|l| NSString::from_str(l.as_str()));
+    let typing = NSMutableDictionary::dictionaryWithDictionary(&view.typingAttributes());
+    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
+    unsafe {
+        match &wanted {
+            Some(value) => typing.insert(&*key, &**value),
+            None => typing.removeObjectForKey(&*key),
+        }
+        view.setTypingAttributes(&typing);
+    }
+    let storage = view.textStorage();
+    let len = storage.length();
+    if len > 0 && !attributed_matches_language(&storage, &key, wanted.as_deref()) {
+        let range = NSRange::new(0, len);
+        // SAFETY: `range` is within storage bounds; `key` is `NSLanguage`.
+        unsafe {
+            match &wanted {
+                Some(value) => storage.addAttribute_value_range(&key, value, range),
+                None => storage.removeAttribute_range(&key, range),
+            }
+        }
+    }
+}
+
+fn placeholder_attributed(
+    config: &InputConfig,
+    font: &objc2_ui_kit::UIFont,
+) -> Retained<NSAttributedString> {
     let color = config
         .placeholder_color
         .map(ui_color)
         .unwrap_or_else(UIColor::placeholderTextColor);
-    // SAFETY: immutable UIKit attribute keys with values of their documented
-    // types (UIFont, UIColor).
-    let keys: [&NSAttributedStringKey; 2] =
-        unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let values: [&objc2::runtime::AnyObject; 2] = [font.as_ref(), color.as_ref()];
-    let attributes = NSDictionary::from_slices(&keys, &values);
+    let attributes = NSMutableDictionary::<NSAttributedStringKey, AnyObject>::new();
+    // SAFETY: immutable UIKit/CoreText attribute keys with values of their
+    // documented types (UIFont, UIColor, NSString).
+    unsafe {
+        attributes.insert(NSFontAttributeName, font);
+        attributes.insert(NSForegroundColorAttributeName, &color);
+        if let Some(locale) = config.locale {
+            let key = language_attr_key();
+            let value = NSString::from_str(locale.as_str());
+            attributes.insert(&*key, &*value);
+        }
+    }
     // SAFETY: a string and a dictionary of valid attributes.
     unsafe {
         NSAttributedString::initWithString_attributes(
@@ -1559,6 +2236,50 @@ fn placeholder(config: &InputConfig, font: &objc2_ui_kit::UIFont) -> Retained<NS
 fn ui_color(color: Color) -> Retained<UIColor> {
     let (r, g, b, a) = color.to_f64();
     UIColor::colorWithRed_green_blue_alpha(r, g, b, a)
+}
+
+/// Whether an input draws no caret and no text: another view's sink for
+/// typed text and input methods (an editor's), which draws them itself.
+fn is_sink(config: &InputConfig) -> bool {
+    config.caret_hidden && config.style.color.is_transparent()
+}
+
+/// `CGRectNull`, which objc2-core-foundation leaves out.
+const NULL_RECT: CGRect = CGRect::new(
+    CGPoint::new(CGFloat::INFINITY, CGFloat::INFINITY),
+    CGSize::ZERO,
+);
+
+/// The rect a sink ([`is_sink`]) gives for its text (`firstRectForRange:`):
+/// none, as its editor draws the text elsewhere than the sink's own layout,
+/// a point wide. UIKit anchors the keyboard's autocorrection prompt to it
+/// (on iOS 26 a highlight over the word it will correct), which would show
+/// lines above the editor's caret; the keyboard's bar still offers the
+/// correction. An input method's marked text keeps its rect, by which its
+/// candidates are placed.
+fn sink_text_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
+    hides_text_rect(ivars.sink.get(), marked_text(view).is_some()).then_some(NULL_RECT)
+}
+
+/// Whether an input gives no rect for its text: a sink, unless an input
+/// method composes in it ([`sink_text_rect`]).
+fn hides_text_rect(sink: bool, composing: bool) -> bool {
+    sink && !composing
+}
+
+/// Whether `new` changes what [`traits`] gives the keyboard. UIKit reads a
+/// text view's traits when it becomes first responder: a focused input
+/// shows new ones once its keyboard is reloaded. `secure` is left out: a
+/// password shown or hidden as it is typed keeps the keyboard it is typed
+/// on.
+fn keyboard_traits_changed(old: &InputConfig, new: &InputConfig) -> bool {
+    old.keyboard != new.keyboard
+        || old.keyboard_appearance != new.keyboard_appearance
+        || old.return_key != new.return_key
+        || old.auto_capitalize != new.auto_capitalize
+        || old.auto_correct != new.auto_correct
+        || old.auto_fill != new.auto_fill
+        || is_sink(old) != is_sink(new)
 }
 
 #[cfg(test)]
@@ -1599,5 +2320,241 @@ mod tests {
     #[test]
     fn a_missing_content_type_is_none() {
         assert!(ios17_content_type(c"UITextContentTypeThatDoesNotExist").is_none());
+    }
+
+    /// A sink gives no rect for its text, so the keyboard's autocorrection
+    /// prompt is not drawn at its point-wide layout; an input method's
+    /// candidates are still placed by its marked text.
+    #[test]
+    fn a_sink_gives_no_text_rect_unless_an_input_method_composes() {
+        assert!(hides_text_rect(true, false));
+        assert!(!hides_text_rect(true, true));
+        assert!(!hides_text_rect(false, false));
+    }
+
+    /// Only an input without a caret and with transparent text is a sink:
+    /// an app's `caret={false}` input keeps its selection's tint.
+    #[test]
+    // InputConfig is non-exhaustive outside nsh-core.
+    #[allow(clippy::field_reassign_with_default)]
+    fn only_an_input_without_caret_or_text_is_a_sink() {
+        let mut c = InputConfig::default();
+        c.caret_hidden = true;
+        c.style.color = Color::TRANSPARENT;
+        assert!(is_sink(&c));
+        c.style.color = Color::BLACK;
+        assert!(!is_sink(&c));
+        c.style.color = Color::TRANSPARENT;
+        c.caret_hidden = false;
+        assert!(!is_sink(&c));
+    }
+
+    /// A focused input's keyboard is reloaded for what it shows (a
+    /// RichEditor's sink entering a code block turns its corrections and
+    /// capitals off), not for every new configuration.
+    #[test]
+    fn only_a_change_the_keyboard_shows_reloads_it() {
+        let old = InputConfig::default();
+        let changes: [fn(&mut InputConfig); 7] = [
+            |c| c.keyboard = KeyboardType::Email,
+            |c| c.keyboard_appearance = KeyboardAppearance::Dark,
+            |c| c.return_key = ReturnKeyType::Send,
+            |c| c.auto_capitalize = AutoCapitalize::None,
+            |c| c.auto_correct = !c.auto_correct,
+            |c| c.auto_fill = AutoFill::Email,
+            |c| {
+                c.caret_hidden = true;
+                c.style.color = Color::TRANSPARENT;
+            },
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut new = old.clone();
+            change(&mut new);
+            assert!(keyboard_traits_changed(&old, &new), "change {i}");
+        }
+
+        let mut new = old.clone();
+        new.placeholder = "Notes".into();
+        new.style.color = Color::BLACK;
+        new.max_length = Some(10);
+        new.secure = true;
+        assert!(!keyboard_traits_changed(&old, &new));
+    }
+
+    /// An `autoFocus` asked for while the input had no window: UIKit answers
+    /// `false` to `becomeFirstResponder` for a view without one, and that
+    /// answer used to be dropped, since configuration runs once. The ask is
+    /// kept on the input and taken when it is in a window, which the keyboard
+    /// suite cannot show: a simulator with a hardware keyboard has UIKit take
+    /// the field itself.
+    #[test]
+    fn a_focus_asked_for_without_a_window_is_kept_until_the_view_has_one() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window: UIKit never sees it. (A `UIWindow` cannot be
+        // made here, and would check for the main thread.)
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let field = Field::new(mtm);
+
+        // No window holds it: the refusal is kept rather than dropped.
+        auto_focus_now(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+
+        // Still no window: the ask survives instead of being taken and lost.
+        take_owed_focus(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    #[allow(clippy::field_reassign_with_default)]
+    fn locale_updates_apply_to_existing_text_and_defer_during_composition() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{ApproxTextEngine, MountBatch};
+        use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_ui_kit::{UIViewController, UIWindow};
+
+        struct IgnoreMounts;
+        impl MountSink for IgnoreMounts {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = Engine::start(
+            EngineConfig::new(Bundle::source(String::new())),
+            || ApproxTextEngine,
+            IgnoreMounts,
+        )
+        .unwrap();
+        let window = UIWindow::new(mtm);
+        let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(320.0, 480.0));
+        window.setFrame(bounds);
+        let controller = UIViewController::new(mtm);
+        window.setRootViewController(Some(&controller));
+        window.setHidden(false);
+        let root = controller.view().expect("root controller view");
+
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+
+        let key = language_attr_key();
+        let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+        let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+        let hk = nsh_core::platform::Locale::parse("zh-HK").unwrap();
+        let zh_ns = NSString::from_str("zh-CN");
+        let ja_ns = NSString::from_str("ja");
+        let hk_ns = NSString::from_str("zh-HK");
+
+        for multiline in [false, true] {
+            let mut input = Input::new(mtm, 900 + u32::from(multiline), &target);
+            input.container.setFrame(CGRect::new(
+                CGPoint::new(16.0, 64.0),
+                CGSize::new(260.0, 80.0),
+            ));
+            root.addSubview(&input.container);
+
+            let mut cfg = InputConfig::default();
+            cfg.multiline = multiline;
+            cfg.placeholder = "直骨".into();
+            cfg.locale = Some(zh);
+            input.configure(cfg.clone(), &target, mtm);
+            input.set_value("直骨", 0);
+
+            let check_lang = |input: &Input, expected: &NSString| match &input.editor {
+                Editor::Line(field) => {
+                    let attr = field.attributedText().expect("field attributedText");
+                    assert!(
+                        attributed_matches_language(&attr, &key, Some(expected)),
+                        "field attributedText did not carry {expected}"
+                    );
+                }
+                Editor::Area { view, .. } => {
+                    let storage = view.textStorage();
+                    assert!(
+                        attributed_matches_language(&storage, &key, Some(expected)),
+                        "textStorage did not carry {expected}"
+                    );
+                }
+            };
+            check_lang(&input, &zh_ns);
+
+            // Start a real UIKit marked-text composition through UITextInput
+            // and reconfigure with a new locale while the marked range is live.
+            assert!(
+                input.editor_view().becomeFirstResponder(),
+                "editor did not become first responder (multiline={multiline})"
+            );
+            let marked = NSString::from_str("zh");
+            // SAFETY: UITextField and UITextView conform to UITextInput on the main thread.
+            let _: () = unsafe {
+                msg_send![
+                    input.editor_view(),
+                    setMarkedText: &*marked,
+                    selectedRange: NSRange::new(marked.length(), 0)
+                ]
+            };
+            assert_eq!(
+                marked_text(input.editor_view()).as_deref(),
+                Some("zh"),
+                "UIKit did not establish markedTextRange (multiline={multiline})"
+            );
+            let sel_before = selection(input.editor_view());
+            input.compose(marked_text(input.editor_view()));
+
+            cfg.locale = Some(ja);
+            input.configure(cfg.clone(), &target, mtm);
+            assert!(
+                input.pending_locale,
+                "locale update should defer during marked text (multiline={multiline})"
+            );
+            assert_eq!(
+                marked_text(input.editor_view()).as_deref(),
+                Some("zh"),
+                "configure dropped active marked text (multiline={multiline})"
+            );
+            assert_eq!(
+                selection(input.editor_view()),
+                sel_before,
+                "configure shifted selection during marked text (multiline={multiline})"
+            );
+
+            // Unmark via UIKit and finish composition: the deferred locale must
+            // flush onto pre-existing and newly committed text.
+            // SAFETY: UITextInput::unmarkText on the main thread.
+            let _: () = unsafe { msg_send![input.editor_view(), unmarkText] };
+            assert_eq!(marked_text(input.editor_view()), None);
+            input.compose(None);
+            assert!(!input.pending_locale);
+            check_lang(&input, &ja_ns);
+
+            // Subsequent locale switch outside composition applies immediately.
+            cfg.locale = Some(hk);
+            input.configure(cfg, &target, mtm);
+            check_lang(&input, &hk_ns);
+
+            input.editor_view().resignFirstResponder();
+            input.container.removeFromSuperview();
+        }
+        window.setHidden(true);
+    }
+
+    /// The keyboard's trackpad is reported to an input that listens only
+    /// from iOS 17: before it, UIKit bounds the trackpad's point to the
+    /// input, a point wide for a sink.
+    #[test]
+    fn the_trackpad_is_reported_from_ios_17_to_an_input_that_listens() {
+        assert!(reports_trackpad(true, true));
+        assert!(!reports_trackpad(true, false));
+        assert!(!reports_trackpad(false, true));
     }
 }

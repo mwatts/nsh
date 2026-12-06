@@ -14,6 +14,36 @@ which runs natively frame by frame, how the room is shared, the resize cursor an
 The look is the app's: a handle is a band with no line, color or grip of its own, and what it draws is the app's
 indicator; the panels are the app's views.
 
+```tsx tabs
+import { mount, signal, Text } from "nsh";
+import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  const sidebar = signal(240);
+  return (
+    <ResizablePanelGroup
+      axis="horizontal"
+      handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
+      handleAccessibilityLabel="Resize the sidebar"
+    >
+      <ResizablePanel size={sidebar()} minSize={160} maxSize={480} onResize={({ size }) => sidebar.set(size)} class="p-4">
+        <Text class="text-muted-foreground">Files</Text>
+      </ResizablePanel>
+      <ResizablePanel class="p-4">
+        <Text class="text-foreground">Editor</Text>
+      </ResizablePanel>
+    </ResizablePanelGroup>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{h_resizable, resizable_panel, theme};
 use nsh_core::prelude::*;
@@ -38,31 +68,6 @@ fn workspace() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { mount, signal, Text } from "nsh";
-import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
-
-function App() {
-  const sidebar = signal(240);
-  return (
-    <ResizablePanelGroup
-      axis="horizontal"
-      handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
-      handleAccessibilityLabel="Resize the sidebar"
-    >
-      <ResizablePanel size={sidebar()} minSize={160} maxSize={480} onResize={({ size }) => sidebar.set(size)} class="p-4">
-        <Text class="text-muted-foreground">Files</Text>
-      </ResizablePanel>
-      <ResizablePanel class="p-4">
-        <Text class="text-foreground">Editor</Text>
-      </ResizablePanel>
-    </ResizablePanelGroup>
-  );
-}
-
-mount(App);
-```
-
 `ResizablePanelGroup` and `ResizablePanel` come from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in
 Rust. The panels are the group's direct children. In Rust, `h_resizable()` and `v_resizable()` make a group along each
 axis (`resizable_panel_group().axis(..)` takes the axis as a value) and `resizable_panel()` a panel, with a setter per
@@ -85,7 +90,8 @@ out (`onResize` on the group), and each panel whose size changed reports its own
 a drag moved keep the user's sizes until the app passes a new `size`; the app keeps them beyond the group's life by
 passing the reported sizes back as `size`, so a layout it restores from [storage](../modules/nsh.md#storage) opens at
 the sizes the user left. Only drags and screen readers' steps report: a window resized or a panel shown or hidden
-reports nothing.
+reports nothing on its own (if a main-axis resize interrupts an active drag, the drag ends and reports its last
+applied sizes).
 
 When the group grows or shrinks (the window is resized), the panels with a size keep it and the panels without one
 take the difference. When the group is too small for the sizes, the panels shrink, `fixed` ones (a sidebar, an

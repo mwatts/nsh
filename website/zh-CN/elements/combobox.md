@@ -14,6 +14,53 @@ demo: el-combobox
 
 组合框负责行为：值（应用的，或它自己的）、展开状态、键盘、搜索、分组、高亮的行，以及屏幕阅读器听到的内容。在 `multiple` 时，一次选择会把该条目加入或移出值，列表保持打开，所以可以一次选好多个。外观由应用决定：应用为字段、弹出层、列表、行、分组标题、输入框和底部区域设置样式，或者自己绘制行。
 
+```tsx tabs
+import { mount, signal, Text, View } from "nsh";
+import { Combobox } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+const TAGS = [
+  { value: "bug", title: "Bug" },
+  { value: "design", title: "Design" },
+  { value: "docs", title: "Docs" },
+  { value: "perf", title: "Performance" },
+  { value: "security", title: "Security" },
+];
+
+function App() {
+  const tags = signal<string[]>([]);
+  return (
+    <Combobox
+      items={TAGS}
+      multiple
+      placeholder={tags().length ? `${tags().length} tags` : "Add tags"}
+      value={tags()}
+      onChange={({ value }) => tags.set(value)}
+      accessibilityLabel="Tags"
+      offset={4}
+      popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+      backdropClass="bg-black/40"
+      class="h-9 w-48 flex-row items-center rounded-md border border-input px-3"
+      inputClass="flex-1 text-sm placeholder:text-muted-foreground"
+      itemClass="group rounded-md px-2 py-1.5 text-sm focus:bg-accent focus:text-accent-foreground"
+      triggerButton={<Text class="px-1 text-muted-foreground">⌄</Text>}
+      renderItem={(item) => (
+        <View class="flex-row justify-between">
+          <Text>{item.title}</Text>
+          <Text class="opacity-0 group-selected:opacity-100">✓</Text>
+        </View>
+      )}
+    />
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{SelectEntry, SelectItem, combobox, theme};
 use nsh_core::prelude::*;
@@ -67,48 +114,6 @@ fn tag_picker() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { mount, signal, Text, View } from "nsh";
-import { Combobox } from "nsh/base";
-
-const TAGS = [
-  { value: "bug", title: "Bug" },
-  { value: "design", title: "Design" },
-  { value: "docs", title: "Docs" },
-  { value: "perf", title: "Performance" },
-  { value: "security", title: "Security" },
-];
-
-function App() {
-  const tags = signal<string[]>([]);
-  return (
-    <Combobox
-      items={TAGS}
-      multiple
-      placeholder={tags().length ? `${tags().length} tags` : "Add tags"}
-      value={tags()}
-      onChange={({ value }) => tags.set(value)}
-      accessibilityLabel="Tags"
-      offset={4}
-      popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-      backdropClass="bg-black/40"
-      class="h-9 w-48 flex-row items-center rounded-md border border-input px-3"
-      inputClass="flex-1 text-sm placeholder:text-muted-foreground"
-      itemClass="group rounded-md px-2 py-1.5 text-sm focus:bg-accent focus:text-accent-foreground"
-      triggerButton={<Text class="px-1 text-muted-foreground">⌄</Text>}
-      renderItem={(item) => (
-        <View class="flex-row justify-between">
-          <Text>{item.title}</Text>
-          <Text class="opacity-0 group-selected:opacity-100">✓</Text>
-        </View>
-      )}
-    />
-  );
-}
-
-mount(App);
-```
-
 `Combobox` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`combobox()` 创建一个组合框，每个属性有一个设置方法（`.items(..)`、`.value(..)`、`.multiple(..)`），每个事件有一个监听方法（`.on_change(..)`）。它的条目与 `Select` 的相同：`SelectItem::new(value, title)`，可以用 `.disabled(..)` 和 `.group(..)`，分组方式也和选择框一样（见[条目](./select.md#items)）。
 
 <a id="value"></a>
@@ -130,7 +135,7 @@ mount(App);
 
 触发元素是组合框这一行（它的 `class` 和 `style`：字段的边框和填充）中的一个文本输入框，前面是应用的 `prefix`（以标签形式显示的已选条目、一个图标），后面依次是清除按钮、应用的 `triggerButton`（一个箭头）和 `suffix`。
 
-- 输入会打开列表并按标题筛选条目，忽略大小写；没有匹配时显示 `empty`。Down 和 Up 也会打开列表，按输入框或触发按钮会打开或关闭它；在触屏设备上，让输入框获得焦点的那次点按会打开它。
+- 输入会打开列表并按标题筛选条目，忽略大小写；没有匹配时显示 `empty`。Down 和 Up 也会打开列表，按触发按钮会打开或关闭它。按输入框也一样，除非其中显示着输入的搜索词：这时按压只放置光标。在触屏设备上，让输入框获得焦点的那次点按会打开它。
 - 单个值时，输入框显示已选条目的标题（没有时显示 `placeholder`）。输入框获得焦点时标题被选中，所以输入的内容会替换它。
 - 在 `multiple` 时，输入框显示搜索词；已选条目由应用显示，放在 `prefix` 中或组合框旁边。
 
@@ -174,6 +179,7 @@ mount(App);
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | 有已选条目时显示清除按钮；按下会清空值。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 保持关闭，不接受按压和键盘焦点。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 这次选择是关于什么的，供屏幕阅读器使用。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述输入框的元素（错误或帮助文字），每次聚焦时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `placement`、`align`、`offset`、`margin` | `.placement(..)` 等 | 同 `Select` | `"bottom"`、`"start"`、0、0 | 桌面平台：弹出层相对字段的位置。 |
 | `popupClass`、`popupStyle` | `.popup_class(..)`、`.popup_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 弹出层（桌面平台）或 sheet（触屏设备）。 |
 | `popupStartingClass`、`popupStartingStyle` | `.popup_starting_class(..)`、`.popup_starting_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 桌面：弹出层第一帧的外观，叠加在它自己的外观之上：它的过渡从这里开始。 |

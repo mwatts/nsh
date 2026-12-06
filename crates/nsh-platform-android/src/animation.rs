@@ -77,6 +77,12 @@ pub(crate) struct UiAnimation {
     gestures: FxHashMap<u32, Gestures>,
     /// Scroll view id -> (value node, horizontal).
     scrolls: FxHashMap<u32, (NodeId, bool)>,
+    /// Scroll view id -> the offset it last reported (points). Java applies
+    /// a batch before handing its items here (`Native.afterBatch`): a
+    /// scroll view that moves while the batch binding its scroll value is
+    /// applied (a looping carousel placed on its middle copy) reports
+    /// before the value is bound, and the value starts from this offset.
+    offsets: FxHashMap<u32, (f32, f32)>,
     /// Vertical scroll view id -> pull value node.
     pulls: FxHashMap<u32, NodeId>,
     /// Scroll view id -> its sticky cells that stick an animated value
@@ -84,6 +90,10 @@ pub(crate) struct UiAnimation {
     sticky: FxHashMap<u32, Vec<(u32, NodeId)>>,
     /// The shader views, whose animated slots are written here.
     pub(crate) shaders: crate::shader::Shaders,
+    /// Target Choreographer vsync timestamp (seconds) for the next capped-rate
+    /// `Graph::tick_frame` call, carrying fractional phase across frames; cleared
+    /// when animations or gestures mutate so new work ticks on the next frame.
+    next_tick: Option<f64>,
 }
 
 impl UiAnimation {
@@ -100,7 +110,10 @@ impl UiAnimation {
 
     pub(crate) fn apply(&mut self, item: MountItem) {
         match item {
-            MountItem::Animation(op) => self.graph.apply(op, &mut self.finished),
+            MountItem::Animation(op) => {
+                self.next_tick = None;
+                self.graph.apply(op, &mut self.finished);
+            }
             MountItem::AnimationBindings { id, bindings } => {
                 if bindings.is_empty() {
                     self.bindings.remove(&id);
@@ -127,7 +140,18 @@ impl UiAnimation {
             } => {
                 match scroll_value {
                     Some(node) => {
-                        self.scrolls.insert(id, (node, horizontal));
+                        let bound = self.scrolls.insert(id, (node, horizontal));
+                        // Newly bound: the value starts where the view is.
+                        if bound != Some((node, horizontal))
+                            && let Some(&(x, y)) = self.offsets.get(&id)
+                        {
+                            self.next_tick = None;
+                            self.graph.set(
+                                node,
+                                if horizontal { x } else { y },
+                                &mut self.finished,
+                            );
+                        }
                     }
                     None => {
                         self.scrolls.remove(&id);
@@ -161,6 +185,7 @@ impl UiAnimation {
                 self.statics.remove(&id);
                 self.gestures.remove(&id);
                 self.scrolls.remove(&id);
+                self.offsets.remove(&id);
                 self.pulls.remove(&id);
                 self.sticky.remove(&id);
             }
@@ -168,10 +193,49 @@ impl UiAnimation {
         }
     }
 
+    /// Whether the `Choreographer` frame at vsync timestamp `vsync` (seconds)
+    /// should advance the animation graph. When every running animation asks
+    /// for a capped `frameRate` (and no shader view wants a frame),
+    /// intermediate vsyncs are skipped so Java does not touch view properties
+    /// or trigger a Skia frame.
+    pub(crate) fn should_tick(&self, vsync: f64) -> bool {
+        if self.shaders.wants_frame() {
+            return true;
+        }
+        let Some(hz) = self.graph.frame_rate() else {
+            return true;
+        };
+        let Some(next) = self.next_tick else {
+            return true;
+        };
+        let period = 1.0 / f64::from(hz);
+        let slack = 0.002_f64.min(period * 0.25);
+        // Tick once the scheduled deadline arrives (within vsync slack), or if
+        // the vsync clock moves backwards past the previous period.
+        vsync >= next - slack || vsync < next - period * 2.0
+    }
+
     /// A `Choreographer` frame, the only thing that ticks it
-    /// ([`Graph::tick_frame`]).
-    pub(crate) fn tick(&mut self, now: f64) -> bool {
-        self.graph.tick_frame(now, &mut self.finished)
+    /// ([`Graph::tick_frame`]). `now` is the host epoch time used by the graph;
+    /// `vsync` is the Choreographer frame timestamp used for `frameRate` pacing.
+    pub(crate) fn tick(&mut self, now: f64, vsync: f64) -> bool {
+        let prev_rate = self.graph.frame_rate();
+        let changed = self.graph.tick_frame(now, &mut self.finished);
+        self.next_tick = self.graph.frame_rate().map(|hz| {
+            let period = 1.0 / f64::from(hz);
+            let slack = 0.002_f64.min(period * 0.25);
+            // Carry the fractional deadline across accepted vsyncs so rates that
+            // do not divide the display refresh rate (e.g. 24 Hz on 60 Hz, 60 Hz
+            // on 144 Hz) preserve their average cadence without burst catch-up.
+            let base = self
+                .next_tick
+                .filter(|&prev| {
+                    prev_rate == Some(hz) && prev <= vsync + slack && vsync - prev < period
+                })
+                .unwrap_or(vsync);
+            base + period
+        });
+        changed
     }
 
     pub(crate) fn animating(&self) -> bool {
@@ -191,14 +255,17 @@ impl UiAnimation {
         let Some(&(node, _)) = self.scrolls.get(&id) else {
             return false;
         };
+        self.next_tick = None;
         self.graph.settle(node)
     }
 
     /// A scroll view moved: feeds its scroll value.
     pub(crate) fn scrolled(&mut self, id: u32, x: f32, y: f32) -> bool {
+        self.offsets.insert(id, (x, y));
         let Some(&(node, horizontal)) = self.scrolls.get(&id) else {
             return false;
         };
+        self.next_tick = None;
         self.graph
             .set(node, if horizontal { x } else { y }, &mut self.finished);
         true
@@ -210,6 +277,7 @@ impl UiAnimation {
         let Some(&node) = self.pulls.get(&id) else {
             return false;
         };
+        self.next_tick = None;
         self.graph.set(node, distance.max(0.0), &mut self.finished);
         true
     }
@@ -236,6 +304,7 @@ impl UiAnimation {
             return;
         };
         let (x, y, start) = (g.values.pan_x, g.values.pan_y, g.start);
+        self.next_tick = None;
         if let Some(n) = x {
             self.graph.set(n, start[0] + tx, &mut self.finished);
         }
@@ -273,6 +342,7 @@ impl UiAnimation {
         let Some(g) = self.gestures.get(&id) else {
             return;
         };
+        self.next_tick = None;
         if rotation {
             if let Some(n) = g.values.rotation {
                 let v = g.start[3] + amount;
@@ -394,5 +464,162 @@ impl UiAnimation {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        MountItem,
+        animation::{AnimationOp, Driver, Easing},
+    };
+
+    use super::UiAnimation;
+
+    fn timing(node: u32, frame_rate: Option<f32>) -> MountItem {
+        MountItem::Animation(AnimationOp::Start {
+            node,
+            driver: Driver::Timing {
+                to: 1.0,
+                duration_ms: 1000.0,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate,
+            },
+            animation: node,
+        })
+    }
+
+    #[test]
+    fn throttles_capped_animations_and_preempts_for_full_rate() {
+        let mut anim = UiAnimation::default();
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.0,
+        }));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.0,
+        }));
+        anim.apply(timing(1, Some(30.0)));
+
+        // First frame always ticks immediately.
+        assert!(anim.should_tick(1.000));
+        anim.tick(1.000, 1.000);
+
+        // Intermediate 120 Hz vsyncs (8.33 ms apart) are skipped until ~33.3 ms.
+        assert!(!anim.should_tick(1.0083));
+        assert!(!anim.should_tick(1.0167));
+        assert!(!anim.should_tick(1.0250));
+        assert!(anim.should_tick(1.0333));
+        // Even if the callback is dispatched 3 ms late (now = 1.0363), pacing
+        // records the vsync timestamp (1.0333) so the next on-time vsync at
+        // 1.0667 is not skipped.
+        anim.tick(1.0363, 1.0333);
+        assert!(anim.should_tick(1.0667));
+
+        // Starting an uncapped animation immediately restores full-rate ticking.
+        anim.apply(timing(2, None));
+        assert!(anim.should_tick(1.0340));
+        anim.tick(1.0340, 1.0340);
+        assert!(anim.should_tick(1.0423));
+    }
+
+    fn scroll_config(id: u32, scroll_value: Option<u32>) -> MountItem {
+        MountItem::ScrollConfig {
+            id,
+            horizontal: true,
+            scrollbar_visible: false,
+            replaced: false,
+            scroll_value,
+            pull_value: None,
+            keyboard_dismiss: Default::default(),
+            mirrored: false,
+        }
+    }
+
+    /// Java scrolls a looping carousel to its middle copy while it applies
+    /// the batch, before `afterBatch` binds the scroll value here: the value
+    /// starts at that offset, not at 0 (pages translated out of view, #4496).
+    #[test]
+    fn a_scroll_value_bound_after_its_view_moved_starts_at_the_offset() {
+        let mut anim = UiAnimation::default();
+        assert!(!anim.scrolled(4, 2862.0, 0.0));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.0,
+        }));
+        anim.apply(scroll_config(4, Some(1)));
+        assert_eq!(anim.graph.value(1), Some(2862.0));
+        // Configured again with the same value: it is not set again.
+        assert!(anim.scrolled(4, 3000.0, 0.0));
+        anim.graph.set(1, 5.0, &mut anim.finished);
+        anim.apply(scroll_config(4, Some(1)));
+        assert_eq!(anim.graph.value(1), Some(5.0));
+        // A deleted view's offset is forgotten.
+        anim.apply(MountItem::Delete { id: 4 });
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.0,
+        }));
+        anim.apply(scroll_config(4, Some(2)));
+        assert_eq!(anim.graph.value(2), Some(0.0));
+        // A vertical view's value starts at its y offset.
+        assert!(!anim.scrolled(5, 0.0, 120.0));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 3,
+            value: 0.0,
+        }));
+        anim.apply(MountItem::ScrollConfig {
+            id: 5,
+            horizontal: false,
+            scrollbar_visible: true,
+            replaced: false,
+            scroll_value: Some(3),
+            pull_value: None,
+            keyboard_dismiss: Default::default(),
+            mirrored: false,
+        });
+        assert_eq!(anim.graph.value(3), Some(120.0));
+    }
+
+    #[test]
+    fn preserves_average_cadence_for_non_divisible_rates() {
+        for (display_hz, requested_hz, expected_min, expected_max) in [
+            (60u32, 24.0f32, 238u32, 242u32),
+            (144, 60.0, 598, 602),
+            (120, 30.0, 299, 301),
+            (60, 60.0, 599, 601),
+        ] {
+            let mut anim = UiAnimation::default();
+            anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }));
+            anim.apply(MountItem::Animation(AnimationOp::Start {
+                node: 1,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 20_000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: Some(requested_hz),
+                },
+                animation: 1,
+            }));
+            let mut ticks = 0u32;
+            let total_vsyncs = display_hz * 10;
+            for i in 0..total_vsyncs {
+                let vsync = 1.0 + f64::from(i) / f64::from(display_hz);
+                if anim.should_tick(vsync) {
+                    anim.tick(vsync, vsync);
+                    ticks += 1;
+                }
+            }
+            assert!(
+                (expected_min..=expected_max).contains(&ticks),
+                "display={display_hz} Hz requested={requested_hz} Hz produced {ticks} ticks in 10s"
+            );
+        }
     }
 }

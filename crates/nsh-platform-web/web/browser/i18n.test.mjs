@@ -58,6 +58,59 @@ test("setLocale checks its tag and tells the engine", () => {
   assert.equal(calls[0][0], 407);
 });
 
+test("addTranslations merges locales, updates keys, and notifies the engine", () => {
+  const { t, availableLocales, addTranslations, calls } = i18n();
+  addTranslations({});
+  assert.equal(calls.length, 1);
+
+  addTranslations({
+    en: { hello: "Hi", extra: "Loaded" },
+    fr: { hello: "Bonjour" },
+  });
+  assert.equal(t("hello"), "Hi");
+  assert.equal(t("extra"), "Loaded");
+  assert.equal(t("only.en"), "English");
+  assert.equal(t("greet", { name: "Ada" }), "Hello, Ada!");
+  assert.equal(t("hello", { locale: "fr" }), "Bonjour");
+  assert.equal(t("hello", { locale: "zh" }), "你好");
+  assert.deepEqual(availableLocales(), ["en", "fr", "zh", "zh-Hant"]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][0], 409);
+  assert.deepEqual(JSON.parse(calls[1][1]), {
+    en: { hello: "Hi", extra: "Loaded" },
+    fr: { hello: "Bonjour" },
+  });
+
+  for (const bad of [null, undefined, "en", 42, [], { en: null }, { en: [] }, { en: { hello: 123 } }]) {
+    assert.throws(() => addTranslations(bad), TypeError);
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("an argument whose name has a hyphen is filled", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "Hello, %{first-name}!" } });
+  assert.equal(t("greet", { "first-name": "Ada" }), "Hello, Ada!");
+});
+
+test("an argument whose name has letters outside ASCII is filled", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "Hello, %{naïve}!" } });
+  assert.equal(t("greet", { "naïve": "Ada" }), "Hello, Ada!");
+});
+
+test("a pattern without an argument stays as it was typed", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "Hello, %{name}!" } });
+  assert.equal(t("greet"), "Hello, %{name}!");
+});
+
+test("two patterns in one text are both filled", () => {
+  const { t, addTranslations } = i18n();
+  addTranslations({ en: { greet: "%{first} and %{second}" } });
+  assert.equal(t("greet", { first: "Ada", second: "Grace" }), "Ada and Grace");
+});
+
 test("the browser serves every export of nsh-js's nsh/i18n", async () => {
   const source = await readFile(new URL("../../../nsh-js/src/i18n.rs", import.meta.url), "utf8");
   const start = source.indexOf("pub(crate) const EXPORTS: &[Item] = &[");

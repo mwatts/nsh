@@ -43,13 +43,13 @@ const SCROLL_STEP: f32 = 20.0;
 
 /// Starts the apps tests open in pages of `browser` (`--browser`), else of
 /// the Chrome, Edge or Chromium found on this machine.
-pub(crate) fn starter(browser: Option<&Path>) -> anyhow::Result<StartHost> {
+pub(crate) fn starter(browser: Option<&Path>, release: bool) -> anyhow::Result<StartHost> {
     let exe = cdp::find(browser)?;
     // Built (in a checkout) or found once, before the first test.
     let runtime = crate::runtime::test_web()?;
     let host = Arc::new(crate::web::dev_host(&runtime, false)?);
     Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
-        start(&exe, &host, entry, options).map(|h| Box::new(h) as Box<dyn Host>)
+        start(&exe, &host, entry, options, release).map(|h| Box::new(h) as Box<dyn Host>)
     }))
 }
 
@@ -96,8 +96,14 @@ fn start(
     host: &(String, Vec<(String, Vec<u8>)>),
     entry: &Path,
     options: &HostOptions,
+    release: bool,
 ) -> Result<WebHost, String> {
-    let server = Arc::new(crate::test_host::serve(entry, options)?);
+    let server = Arc::new(crate::test_host::serve(
+        entry,
+        options,
+        release,
+        crate::run::Target::Web,
+    )?);
     let (page, files) =
         crate::web::with_page_host(host.clone(), entry).map_err(|e| format!("{e:#}"))?;
     server.serve_web(page, files);
@@ -351,22 +357,35 @@ impl Native for WebNative {
         let (dx, dy) = (delta.x.0, delta.y.0);
         // A precise touchpad's events, a frame apart, adding up to it.
         let n = (dx.abs().max(dy.abs()) / SCROLL_STEP).ceil().max(1.0) as u32;
-        for _ in 0..n {
-            self.call(
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseWheel",
-                    "x": at.x.0,
-                    "y": at.y.0,
-                    "deltaX": dx / n as f32,
-                    "deltaY": dy / n as f32,
-                }),
-            );
+        let wheel = json!({
+            "type": "mouseWheel",
+            "x": at.x.0,
+            "y": at.y.0,
+            "deltaX": dx / n as f32,
+            "deltaY": dy / n as f32,
+        });
+        // Each but the last goes without waiting for the page to take it:
+        // the browser answers a wheel event once the page has handled it, a
+        // frame or more later (several on a page that animates, many more
+        // when the system runs the browser at a low priority), and waiting
+        // for each made a gesture of 16 events take a second or more. The
+        // last one's answer comes once the page has them all.
+        for _ in 1..n {
+            if let Err(err) = self.page.send("Input.dispatchMouseEvent", wheel.clone()) {
+                log::warn!("{err}");
+            }
             std::thread::sleep(FRAME);
         }
+        self.call("Input.dispatchMouseEvent", wheel);
     }
 
-    fn drag(&self, from: Point<Points>, to: Point<Points>) {
+    fn drag(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("drag", options)?;
         self.mouse("mouseMoved", from, 0);
         self.mouse("mousePressed", from, 1);
         std::thread::sleep(nsh_testing::agent::LANDING);
@@ -377,6 +396,7 @@ impl Native for WebNative {
             last = at;
         }
         self.mouse("mouseReleased", last, 0);
+        Ok(())
     }
 
     fn mouse(&self) -> bool {

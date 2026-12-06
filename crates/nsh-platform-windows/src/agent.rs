@@ -8,11 +8,11 @@
 use std::{
     rc::Rc,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
@@ -51,6 +51,7 @@ fn next_frame() {
 /// The virtual keys the agent presses.
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
+const VK_ESCAPE: u16 = 0x1B;
 const VK_A: u16 = 0x41;
 
 /// The surface the agent acts on, by key (its calls must be `Send`).
@@ -61,6 +62,32 @@ pub(crate) struct WindowsNative {
     target: Arc<AtomicU64>,
     /// The UI thread the surface lives on.
     ui: UiThread,
+    /// Whether the last call that got nothing back waited [`MAIN`] in vain
+    /// (the window's thread busy) rather than finding the surface gone.
+    /// One flag for every call: an agent's steps run one at a time on its
+    /// worker thread (`nsh_testing`'s `Worker`), so the error a call builds
+    /// reads its own wait.
+    late: AtomicBool,
+    /// Whether a call waited [`MAIN`] in vain since the agent last asked
+    /// ([`Native::take_unanswered`]): calls that return no error (a view's
+    /// bounds, the viewport) are not the app's state then.
+    missed: AtomicBool,
+    /// The last primary press, which the next one may follow.
+    last_click: Mutex<Option<Click>>,
+}
+
+/// A primary press: where and when, and its place in a run of clicks.
+#[derive(Clone, Copy)]
+struct Click {
+    x: f32,
+    y: f32,
+    time: Instant,
+    count: u32,
+}
+
+/// The error of a call the window's thread did not answer in [`MAIN`].
+fn unanswered() -> String {
+    format!("the window did not answer in {} s", MAIN.as_secs())
 }
 
 impl WindowsNative {
@@ -69,6 +96,62 @@ impl WindowsNative {
             key,
             target: Arc::new(AtomicU64::new(ROOT_ID as u64)),
             ui,
+            late: AtomicBool::new(false),
+            missed: AtomicBool::new(false),
+            last_click: Mutex::new(None),
+        }
+    }
+
+    /// The click count of a primary press at `(x, y)` now, as the window
+    /// counts real presses (`window::count_clicks`): one near the last
+    /// within the system's double-click time and rectangle is its next
+    /// click, so presses in a row double and triple click.
+    fn click_count(&self, x: f32, y: f32) -> u32 {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::GetDoubleClickTime,
+            WindowsAndMessaging::{GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK},
+        };
+        // SAFETY: plain system queries.
+        let (max_ms, max_x, max_y) = unsafe {
+            (
+                GetDoubleClickTime(),
+                GetSystemMetrics(SM_CXDOUBLECLK),
+                GetSystemMetrics(SM_CYDOUBLECLK),
+            )
+        };
+        let now = Instant::now();
+        let mut last = self.last_click.lock().unwrap_or_else(|e| e.into_inner());
+        let count = match *last {
+            Some(last)
+                if now.duration_since(last.time) <= Duration::from_millis(max_ms.into())
+                    && (x - last.x).abs() <= max_x as f32 / 2.0
+                    && (y - last.y).abs() <= max_y as f32 / 2.0 =>
+            {
+                last.count + 1
+            }
+            _ => 1,
+        };
+        *last = Some(Click {
+            x,
+            y,
+            time: now,
+            count,
+        });
+        count
+    }
+
+    /// A press that starts no click (another button, a drag): the next
+    /// primary press is a first click.
+    fn forget_click(&self) {
+        *self.last_click.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Why the last call got nothing back, for its error.
+    fn gone(&self) -> String {
+        if self.late.load(Ordering::Relaxed) {
+            unanswered()
+        } else {
+            "the window is gone".to_owned()
         }
     }
 
@@ -115,18 +198,35 @@ impl WindowsNative {
         self.ui.invoke(move || {
             let _ = tx.send(Surface::by_key(key).map(|surface| f(&surface)));
         });
-        rx.recv_timeout(MAIN).ok().flatten()
+        let got = rx.recv_timeout(MAIN);
+        let late = matches!(got, Err(mpsc::RecvTimeoutError::Timeout));
+        self.late.store(late, Ordering::Relaxed);
+        if late {
+            self.missed.store(true, Ordering::Relaxed);
+        }
+        got.ok().flatten()
     }
 
     fn click(&self, at: Point<Points>, hold: Duration, button: u8) {
         let (x, y) = (at.x.0, at.y.0);
         let target = self.target.load(Ordering::Relaxed) as NodeId;
-        // A press in a window activates it, as a click does.
-        self.on_main(move |s| activate(s, target));
-        // A real pointer arrives before it presses (hover state).
+        // Quick primary presses in a row are a double or triple click; a
+        // held one (a long press) or another button starts none.
+        let clicks = if button == 0 && hold <= CLICK {
+            self.click_count(x, y)
+        } else {
+            self.forget_click();
+            1
+        };
         self.in_target(move |s| {
+            // A press in a window activates it, as a click does. In the same
+            // turn of the UI thread as the press: what the app shows for the
+            // focus it gets (a batch applied between the two) must not move
+            // the view from under the point found before.
+            activate(s, target);
+            // A real pointer arrives before it presses (hover state).
             synth::pointer(s, PointerKind::Move, x, y, 0, 0);
-            synth::pointer(s, PointerKind::Down, x, y, button, 1 << button);
+            synth::pointer_clicks(s, PointerKind::Down, x, y, button, 1 << button, clicks);
         });
         std::thread::sleep(hold);
         self.in_target(move |s| synth::pointer(s, PointerKind::Up, x, y, button, 0));
@@ -186,7 +286,7 @@ impl Native for WindowsNative {
                         dx: dx / n as f32,
                         dy: dy / n as f32,
                         precise: true,
-                        modifiers: Modifiers::default(),
+                        modifiers: synth::held_keys(),
                         time: s.clock(),
                     },
                 );
@@ -195,7 +295,14 @@ impl Native for WindowsNative {
         }
     }
 
-    fn drag(&self, from: Point<Points>, to: Point<Points>) {
+    fn drag(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("drag", options)?;
+        self.forget_click();
         let (x, y) = (from.x.0, from.y.0);
         self.in_target(move |s| {
             synth::pointer(s, PointerKind::Move, x, y, 0, 0);
@@ -212,6 +319,65 @@ impl Native for WindowsNative {
         }
         let (x, y) = (last.x.0, last.y.0);
         self.in_target(move |s| synth::pointer(s, PointerKind::Up, x, y, 0, 0));
+        Ok(())
+    }
+
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
+        self.forget_click();
+        let (x, y) = (from.x.0, from.y.0);
+        self.in_target(move |s| {
+            synth::pointer(s, PointerKind::Move, x, y, 0, 0);
+            synth::pointer(s, PointerKind::Down, x, y, 0, 1);
+        })
+        .ok_or_else(|| self.gone())?;
+        std::thread::sleep(nsh_testing::agent::LANDING);
+        for at in nsh_testing::agent::drag_path(from, to) {
+            next_frame();
+            let (x, y) = (at.x.0, at.y.0);
+            self.in_target(move |s| synth::pointer(s, PointerKind::Move, x, y, 0, 1));
+        }
+        Ok(())
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (at.x.0, at.y.0);
+        self.in_target(move |s| synth::pointer(s, PointerKind::Up, x, y, 0, 0))
+            .ok_or_else(|| self.gone())
+    }
+
+    fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
+        let (x, y) = (at.x.0, at.y.0);
+        match self.in_target(move |s| crate::file_drop::drop_uris(s, x, y, uris)) {
+            Some(true) => Ok(()),
+            Some(false) => Err("no view there listens to `onFileDrop`".into()),
+            None => Err(self.gone()),
+        }
+    }
+
+    fn hold_keys(&self, keys: &str, down: bool) -> Result<(), String> {
+        let mut m = Modifiers::default();
+        for name in keys.split('+') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                // Windows' command key is Control.
+                "mod" | "ctrl" | "control" => m.ctrl = true,
+                "alt" | "option" => m.alt = true,
+                "shift" => m.shift = true,
+                "meta" | "cmd" | "command" | "super" | "win" => m.meta = true,
+                other => {
+                    return Err(format!(
+                        "`{other}` is no modifier key: mod, shift, alt, ctrl or meta"
+                    ));
+                }
+            }
+        }
+        self.on_main(move |_| synth::hold(m, down))
+            .ok_or_else(|| self.gone())
     }
 
     fn type_text(&self, text: &str) {
@@ -236,6 +402,20 @@ impl Native for WindowsNative {
         self.in_focused(move |s| synth::press(s, vk, modifiers));
     }
 
+    fn focused(&self) -> Option<NodeId> {
+        self.in_focused(|s| crate::text_input::focused(s).map(|view| view.id()))
+            .flatten()
+    }
+
+    fn paste(&self, content: &nsh_core::PasteEvent) -> Result<(), String> {
+        // As the user's paste of `content` does, without the system's
+        // clipboard: reported, then its text inserted as `pasteBehavior`
+        // says.
+        let content = content.clone();
+        self.in_focused(move |s| crate::text_input::paste_focused(s, content))
+            .unwrap_or_else(|| Err(self.gone()))
+    }
+
     fn mouse(&self) -> bool {
         true
     }
@@ -249,18 +429,18 @@ impl Native for WindowsNative {
     fn choose_menu_item(&self, path: &[String]) -> Result<(), String> {
         let path = path.to_vec();
         self.on_main(move |s| crate::chrome::choose_open_menu(s, &path))
-            .unwrap_or_else(|| Err("the window is gone".to_owned()))
+            .unwrap_or_else(|| Err(self.gone()))
     }
 
     fn close_menu(&self) -> Result<(), String> {
         self.on_main(|s| crate::chrome::close_open_menu(s))
-            .unwrap_or_else(|| Err("the window is gone".to_owned()))
+            .unwrap_or_else(|| Err(self.gone()))
     }
 
     fn hover(&self, at: Point<Points>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
         self.in_target(move |s| synth::pointer(s, PointerKind::Move, x, y, 0, 0))
-            .ok_or_else(|| "the window is gone".to_owned())
+            .ok_or_else(|| self.gone())
     }
 
     fn press_keys(&self, keys: &str) -> Result<(), String> {
@@ -278,7 +458,7 @@ impl Native for WindowsNative {
             meta: m.cmd,
         };
         self.in_focused(move |s| synth::press(s, vk, modifiers))
-            .ok_or_else(|| "the window is gone".to_owned())
+            .ok_or_else(|| self.gone())
     }
 
     fn input_text(&self, id: NodeId) -> Option<String> {
@@ -290,19 +470,24 @@ impl Native for WindowsNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // The mouse's back button goes back from wherever the focus is
-        // ([`crate::input`]), as in browsers.
-        let middle = self.viewport();
-        let at = point(Points(middle.width.0 / 2.0), Points(middle.height.0 / 2.0));
-        self.click(at, CLICK, 3);
-        Ok(())
+        // Escape, as a user goes back (as on macOS and Linux): what the
+        // app shows over the page (a popover, a toast) hears it before
+        // the navigation does. In a focused field it only leaves it, so
+        // then once more.
+        self.in_focused(|s| {
+            if crate::text_input::focused(s).is_some() {
+                synth::press(s, VK_ESCAPE, Modifiers::default());
+            }
+            synth::press(s, VK_ESCAPE, Modifiers::default());
+        })
+        .ok_or_else(|| self.gone())
     }
 
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {
         let button = button.map(str::to_owned);
         let (x, y) = self
             .on_main(move |s| crate::system::dialog_point(s, button.as_deref()))
-            .unwrap_or_else(|| Err("the window is gone".into()))?;
+            .unwrap_or_else(|| Err(self.gone()))?;
         self.click(point(Points(x), Points(y)), CLICK, 0);
         Ok(())
     }
@@ -312,18 +497,20 @@ impl Native for WindowsNative {
     }
 
     fn screenshot(&self) -> Result<Vec<u8>, String> {
-        self.on_main(synth::screenshot)
-            .unwrap_or_else(|| Err("the window is gone".into()))
+        let target = self.target.load(Ordering::Relaxed) as NodeId;
+        self.on_main(move |s| synth::screenshot(s, target))
+            .unwrap_or_else(|| Err(self.gone()))
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
         self.on_main(move |s| synth::window_screenshot(s, window))
-            .unwrap_or_else(|| Err("the window is gone".into()))
+            .unwrap_or_else(|| Err(self.gone()))
     }
 
     fn resize(&self, width: Points, height: Points) -> Result<(), String> {
-        self.on_main(move |s| synth::resize(s, width.0, height.0))
-            .ok_or_else(|| "the window is gone".to_owned())
+        let target = self.target.load(Ordering::Relaxed) as NodeId;
+        self.on_main(move |s| synth::resize(s, target, width.0, height.0))
+            .ok_or_else(|| self.gone())
     }
 
     fn set_dark(&self, dark: bool) -> Result<(), String> {
@@ -331,13 +518,13 @@ impl Native for WindowsNative {
             crate::system::simulate_system_scheme(dark);
             crate::system::settings_changed(s);
         })
-        .ok_or_else(|| "the window is gone".to_owned())
+        .ok_or_else(|| self.gone())
     }
 
     fn target_window(&self, window: NodeId) -> Result<(), String> {
         let known = self
             .on_main(move |s| window == ROOT_ID || crate::app_window::is_window(s, window))
-            .ok_or_else(|| "the window is gone".to_owned())?;
+            .ok_or_else(|| self.gone())?;
         if !known {
             return Err(format!("no window shows node {window}"));
         }
@@ -356,7 +543,7 @@ impl Native for WindowsNative {
                 crate::app_window::state(s, window)
             }
         })
-        .ok_or_else(|| "the window is gone".to_owned())
+        .ok_or_else(|| self.gone())
     }
 
     fn press_window_close(&self, window: NodeId) -> Result<(), String> {
@@ -369,7 +556,11 @@ impl Native for WindowsNative {
             let hwnd = hwnd.ok_or_else(|| format!("no window shows node {window}"))?;
             crate::chrome::press_close_button(hwnd)
         })
-        .unwrap_or_else(|| Err("the window is gone".to_owned()))
+        .unwrap_or_else(|| Err(self.gone()))
+    }
+
+    fn take_unanswered(&self) -> Option<String> {
+        self.missed.swap(false, Ordering::Relaxed).then(unanswered)
     }
 
     fn quit(&self) {

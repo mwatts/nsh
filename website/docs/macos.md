@@ -1,6 +1,6 @@
 ---
 title: macOS
-description: Run Rust and TSX NSH apps on macOS in AppKit windows, package them as .app bundles, embed them in a Mac app with AppView, and what differs on macOS.
+description: Run TSX and Rust NSH apps on macOS in AppKit windows, package them as .app bundles, embed them in a Mac app with AppView, and what differs on macOS.
 order: 13
 group: platforms
 ---
@@ -66,6 +66,25 @@ the steps click, type and scroll with the system's input at the views their sele
 keyboard stays with the app you type in (`--foreground` lets them become the active app), and clicks reach the app's
 views as they do in the active window, under a hidden title bar too.
 
+### Signing the development host
+
+`nsh run` signs the macOS host ad hoc, as the Rust toolchain leaves it. macOS ties an app's keychain items to its
+signature, and an ad hoc signature changes with every build: after the app's Rust code is rebuilt, macOS asks for the
+keychain password before the app can read an item it saved earlier. Pass your signing identity, the one
+[`nsh package --sign`](./packaging.md#macos) takes, to sign the host with it:
+
+```sh
+security find-identity -v -p codesigning           # the identities on this Mac
+nsh run --sign "Apple Development: Jane Doe (ABCDE12345)"
+```
+
+The host is then signed under the app's id with your certificate, a signature that stays the same from one build to the
+next, so the app keeps access to its keychain items across rebuilds. A package signed with the same identity carries the
+same signature requirement. `nsh run` signs a copy of the host in the app's `.nsh/` directory, again only when the host
+was rebuilt or the identity changed. The first time `codesign` uses the identity's private key, macOS may ask whether
+to allow it; choose **Always Allow** so later rebuilds sign without asking. The host is signed without Hardened Runtime,
+so debuggers can attach to it; `nsh package --sign` adds Hardened Runtime and a secure timestamp for distribution.
+
 ### Performance monitor
 
 `--fps` (`AppOptions { fps: true, .. }` in a Rust app's `run_app`, `AppView::set_fps_monitor(true)` when embedding,
@@ -81,7 +100,7 @@ the panel however the app is opened. Add this key through `nsh.json`'s `macos.in
 | `FPS` | Frames shown over the last second: display refreshes in which the app changed (an idle app reads low; that is not slowness). `max` is what the main thread could keep up with, then the display's rate (120 Hz on ProMotion screens). |
 | `TICK` | The gaps between display refreshes as they arrived (mean, p95) and `gap`, the p95 gap between shown frames: one refresh (8.3 ms at 120 Hz) when nothing is late. |
 | `MAIN` | Main-thread time per frame (applying the engine's changes, drawing text and canvases, animations, input), its 95th percentile, and `drop`: the share of frames that took longer than one refresh. |
-| `JS` / `CORE` | Per commit: your code (handlers, timers, list rows) and NSH's core (layout, text, diffing); commits per second, native view changes per commit. |
+| `JS` / `CORE` | Per commit, over the commits of the last 5 seconds: your code (handlers, timers, list rows) and NSH's core (layout, text, diffing); commits per second, native view changes per commit. |
 | `HOP` | How long changes wait between the engine thread and the main thread; how busy the engine thread is. |
 | `CPU` / `GPU` / `MEM` | The process: CPU (100% is one core), its GPU share, its memory footprint (Activity Monitor's figure). |
 
@@ -112,14 +131,25 @@ Writes an app bundle:
 .nsh/out/<Name>.app/Contents/
   Info.plist
   MacOS/<Name>               the executable: a Rust app's own runner, built with its crate; nsh's release runner for TSX
+  PlugIns/<Ext>.appex        prebuilt app extensions listed in nsh.json `macos.extensions`, when set
   Resources/nsh/bundle.nshc  a TSX app, compiled
   Resources/nsh/assets/…     the assets it imports (a Rust crate's `assets!()` too)
   Resources/nsh/app.json     the window title, the app's appearance, its activation policy and nsh.json's window options
   Resources/AppIcon.icns     the icon, when nsh.json names one (converted with sips)
 ```
 
-The `.app` is signed ad hoc, so it runs on the Mac that built it. To distribute it, sign it with a Developer ID and
-notarize it. `--run` opens the app after packaging it.
+Without `--sign`, the `.app` is signed ad hoc so it runs on the Mac that built it. Pass `--sign <identity>` (for
+example `"Developer ID Application: …"`) to sign any nested extensions and the app with Hardened Runtime and a secure
+timestamp (`codesign --options runtime --timestamp`), ready to notarize and distribute; NSH verifies the signed bundle
+with `codesign --verify --deep --strict`. `--run` opens the app after packaging it. See
+[Packaging: macOS](./packaging.md#macos).
+
+A TSX app's executable has only the parts of `nsh/base` the app imports. On Apple silicon, `nsh package` links nsh's
+release runner again from its prebuilt objects (`runtime/macos/nsh-macos-app.link/`) and leaves out the other parts.
+This needs neither Rust nor Xcode: the linker is the `macos-linker` [component](./installation.md#components), which
+the first package downloads, and the system libraries are linked against stubs in the same folder. If the link fails,
+the app gets the prebuilt runner, with every part. Universal and Intel (`--arch x86_64`) packages always get the
+prebuilt runner.
 
 The app logs its warnings, its errors and its `console.log` and `console.info` lines to the unified log, with its id
 as the subsystem: Console shows them, and so does `log stream --predicate 'subsystem == "com.example.notes"'`. Its
@@ -165,7 +195,7 @@ tooltip) and opens its window from there:
 
 ```tsx
 import { mount } from "nsh";
-import { currentWindow, Tray } from "nsh/desktop";
+import { currentWindow, Tray, Window } from "nsh/desktop";
 import icon from "./tray.svg";
 
 function App() {
@@ -177,7 +207,11 @@ function App() {
   return <Inbox />;
 }
 
-mount(App);
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
 ```
 
 A menu bar app often offers to open at login: when the user turns that on, `Application.setLaunchAtLogin(true)` registers the app
@@ -228,8 +262,9 @@ view.load(Bundle::source(code).into());
 (`AssetBase::Directory` or `AssetBase::Http`). Bytecode bundles (`bundle.nshc`) load with
 `unsafe { Bundle::bytecode(bytes) }`: bytecode is trusted input, so only load it from your own app's files.
 For an app that is only an NSH app, `run_app(source, options)` (`AppSource::Rust(root)` or `AppSource::Bundle(bundle)`) opens one `AppView` in a window with a standard menu
-(About, Hide, Quit, Edit, Minimize, Zoom, Enter Full Screen, Close), which the app can replace with
-`Menu.setApplicationMenu` ([`nsh/desktop`](../modules/nsh-desktop.md)), and runs until the window closes.
+(About, Hide, Quit, Edit, Minimize, Zoom, Enter Full Screen, Close). The app adds its own menus with
+`Menu.setApplicationMenu` ([`nsh/desktop`](../modules/nsh-desktop.md)), which keeps these standard menus
+around them, and runs until the window closes.
 By default, closing the window or choosing Quit stops the engine and returns from `run_app`;
 the caller can then finish cleanup or restart its executable.
 
@@ -272,6 +307,10 @@ never launches at login; the runner of the apps `nsh package` builds sets it.
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
+The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
+window's edges, each in a borderless panel of its own over it, as the system's menus show. The panels are child windows
+of your window and move with it.
+
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
@@ -286,20 +325,42 @@ Native components are registered with `AppView::register_component`; see
 engine serves: NSH's (`nsh_base::registry()`) and your crates' (`my_app::registry()`, which `#[native_module]`
 makes), so the TSX a view loads imports your Rust components and modules too.
 
+## Presenting from Rust
+
+Rust code that shows system UI (a share menu, a popover, a sheet) shows it from the surface whose code asked. In a
+main-thread task (`run_on_main_thread`), `nsh_platform_macos::presenting_view(mtm)` is the view to show it from when
+no element anchors it: the content of the surface's visible window the user is in, or the surface's own view when it
+is embedded; `None` when the surface shows in no visible window. `native_view(mtm, node)` is the `NSView` of an
+element of that surface (the node of its `ref`, a `NodeRef` argument of a module function; `ROOT_ID` for the
+surface's root view), in whatever window of the surface it is: the view a menu that belongs to the element opens
+from. NSH's views are flipped. Take both while the task runs. They are for anchoring and presenting system UI only: a module never changes, re-parents, restyles or removes a view NSH owns.
+
+## Notifications from other code
+
+Remote notifications, and those other native code schedules, never reach `Notifications`' `press`: they go to the
+handler Rust code sets with `nsh_platform_apple::notifications::set_foreign_handler`, as on
+[iOS](./ios.md#notifications-from-other-code). The handler decides how they show while the app is in front and hears
+their presses. An embedded app gets them only when the embedding app hands it the notifications
+(`AppOptions::notifications`) and has no notification center delegate of its own.
+
 ## What differs on macOS
 
 The environment is a desktop's: the safe area and the keyboard height are 0, `idiom()` is the desktop
 (`platform.idiom` is `"desktop"`), `os_version()` (`platform.version`) is the macOS version, and dark mode follows the system's appearance live. See
 [Device and environment](./device-and-environment.md).
 
-Input is a desktop's: the mouse, the trackpad (scrolling with momentum, pinch and rotation) and the keyboard.
+Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
+During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the
+closed hand while the button is held. When the drag ends and that view is removed, the cursor refreshes
+for what is underneath.
 Trackpad tap-to-click briefly shows the app’s `active:` feedback even when the press and release arrive together; press callbacks run at release. Reduced motion keeps immediate visual release.
 A zoomable scroll view zooms with a trackpad pinch or Control + wheel around the pointer, and scrolls both ways while
 zoomed.
 Selectable text is selected by dragging, double- and triple-clicking, and copied with Cmd+C. Escape, Option+Left,
-Cmd+[ and the mouse's back button close the newest dialog or go back in a stack (Escape in a focused field or web page
-only leaves it; a page gets these keys first, and keeps those it uses); a `Dialog` is a layer over the whole window
-that shows the app's popup and backdrop. Pages show their `header` at the top. A click anywhere in an `Input`, its padding too, puts the caret at the nearest
+Cmd+[ and the mouse's back button close the newest dialog or go back in a stack (in a focused field or web page, an
+unused Escape leaves it unless the window enables `closeOnEscape`, in which case it still goes back or closes the
+window; a page gets these keys first, and keeps those it uses); a `Dialog` is a layer over the whole window that shows
+the app's popup and backdrop. Pages show their `header` at the top. A click anywhere in an `Input`, its padding too, puts the caret at the nearest
 point. `AlertDialog` shows an `NSAlert`: a sheet of the window the user is in, and, while that window is out of sight
 (a tray app's hidden main window, the app hidden, the window minimized or off every screen), an alert of its own in
 front of every window, which takes the app's input until it is answered while the app goes on running. Up to two alert
@@ -323,10 +384,11 @@ press action and their row role, and labels and text children remain available t
 | Return, keypad Enter, Space | Activate a focused view with `onPress` once on key-down; auto-repeat is consumed |
 | Shift+Return, Option+Return, Ctrl+Return | A new line in a multiline input whose return submits |
 | Tab, Shift+Tab (Ctrl too) | The next / previous field or pressable view in screen order, within the newest dialog; Option+Tab types a tab in a multiline input |
-| Escape | Leaves the focused field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Cancels an active composition; else in a focused field, goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
 | Option+Left, Cmd+[, mouse back button | Go back (not while a field has the focus: there Option+Left moves the caret) |
 | Option / Cmd + arrows, with Shift; Option+Delete, Cmd+Delete; Ctrl+A / E / K | Move, select and delete by word and line in a field, as in every Mac app |
 | Cmd+Z, Shift+Cmd+Z, Cmd+X / C / V / A | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Cmd+A / Cmd+C select and copy selectable text |
+| Shift + arrows, with Option or Cmd; Shift+Home / End | Extend the selection of the selectable view last pressed: by a character or a line, by a word or a paragraph (Option), to the line's or the view's ends (Cmd, Home / End); the scroll views around it follow |
 | Arrows; Page Up / Down, Space, Shift+Space, Option+Up / Down; Home / End, Cmd+Up / Down | Scroll the scroll view around the focused view or under the mouse by a line, a page, to the start / end (not while a field has the focus) |
 | Cmd+W, Cmd+M, Ctrl+Cmd+F, Cmd+H, Option+Cmd+H, Cmd+Q | Close, minimize, full screen, hide, hide others, quit (`nsh package` and `nsh run` apps' menus) |
 | Cmd+R | Reloads the latest build (`nsh run`) |
@@ -340,7 +402,8 @@ Shortcuts resume once the composition ends.
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Cmd+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports
-what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`.
+what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; it is observational and does not
+prevent `closeOnEscape` dismissal (bind `Escape` via [`keymap`](../modules/nsh.md#keymap) to intercept it first).
 
 Not supported, or different:
 
@@ -351,16 +414,16 @@ Not supported, or different:
   compositor effects: the test agent's composited screenshots show them, but its in-process fallback cannot.
   A `behindWindow` material shows the desktop only through a see-through window, requested by window attributes
   or a custom host's `AppOptions::transparent`; the view's blending never enables transparency itself.
-- **Inputs**: content types and autofill, keyboard types, autocapitalization, letter spacing; input accessory views
-  are never shown (there is no software keyboard) and `keyboardShouldPersistTaps` is ignored.
+- **Inputs**: content types and autofill, keyboard types, autocapitalization; input accessory views are never shown
+  (there is no software keyboard) and `keyboardShouldPersistTaps` is ignored.
 - **`WebView`'s `scrollable={false}`** keeps the mouse wheel and the trackpad from scrolling the page: they scroll
   the app's scroll views around it, as on iOS. The page still scrolls with its keyboard (Space, the arrows) and its own
   scripts, and trackpad swipes between its pages (`allowsBackForwardNavigationGestures`) stop as well.
-- **Accessibility**: custom `accessibilityActions`.
 - **The status bar** and **haptics** (no desktop equivalent).
 
 ## See also
 
+- [Sign, notarize and distribute](./packaging.md#sign-notarize-and-distribute)
 - [CLI](./cli.md): `nsh run --target macos`, `nsh package --target macos`
 - [Packaging](./packaging.md)
 - [Platform-specific code](./platform-specific.md)

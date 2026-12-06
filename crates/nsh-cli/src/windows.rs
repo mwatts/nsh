@@ -49,7 +49,38 @@ pub(crate) fn package(
     id: &str,
     built: &crate::build::Built,
 ) -> anyhow::Result<()> {
-    let runner = runtime::file(Platform::Windows, true)?;
+    let mut runner = runtime::file(Platform::Windows, true)?;
+    // A prebuilt runner with a link kit is linked again with only the
+    // parts the app imports; a failure leaves the prebuilt one, with all.
+    if crate::rust_app::current().is_none()
+        && let Some(uses) = built.native_use.as_ref()
+        && let Some(kit) = crate::runner_link::kit_for(&runner)
+    {
+        let gates =
+            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Windows, &kit) {
+            ui::warn(format!("could not add the runner's linker: {e:#}"));
+        }
+        fs::create_dir_all(options.out)?;
+        let linked = options.out.join("nsh-windows-app.linked.exe");
+        let step = ui::Step::start("linking the runner with the parts the app imports");
+        match crate::runner_link::link(crate::runner_link::Os::Windows, &kit, &gates, &linked) {
+            Ok(left_out) => {
+                step.done(format!(
+                    "linked the runner without {} parts",
+                    left_out.len()
+                ));
+                ui::debug(format!("left out: {}", left_out.join(", ")));
+                runner = linked;
+            }
+            Err(e) => {
+                step.done("kept the prebuilt runner");
+                ui::warn(format!(
+                    "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+                ));
+            }
+        }
+    }
     // A runner built for another system would package fine and then not
     // start on Windows ("not a valid application").
     let mut magic = [0; 2];
@@ -67,6 +98,9 @@ pub(crate) fn package(
     fs::create_dir_all(&resources)?;
     let exe = dir.join(format!("{}.exe", file_stem(name)));
     fs::copy(&runner, &exe).with_context(|| format!("copy {}", runner.display()))?;
+    if runner.starts_with(options.out) {
+        let _ = fs::remove_file(&runner);
+    }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
@@ -74,7 +108,7 @@ pub(crate) fn package(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    for asset in &built.assets {
+    for asset in built.assets_for(options.target.asset_target()) {
         let dest = resources.join("assets").join(&asset.path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -99,6 +133,26 @@ pub(crate) fn package(
         ui::path(&archive)
     ));
     installer(options.out, name, id, version, &dir, &exe)?;
+    if options.format == crate::android::Format::Msix {
+        let msix = options.out.join(format!("{name}.msix"));
+        let step = ui::Step::start(format!("packaging {}", ui::path(&msix)));
+        let executable = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let identity =
+            crate::msix::Identity::new(config, name, id, executable, crate::msix::arch(&exe)?)?;
+        crate::msix::write(
+            &dir,
+            &identity,
+            config.icon(crate::package::PackageTarget::Windows),
+            &msix,
+            options.sign.map(Path::new),
+        )?;
+        step.done(format!(
+            "packaged {} ({} {})",
+            ui::path(&msix),
+            identity.name,
+            identity.version
+        ));
+    }
     if options.run {
         Command::new(&exe)
             .current_dir(&dir)
@@ -125,7 +179,8 @@ pub(crate) fn package(
 /// (`%APPDATA%`, `%LOCALAPPDATA%\<id>`), which the uninstaller leaves too.
 /// The uninstaller removes the app's login item (`Application.setLoginItem`:
 /// the value of the user's `Run` key named by the app's id) when it starts
-/// this installation's executable.
+/// this installation's executable, and the app's notification registration
+/// (its AppUserModelID and toast activator keys).
 fn installer(
     out: &Path,
     name: &str,
@@ -340,6 +395,22 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str("procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);\n");
     s.push_str("var\n  Command, Exe: String;\nbegin\n");
     s.push_str("  if CurUninstallStep <> usUninstall then\n    Exit;\n");
+    // The notification registration goes too (`nsh-platform-windows`'
+    // `notifications.rs` writes it, `--nsh-unregister` removes the same
+    // keys): otherwise Settings keeps listing the app and pressing an old
+    // toast starts the removed executable.
+    {
+        use nsh_core::notifications::windows_registry;
+        for key in [
+            windows_registry::app_key(app.id),
+            windows_registry::class_registry_key(app.id),
+        ] {
+            s.push_str(&format!(
+                "  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, '{}');\n",
+                pascal(&key)
+            ));
+        }
+    }
     s.push_str(&format!(
         "  if not RegQueryStringValue(HKEY_CURRENT_USER, '{run}', '{id}', Command) then\n    Exit;\n"
     ));
@@ -417,20 +488,16 @@ struct IconImage {
 /// The images of the app's icon, from its PNG: DIBs in [`ICON_SIZES`],
 /// which every version of Windows reads, and a 256-pixel PNG.
 fn icon_images(icon: &Path) -> anyhow::Result<Vec<IconImage>> {
-    use image::imageops::FilterType;
-
     let source = image::open(icon).with_context(|| format!("read {}", icon.display()))?;
     let mut images = Vec::with_capacity(ICON_SIZES.len() + 1);
     for size in ICON_SIZES {
-        let rgba = source
-            .resize_exact(size, size, FilterType::Lanczos3)
-            .into_rgba8();
+        let rgba = crate::icon_resize::resize_exact(&source, size, size);
         images.push(IconImage {
             size,
             data: dib(&rgba),
         });
     }
-    let large = source.resize_exact(256, 256, FilterType::Lanczos3);
+    let large = crate::icon_resize::resize_exact(&source, 256, 256);
     let mut png = Vec::new();
     large
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -662,6 +729,32 @@ mod tests {
         assert!(script.contains(r#"Type: filesandordirs; Name: "{app}\nsh""#));
         assert!(script.contains("{cm:LaunchProgram,Hopper %7bLab%7d}"));
         assert!(!script.contains("SetupIconFile"));
+    }
+
+    #[test]
+    fn uninstalling_removes_the_notification_registration() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.o'hare",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-setup",
+            icon: None,
+        });
+        let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
+        let class = nsh_core::notifications::windows_registry::class_key("com.example.o'hare");
+        for key in [
+            r"Software\Classes\AppUserModelId\com.example.o''hare".to_owned(),
+            format!(r"Software\Classes\CLSID\{class}"),
+        ] {
+            assert!(
+                code.contains(&format!(
+                    "  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, '{key}');\n"
+                )),
+                "{key}\n{script}"
+            );
+        }
     }
 
     #[test]

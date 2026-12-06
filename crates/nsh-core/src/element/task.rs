@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 use tokio::runtime::Handle;
 
 use crate::{
-    Command, Dialog, NodeId, ROOT_ID, StatusBarSetting,
+    AlertDialogRequest, Command, NodeId, ROOT_ID, StatusBarSetting,
     geometry::{DevicePixels, Size},
     time::Instant,
 };
@@ -65,13 +65,22 @@ pub(crate) enum Action {
     Command(NodeId, Command),
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
-    /// ([`super::ElementRef::focus_back`]).
+    /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after
+    /// `to` in the Tab order (`Some(true)`) or before it (`Some(false)`)
+    /// instead ([`super::ElementRef::focus_past`]).
     FocusBack {
         to: NodeId,
         from: Option<NodeId>,
+        past: Option<bool>,
+    },
+    /// A popup that gives the keyboard focus back to node `to` opens: the
+    /// core notes the focus and the input it opens with
+    /// ([`super::ElementRef::focus_back_origin`]).
+    FocusOrigin {
+        to: NodeId,
     },
     /// A dialog; its answer resolves the slot.
-    Dialog(Dialog, Rc<RefCell<Output<DialogReply>>>),
+    Dialog(AlertDialogRequest, Rc<RefCell<Output<DialogReply>>>),
     /// Close the dialog whose answer resolves the slot, answering it as
     /// dismissed ([`DialogCloser::close`]).
     CloseDialog(Rc<RefCell<Output<DialogReply>>>),
@@ -110,7 +119,7 @@ pub(crate) enum Action {
     HostCall {
         name: String,
         args: crate::JsonValue,
-        answer: AnswerSlot<Result<crate::JsonValue, super::JsError>>,
+        answer: AnswerSlot<Result<crate::JsonValue, crate::host_channel::HostError>>,
     },
     /// Hands data to function `name` of the embedding app, with no answer
     /// (`nsh/host`'s `post`).
@@ -125,29 +134,21 @@ pub(crate) enum Action {
     /// [`crate::open_url::check_url`]); whether it opened resolves the
     /// slot.
     OpenUrl(String, AnswerSlot<bool>),
+    /// Opens the app's own page in the system's settings
+    /// ([`crate::mobile::open_app_settings`]); whether it opened, or why it
+    /// could not, resolves the slot.
+    OpenAppSettings(AnswerSlot<Result<bool, crate::mobile::AppSettingsError>>),
+    /// Whether the platform opens the app's page in the system's settings
+    /// resolves the slot.
+    AppSettingsAvailable(AnswerSlot<bool>),
+    /// Puts something on the system clipboard
+    /// ([`crate::Command::SetClipboard`] or
+    /// [`crate::Command::SetClipboardItem`]); the platform's result
+    /// resolves the slot.
+    WriteClipboard(crate::Command, AnswerSlot<ClipboardWrite>),
     /// Lets the user pick a color on the screen; the color (none when
     /// cancelled or not supported) resolves the slot.
     PickScreenColor(AnswerSlot<Option<crate::Hsla>>),
-    /// Shows the system's share sheet ([`crate::share`]); how it ended, or
-    /// why it could not share, resolves the slot.
-    Share(
-        crate::share::ShareRequest,
-        AnswerSlot<Result<crate::share::ShareOutcome, crate::share::ShareError>>,
-    ),
-    /// Whether the platform shows a share sheet and the app's capabilities
-    /// grant `share`.
-    ShareAvailable(AnswerSlot<bool>),
-    /// Opens a web sign-in session ([`crate::auth_session`]); how it ended,
-    /// or why it could not run, resolves the slot.
-    AuthSession(
-        crate::auth_session::AuthSessionRequest,
-        AnswerSlot<
-            Result<crate::auth_session::AuthSessionOutcome, crate::auth_session::AuthSessionError>,
-        >,
-    ),
-    /// Closes the app's waiting web sign-in session, answering it as
-    /// cancelled ([`crate::element::close_auth_session`]).
-    CloseAuthSession,
     /// Renders a drawing offscreen into an image
     /// ([`crate::canvas::render`]); the image's bytes, or why not, resolve
     /// the slot.
@@ -155,8 +156,6 @@ pub(crate) enum Action {
         Box<crate::canvas::render::RenderRequest>,
         AnswerSlot<Result<Vec<u8>, super::JsError>>,
     ),
-    /// A speech recognition session's request ([`crate::speech`]).
-    Speech(SpeechAction),
     /// A notification's request ([`crate::notifications`]).
     Notification(NotificationAction),
     /// Reads whether the app launches at login (`None`) or turns it on
@@ -166,9 +165,20 @@ pub(crate) enum Action {
         Option<bool>,
         AnswerSlot<Result<bool, crate::desktop::LaunchAtLoginError>>,
     ),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges ([`crate::element::set_snap_to_window_margin`]).
+    SnapToWindowMargin(crate::geometry::Points),
+    /// Chooses the application menu's item `id`, as the platform reports
+    /// a choice of its menu bar ([`super::desktop::choose_application_menu_item`]).
+    ChooseMenuItem(u32),
     /// The next link the system hands the app ([`crate::url_scheme`])
-    /// resolves the slot, those that came before first.
-    NextUrlSchemeOpen(AnswerSlot<String>),
+    /// resolves the slot, those that came before first; every slot waiting
+    /// then gets it. The task that asks, if any, is the listener: one that
+    /// asked before gets first the links that came since its last one.
+    NextUrlSchemeOpen(Option<u64>, AnswerSlot<String>),
+    /// The next link of the scheme (lowered) that comes while the slot
+    /// waits resolves it, and no other listener gets that link.
+    NextUrlSchemeOpenFor(String, AnswerSlot<String>),
     /// The next files the system opens the app with
     /// ([`crate::file_type`]) resolve the slot, all that came before at
     /// once.
@@ -231,6 +241,9 @@ pub(crate) enum Action {
     /// A hint overlay's delay is over with the pointer on its anchor: it
     /// shows.
     Hint(NodeId),
+    /// A shared element's move has settled: the views it lifted above
+    /// their siblings go back.
+    SharedSettled(NodeId),
     /// The start of the next display frame resolves the slot.
     Frame(AnswerSlot<Instant>),
     /// Sets the app's appearance.
@@ -239,6 +252,11 @@ pub(crate) enum Action {
     Tokens(super::Tokens),
     /// Sets the app's translations ([`crate::i18n`]).
     Translations(crate::i18n::Translations),
+    /// Merges translations into the app's dictionary ([`crate::i18n`]).
+    AddTranslations(std::collections::HashMap<String, std::collections::HashMap<String, String>>),
+    /// The surface's translations changed in place from the given previous
+    /// dictionary: re-localize menus if the selected language changed.
+    TranslationsChanged(crate::i18n::Translations),
     /// Shows the app in a language whatever the user's (`None`: the
     /// user's again).
     Locale(Option<crate::platform::Locale>),
@@ -285,24 +303,6 @@ pub(crate) enum Action {
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
     HoverAt(NodeId, Option<crate::MouseEvent>),
-}
-
-/// What a speech recognition session asks of the core
-/// ([`Action::Speech`]).
-pub(crate) enum SpeechAction {
-    /// Starts session `id`, reporting to `sink`; the session running is
-    /// aborted first.
-    Start {
-        id: u32,
-        request: crate::speech::SpeechRequest,
-        sink: crate::speech::SpeechSink,
-    },
-    /// Stops session `id`: it finishes what it heard, then ends.
-    Stop(u32),
-    /// Ends session `id` at once, without an error.
-    Abort(u32),
-    /// Whether speech can be recognized; the answer resolves the slot.
-    Available(AnswerSlot<bool>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).
@@ -418,6 +418,23 @@ pub struct ClipboardItem {
     pub html: Option<String>,
 }
 
+/// What became of a clipboard write (`set_clipboard`,
+/// `set_clipboard_item`; TS: what `Clipboard.writeText` and
+/// `Clipboard.write` resolve to). The clipboard is never read back to
+/// find out: a platform that cannot tell answers [`Self::Requested`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+pub enum ClipboardWrite {
+    /// The system clipboard took it (Windows, macOS, the web).
+    Written,
+    /// The system clipboard refused it (held by another app, no clipboard,
+    /// the browser declined, the clipboard capability not granted).
+    Failed,
+    /// Handed to the system, which does not say whether it took it (iOS,
+    /// Android, Linux, a GPUI host, a terminal).
+    #[default]
+    Requested,
+}
+
 /// An image read from the system clipboard (`Clipboard.readImage`).
 #[derive(Debug, Clone, Default, PartialEq, super::JsObject)]
 pub struct ClipboardImage {
@@ -506,6 +523,8 @@ struct Inner {
 pub(crate) struct Executor {
     inner: RefCell<Inner>,
     ready: Arc<Ready>,
+    /// The task being polled.
+    current: std::cell::Cell<Option<u64>>,
     /// The runtime tasks are polled in the context of.
     runtime: RefCell<Option<Handle>>,
     /// Native animation nodes and animations made so far (their ids are
@@ -516,12 +535,26 @@ pub(crate) struct Executor {
     derived: RefCell<super::animated::Derived>,
     /// The components' listeners of the back button.
     pub(crate) back: Rc<RefCell<super::back::BackListeners>>,
+    /// The components' listeners of the back gesture's steps.
+    pub(crate) back_progress: Rc<RefCell<super::back::BackProgressListeners>>,
+    /// The components' listeners of the host's events
+    /// ([`super::on_host_event`]).
+    pub(crate) host_events: Rc<RefCell<super::host_events::HostListeners>>,
     /// What runs as the app quits ([`super::desktop::on_app_quit`]).
     pub(crate) quit: Rc<RefCell<super::quit::QuitListeners>>,
     /// The quit listeners' work still running ([`crate::Core::start_quit`]).
     pub(crate) quitting: Rc<std::cell::Cell<usize>>,
+    /// The JS calls of an `async fn` into Rust still running (a native
+    /// module's or a class's): what they wait on answers from elsewhere.
+    pub(crate) calls: Rc<std::cell::Cell<usize>>,
     /// What hears the user ask to quit ([`super::desktop::on_quit_request`]).
     pub(crate) quit_requests: Rc<RefCell<super::quit::QuitRequestListeners>>,
+    /// What hears the OS ask the app to show itself
+    /// ([`super::desktop::on_reopen`]).
+    pub(crate) reopens: Rc<RefCell<super::quit::ReopenListeners>>,
+    /// What hears the app's last window close
+    /// ([`super::desktop::on_last_window_closed`]).
+    pub(crate) last_window_closed: Rc<RefCell<super::quit::LastWindowClosedListeners>>,
     /// The views' keyboard shortcuts.
     pub(crate) keys: Rc<RefCell<super::keys::ViewKeys>>,
     /// The views' menus' handlers.
@@ -532,9 +565,14 @@ pub(crate) struct Executor {
     /// they come due, and the engine's loop wakes for the soonest, as it does
     /// for JS's timers.
     timers: Arc<Timers>,
+    /// Slots delivered at the last display frame, in request order.
+    last_frame: RefCell<VecDeque<AnswerSlot<Instant>>>,
     /// What waits for the app to answer the events emitted before it
     /// ([`super::after_answer`]).
     answers: RefCell<Answers>,
+    /// What waits for the views of the commit being made
+    /// ([`super::after_render`]).
+    rendered: RefCell<Vec<AfterAnswer>>,
     /// The engine's sounds ([`super::audio`]).
     pub(crate) sounds: RefCell<super::audio::Sounds>,
 }
@@ -549,7 +587,8 @@ struct Answers {
     due: Vec<AfterAnswer>,
 }
 
-/// A closure of [`super::after_answer`] and the owner it runs under.
+/// A closure of [`super::after_answer`] or [`super::after_render`] and the
+/// owner it runs under.
 pub(crate) struct AfterAnswer {
     pub(crate) owner: super::Owner,
     pub(crate) f: Box<dyn FnOnce()>,
@@ -616,6 +655,32 @@ impl Drop for TimerKey {
 }
 
 impl Executor {
+    pub(crate) fn next_frame(&self) -> Answer<Instant> {
+        let slot = self
+            .last_frame
+            .borrow_mut()
+            .pop_front()
+            .filter(|slot| !awaited(slot))
+            .unwrap_or_default();
+        slot.borrow_mut().value = None;
+        self.act(Action::Frame(slot.clone()));
+        Answer { slot }
+    }
+
+    pub(crate) fn deliver_frame(&self, frames: &mut VecDeque<AnswerSlot<Instant>>, at: Instant) {
+        let delivered = std::mem::take(frames);
+        let mut spare = self.last_frame.take();
+        spare.clear();
+        *frames = spare;
+        for slot in &delivered {
+            let waker = slot.borrow_mut().set_value(at);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        self.last_frame.replace(delivered);
+    }
+
     /// The derived nodes and their handles.
     pub(crate) fn derived(&self) -> std::cell::RefMut<'_, super::animated::Derived> {
         self.derived.borrow_mut()
@@ -730,12 +795,15 @@ impl Executor {
                 id,
                 ready: self.ready.clone(),
             }));
-            let done = match super::component::caught(|| {
+            let outer = self.current.replace(Some(id));
+            let polled = super::component::caught(|| {
                 future
                     .as_mut()
                     .poll(&mut TaskContext::from_waker(&waker))
                     .is_ready()
-            }) {
+            });
+            self.current.set(outer);
+            let done = match polled {
                 Ok(done) => done,
                 // A task that panicked ends; its component failed.
                 Err(message) => {
@@ -755,6 +823,16 @@ impl Executor {
             }
         }
         true
+    }
+
+    /// The task being polled, if code runs in one.
+    pub(crate) fn current_task(&self) -> Option<u64> {
+        self.current.get()
+    }
+
+    /// Whether task `id` still runs.
+    pub(crate) fn has_task(&self, id: u64) -> bool {
+        self.inner.borrow().tasks.contains_key(&id)
     }
 
     #[cfg(test)]
@@ -811,6 +889,17 @@ impl Executor {
     pub(crate) fn take_due_answers(&self) -> Vec<AfterAnswer> {
         std::mem::take(&mut self.answers.borrow_mut().due)
     }
+
+    /// Keeps `f` until the components of the commit being made have
+    /// rendered ([`super::after_render`]).
+    pub(crate) fn after_render(&self, f: AfterAnswer) {
+        self.rendered.borrow_mut().push(f);
+    }
+
+    /// The closures waiting for the commit's views, in order.
+    pub(crate) fn take_rendered(&self) -> Vec<AfterAnswer> {
+        std::mem::take(&mut self.rendered.borrow_mut())
+    }
 }
 
 /// A running task of the core. Dropping it cancels the
@@ -833,6 +922,13 @@ pub(crate) struct Output<T> {
 /// Where an [`Answer`] comes from.
 pub(crate) type AnswerSlot<T> = Rc<RefCell<Output<T>>>;
 
+/// Whether the [`Answer`] of `slot` is still there to take a value: a
+/// task cancelled, or the losing branch of a `select!`, dropped it, and
+/// what is delivered to its slot then goes nowhere.
+pub(crate) fn awaited<T>(slot: &AnswerSlot<T>) -> bool {
+    Rc::strong_count(slot) > 1
+}
+
 impl<T> Default for Output<T> {
     fn default() -> Self {
         Self {
@@ -843,10 +939,14 @@ impl<T> Default for Output<T> {
 }
 
 impl<T> Output<T> {
+    fn set_value(&mut self, value: T) -> Option<Waker> {
+        self.value = Some(value);
+        self.waker.take()
+    }
+
     /// Delivers `value`, waking the future waiting for it.
     pub(crate) fn deliver(&mut self, value: T) {
-        self.value = Some(value);
-        if let Some(waker) = self.waker.take() {
+        if let Some(waker) = self.set_value(value) {
             waker.wake();
         }
     }

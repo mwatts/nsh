@@ -14,6 +14,43 @@ A toolbar is a bar of controls: a text editor's formatting, a media player's tra
 related items (undo and redo, the alignment), and a `ToolbarSeparator` a line the app draws between runs. The look is
 the app's: the toolbar has no colors, padding or gaps of its own, and each control keeps its own state.
 
+```tsx tabs
+import { mount, signal, Text } from "nsh";
+import { Button, Toggle, Toolbar, ToolbarGroup, ToolbarSeparator } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  const bold = signal(false);
+  return (
+    <Toolbar accessibilityLabel="Formatting" class="items-center gap-1 self-start rounded-lg border border-border bg-muted p-1">
+      <ToolbarGroup accessibilityLabel="History">
+        <Button accessibilityLabel="Undo" class="size-8 items-center justify-center rounded-md hover:bg-foreground/5">
+          <Text>↶</Text>
+        </Button>
+        <Button accessibilityLabel="Redo" class="size-8 items-center justify-center rounded-md hover:bg-foreground/5">
+          <Text>↷</Text>
+        </Button>
+      </ToolbarGroup>
+      <ToolbarSeparator class="h-5 w-px bg-border" />
+      <Toggle
+        pressed={bold()}
+        accessibilityLabel="Bold"
+        onChange={({ pressed }) => bold.set(pressed)}
+        class="size-8 items-center justify-center rounded-md border border-transparent hover:bg-foreground/5 aria-pressed:border-border aria-pressed:bg-foreground/10"
+      >
+        <Text>B</Text>
+      </Toggle>
+    </Toolbar>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{button, theme, toggle, toolbar, toolbar_group, toolbar_separator};
 use nsh_core::prelude::*;
@@ -48,38 +85,6 @@ fn formatting() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { mount, signal, Text } from "nsh";
-import { Button, Toggle, Toolbar, ToolbarGroup, ToolbarSeparator } from "nsh/base";
-
-function App() {
-  const bold = signal(false);
-  return (
-    <Toolbar accessibilityLabel="Formatting" class="items-center gap-1 self-start rounded-lg border border-border bg-muted p-1">
-      <ToolbarGroup accessibilityLabel="History">
-        <Button accessibilityLabel="Undo" class="size-8 items-center justify-center rounded-md hover:bg-foreground/5">
-          <Text>↶</Text>
-        </Button>
-        <Button accessibilityLabel="Redo" class="size-8 items-center justify-center rounded-md hover:bg-foreground/5">
-          <Text>↷</Text>
-        </Button>
-      </ToolbarGroup>
-      <ToolbarSeparator class="h-5 w-px bg-border" />
-      <Toggle
-        pressed={bold()}
-        accessibilityLabel="Bold"
-        onChange={({ pressed }) => bold.set(pressed)}
-        class="size-8 items-center justify-center rounded-md border border-transparent hover:bg-foreground/5 aria-pressed:border-border aria-pressed:bg-foreground/10"
-      >
-        <Text>B</Text>
-      </Toggle>
-    </Toolbar>
-  );
-}
-
-mount(App);
-```
-
 `Toolbar`, `ToolbarGroup` and `ToolbarSeparator` come from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate
 in Rust. The toolbar holds no value: a toggle inside it is told whether it is pressed and reports `onChange`, a
 button reports `onPress`, and the app keeps the state. In Rust, `toolbar()`, `toolbar_group()` and
@@ -92,7 +97,7 @@ button reports `onPress`, and the app keeps the state. In Rust, `toolbar()`, `to
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"horizontal"` | The direction its items run: the arrow keys that move along it (Left and Right, or Up and Down) and the direction it lays its children out in (a row, or a column). Read when the toolbar is made. |
+| `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"horizontal"` | The direction its items run: the arrow keys that move along it (Left and Right, or Up and Down), the direction it lays its children out in (a row, or a column) and the orientation screen readers report. Read when the toolbar is made. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | Every item of the toolbar is disabled, whatever its own `disabled`: no presses, no stop of the keyboard focus, dimmed for screen readers. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call the toolbar ("Formatting"), for a page with more than one. |
 | `children` | `.child(..)` | `JSX.Element` | none | The items, their groups and separators, and whatever else the app lays out among them (a title, a spacer, an input). |
@@ -172,10 +177,13 @@ takes no presses, the arrow keys pass it by, and screen readers announce it as d
 </Toolbar>
 ```
 
+An item that becomes disabled while the keyboard is on it (Redo, once nothing is left to redo) hands the focus to the
+next enabled item, else the one before, so the keyboard stays in the toolbar.
+
 ## Accessibility
 
-- `Toolbar` has the role `"toolbar"`, named by `accessibilityLabel`; its items stay elements of their own. On iOS the
-  toolbar is a semantic group VoiceOver enters.
+- `Toolbar` has the role `"toolbar"`, named by `accessibilityLabel`. It reports `axis` as its orientation. Its items
+  stay elements of their own. On iOS the toolbar is a semantic group VoiceOver enters.
 - `ToolbarGroup` has the role `"group"`, named by its `accessibilityLabel`, so a run of items reads as one unit. A
   `ToggleGroup` inside a toolbar is a group too.
 - `ToolbarSeparator` is no element for screen readers.

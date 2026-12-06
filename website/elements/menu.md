@@ -9,66 +9,46 @@ demo: el-menu
 
 A menu is a list of actions its trigger opens. One structure serves every device, presented as each expects:
 
-- On the desktops, in desktop browsers and on an iPad whose window is regular in width, a popup at the trigger; a
+- On the desktops, in desktop browsers and on an iPad or a touch tablet's browser whose window is regular in width, a popup at the trigger; a
   `Submenu` cascades beside its item as the pointer comes over it or presses it, its first item level with that item
   (inside the padding and border of your `popupClass`).
-- On phones and the other tablets, and on an iPad in a compact width (Slide Over, a narrow Split View or Stage
+- On phones and native Android tablets, and on an iPad or a tablet's browser in a compact width (Slide Over, a narrow Split View or Stage
   Manager window), a sheet at the bottom of the screen over a backdrop; a `Submenu` shows its items in the sheet in
   place of the menu's, with a row of yours leading back.
 
 An iPad follows UIKit's horizontal size class, as the system's own menus do: resizing its window across it presents
-the menu the other way.
+the menu the other way. A page on a touch tablet's browser (the `pad` idiom on the web) does the same with its
+window's width, since the page cannot reliably tell an iPad from another tablet.
 
-Choosing an item, a press outside, Escape, the Android back button and VoiceOver's escape gesture close it. `ContextMenu` is the same menu opened
-by the secondary button (a right click) at the pointer, by a finger held on its trigger on touch screens, or below its
-trigger by the keyboard in the browser and on Linux, and by screen readers on macOS and Windows.
+Choosing an item, a press outside, Escape, the Android back button and VoiceOver's escape gesture close it.
+
+`ContextMenu` is the same menu with other ways to open it:
+
+- the secondary button (a right click), at the pointer;
+- a finger held on the trigger, on touch screens;
+- the keyboard, below the trigger, in the browser and on Linux;
+- screen readers on macOS and Windows.
 
 Return, Space or Down on the focused trigger opens the menu with the keyboard focus on its first enabled item, and Up
-with it on its last; the arrow keys then move between the items. A press opens it with no item focused; in a popup Down or Home then
-focuses the first enabled item and Up or End the last. Page Down moves to the last enabled item in view and Page Up to
+with it on its last; the arrow keys then move between the items. A press opens it with no item focused; Down or Home then
+focuses the first enabled item and Up or End the last, even while a field outside the menu keeps editing (a search
+field beside the trigger); in a sheet, with a hardware keyboard, they act on the items it shows; a field inside the
+menu keeps its own arrows. Page Down moves to the last enabled item in view and Page Up to
 the first, a view at a time, stopping at the ends (a `MenuList` the same, see [Long lists](#long-lists)). In a popup the pointer moving over an item gives
 it the keyboard focus, so the keys go on from the item under the pointer; style an item's `focus:` state as its
 `hover:` one. In a popup a letter or digit moves the focus to the next enabled item whose text (or
 `accessibilityLabel`) starts with it, as `Select`'s list does: the same letter again moves on among those items, and
-letters typed in quick succession match a prefix. They act on the menu or submenu the focus is in, a text field in the
+letters typed in quick succession match a prefix, a Space between them included. They act on the menu or submenu the focus is in, a text field in the
 menu keeps them, and an item out of view scrolls into it.
 In a popup and in a terminal, Right, Return or Space on a `Submenu`'s item opens it with the keyboard focus on
 its first enabled item; Left on one of its items, or Escape, closes it and puts the focus back on its item. A submenu
 the pointer opened closes when the arrow keys move the focus to another item of its menu.
 
-```rust tabs
-use nsh_base::{menu, menu_item, menu_separator, submenu};
-use nsh_core::prelude::*;
-
-fn item(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
-    menu_item()
-        .on_select(on_select)
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .child(text(label))
-}
-
-fn file_menu() -> impl IntoElement {
-    menu()
-        .offset(px(4.0))
-        .trigger(view().px_3().py_2().child(text("File")))
-        .child(item("New", || log::info!("new")))
-        .child(item("Open…", || log::info!("open")))
-        .child(menu_separator().h(px(1.0)).my_1().bg(rgb(0xe5e7eb)))
-        .child(
-            submenu()
-                .trigger(view().px_3().py_2().child(text("Share ›")))
-                .back(view().px_3().py_2().child(text("‹ Back")))
-                .child(item("Mail", || log::info!("mail")))
-                .child(item("Copy link", || log::info!("link"))),
-        )
-}
-```
-
 ```tsx tabs
-import { Text, View } from "nsh";
+import { Image, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
+import chevronLeft from "./icons/chevron-left.svg"; // Lucide chevron-left
+import chevronRight from "./icons/chevron-right.svg"; // Lucide chevron-right
 
 function Item(props: { label: string; onSelect: () => void }) {
   return (
@@ -90,8 +70,18 @@ function FileMenu() {
       <Item label="Open…" onSelect={openFile} />
       <MenuSeparator class="my-1 h-px bg-gray-200" />
       <Submenu
-        trigger={<View class="px-3 py-2"><Text>Share ›</Text></View>}
-        back={<View class="px-3 py-2"><Text>‹ Back</Text></View>}
+        trigger={
+          <View class="flex-row items-center justify-between gap-2 px-3 py-2">
+            <Text>Share</Text>
+            <Image src={chevronRight} class="size-4 tint-muted-foreground" />
+          </View>
+        }
+        back={
+          <View class="flex-row items-center gap-2 px-3 py-2">
+            <Image src={chevronLeft} class="size-4 tint-muted-foreground" />
+            <Text>Back</Text>
+          </View>
+        }
       >
         <Item label="Mail" onSelect={mail} />
         <Item label="Copy link" onSelect={copyLink} />
@@ -100,6 +90,68 @@ function FileMenu() {
   );
 }
 ```
+
+```rust tabs
+use nsh_base::{menu, menu_item, menu_separator, submenu, theme};
+use nsh_core::prelude::*;
+
+// Lucide chevron-right and chevron-left, in the crate's assets/icons.
+const CHEVRON_RIGHT: ImageAsset = asset!("icons/chevron-right.svg");
+const CHEVRON_LEFT: ImageAsset = asset!("icons/chevron-left.svg");
+
+fn icon(src: ImageAsset) -> impl IntoElement {
+    image(src).size(px(16.0)).tint_color(move || theme().muted_foreground)
+}
+
+fn item(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
+    menu_item()
+        .on_select(on_select)
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .child(text(label))
+}
+
+fn file_menu() -> impl IntoElement {
+    menu()
+        .offset(px(4.0))
+        .trigger(view().px_3().py_2().child(text("File")))
+        .child(item("New", || log::info!("new")))
+        .child(item("Open…", || log::info!("open")))
+        .child(menu_separator().h(px(1.0)).my_1().bg(rgb(0xe5e7eb)))
+        .child(
+            submenu()
+                .trigger(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .child(text("Share"))
+                        .child(icon(CHEVRON_RIGHT)),
+                )
+                .back(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .child(icon(CHEVRON_LEFT))
+                        .child(text("Back")),
+                )
+                .child(item("Mail", || log::info!("mail")))
+                .child(item("Copy link", || log::info!("link"))),
+        )
+}
+```
+
+A group of items under one row (Share, Language, Appearance) is a `Submenu`, never a row that expands its items in
+place with a chevron turning down: no platform's menu does that, and those rows would lose the submenu's keys and
+role. A few choices that stay visible are a section instead: a title that is not an item and checkable items under
+it, unindented, between separators (see [Checkable items](#checkable-items)).
 
 All five come from [`nsh/base`](../modules/nsh-base.md). The items reach their menu on their own, so you arrange them
 freely: groups in views, labels, items that come and go with `If`. `popupClass` styles the popup or the sheet,
@@ -161,7 +213,8 @@ it. A view's own `onContextMenu` tells these openings apart by `pointerType`, wh
 
 When you control `open` and set it to `true` yourself, for a shortcut of your own or for a list that has the focus
 while one of its rows is the one asked about, the menu opens the same way: below the trigger, with the keyboard
-focus on its first enabled item, and closing it gives the focus back to the trigger.
+focus on its first enabled item, and closing it gives the focus back to the trigger. On macOS and iOS, a menu a pointer opened
+gives it back where it was before it opened: a press there gives the trigger no focus, so your app's shortcuts keep their keys.
 
 ## Checkable items
 
@@ -172,46 +225,6 @@ indicator: the part before its content (`indicatorClass`, `indicatorStyle`) arou
 (`indicator`). The mark is made once and kept; the indicator's `checked:` classes show and hide it, or the mark's own
 `group-checked:` classes with `group` in `indicatorClass`. `closeOnSelect={false}` keeps the menu open, so a setting
 shows its new value at once.
-
-```rust tabs
-use nsh_base::{menu, menu_item};
-use nsh_core::{element::StyleRefinement, prelude::*};
-
-fn view_menu(sidebar: Signal<bool>, sort: Signal<&'static str>) -> impl IntoElement {
-    // The indicator part shows the mark while the item is checked.
-    let part = |s: StyleRefinement| s.w(px(16.0)).opacity(0.0).checked(|s| s.opacity(1.0));
-    let by = move |label: &'static str| {
-        menu_item()
-            .role(AccessibilityRole::MenuItemRadio)
-            .checked(move || Some(sort.get() == label))
-            .indicator_style(part)
-            .indicator(text("✓"))
-            .on_select(move || sort.set(label))
-            .flex_row()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .child(text(label))
-    };
-    menu()
-        .trigger(view().px_3().py_2().child(text("View")))
-        .child(
-            menu_item()
-                .checked(move || Some(sidebar.get()))
-                .close_on_select(false)
-                .indicator_style(part)
-                .indicator(text("✓"))
-                .on_select(move || sidebar.set(!sidebar.get_untracked()))
-                .flex_row()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .child(text("Show sidebar")),
-        )
-        .child(by("Name"))
-        .child(by("Date modified"))
-}
-```
 
 ```tsx tabs
 import { Text, View, signal } from "nsh";
@@ -254,8 +267,98 @@ function ViewMenu() {
 }
 ```
 
+```rust tabs
+use nsh_base::{menu, menu_item};
+use nsh_core::{element::StyleRefinement, prelude::*};
+
+fn view_menu(sidebar: Signal<bool>, sort: Signal<&'static str>) -> impl IntoElement {
+    // The indicator part shows the mark while the item is checked.
+    let part = |s: StyleRefinement| s.w(px(16.0)).opacity(0.0).checked(|s| s.opacity(1.0));
+    let by = move |label: &'static str| {
+        menu_item()
+            .role(AccessibilityRole::MenuItemRadio)
+            .checked(move || Some(sort.get() == label))
+            .indicator_style(part)
+            .indicator(text("✓"))
+            .on_select(move || sort.set(label))
+            .flex_row()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(text(label))
+    };
+    menu()
+        .trigger(view().px_3().py_2().child(text("View")))
+        .child(
+            menu_item()
+                .checked(move || Some(sidebar.get()))
+                .close_on_select(false)
+                .indicator_style(part)
+                .indicator(text("✓"))
+                .on_select(move || sidebar.set(!sidebar.get_untracked()))
+                .flex_row()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .child(text("Show sidebar")),
+        )
+        .child(by("Name"))
+        .child(by("Date modified"))
+}
+```
+
 A mark at the trailing edge goes in the content instead, styled with `group-checked:` classes under `group` on the
 item.
+
+## Destructive items
+
+An item that deletes, removes or stops something takes `destructive`. It has the attribute `data-destructive`, so its
+`data-destructive:` classes style it (the label in the theme's `destructive` color, a tinted highlight), and with
+`group` on the item its icon follows with `group-data-destructive:`. The look stays yours, as for every state; screen
+readers hear the item as any other, so its label says what it does ("Delete", not "OK").
+
+```tsx tabs
+import { Image, Text } from "nsh";
+import { MenuItem } from "nsh/base";
+import trash from "./icons/trash.svg"; // Lucide trash-2
+
+<MenuItem
+  destructive
+  onSelect={remove}
+  class="group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 data-destructive:text-destructive data-destructive:hover:bg-destructive/10 data-destructive:focus:bg-destructive/10"
+>
+  <Image src={trash} class="size-4 tint-muted-foreground group-data-destructive:tint-destructive" />
+  <Text>Delete</Text>
+</MenuItem>
+```
+
+```rust tabs
+use nsh_base::menu_item;
+use nsh_core::prelude::*;
+
+// Lucide trash-2, in the crate's assets/icons.
+const TRASH: ImageAsset = asset!("icons/trash.svg");
+
+fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
+    menu_item()
+        .destructive(true)
+        .on_select(on_select)
+        .app_class(Some(SharedString::from(
+            "group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 \
+             data-destructive:text-destructive data-destructive:hover:bg-destructive/10 \
+             data-destructive:focus:bg-destructive/10",
+        )))
+        .child(
+            image(TRASH)
+                .size(px(16.0))
+                .app_class(Some(SharedString::from("tint-muted-foreground group-data-destructive:tint-destructive"))),
+        )
+        .child(text("Delete"))
+}
+```
+
+Put a destructive item last, after a separator, so it is not chosen on the way to another. For the system's menus,
+`MenuButtonItem` has its own `destructive` (see MenuButton below).
 
 ## Entrance and exit
 
@@ -368,7 +471,7 @@ import { MenuButton } from "nsh/base";
     { id: "settings", label: "Settings", icon: "gearshape" },
     { id: "read", label: "Mark all as read", disabled: !unread() },
     { id: "", label: "Language", items: languages.map((l) => ({ id: l.id, label: l.label, checked: l.id === lang() })) },
-    { id: "", label: "Appearance", inline: true, items: [
+    { id: "", label: "Appearance", inline: true, singleSelection: true, items: [
       { id: "light", label: "Light", checked: !dark() },
       { id: "dark", label: "Dark", checked: dark() },
     ] },
@@ -383,18 +486,26 @@ import { MenuButton } from "nsh/base";
 
 The items are data, each with an `id` of yours that `onSelect({ id })` reports; a check, `disabled` and `destructive`
 (red on iOS, the theme's error color on Android) are the item's state, the app's to change; an item with `items` is a submenu, or with `inline` a section
-shown in place under its `label`. The children, `class` and `style` are the trigger, drawn by the app on every platform.
+shown in place under its `label`. With `singleSelection`, a submenu's or a section's own actions are one choice (a sort
+order, an appearance) and the app checks one: iOS shows it as a single-selection menu, Android as radio buttons, the
+desktops as check marks; without it, checks are independent. The choice is that menu's own actions: a section or
+submenu inside it sets its own. A menu whose items are all one choice puts them in an untitled `inline` section with
+`singleSelection` (`{ id: "", label: "", inline: true, singleSelection: true, items }`). The children, `class` and
+`style` are the trigger, drawn by the app on every platform.
 
 - **iOS and Mac Catalyst**: the trigger is covered by a transparent `UIButton` whose `UIMenu` is its primary action:
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
-  Symbol; `title` heads the menu. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
+  Symbol; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
+  closes, as a system button does. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
   content under it. New `items` change the menu the next time it opens.
 - **Desktops (macOS, Windows, Linux)**: a press shows the items as the platform's context menu at the pointer (as
   `Menu.popup` from `nsh/desktop`), sections between separators; `icon`, `title` and `destructive` are not shown.
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
   trigger's end when the trigger is in the end half of the window. `title` is the menu's first row, which cannot be
   chosen (TalkBack reads it as a disabled item); `svg`, an SVG document, is the item's icon, drawn in the item's text
-  color on Android 10 and later (`icon` is iOS's). Checks, submenus and sections are the system's.
+  color on Android 10 and later (`icon` is iOS's). Checks, radio buttons, submenus and sections are the system's. A
+  tap outside closes the menu as the finger lifts; the back button and the back gesture close only the menu, so a
+  dialog under it stays open.
 - **The web**: there is no system menu for a view; the trigger shows and opens nothing. Use `Menu` there, picked by
   `platform.os`.
 
@@ -404,11 +515,15 @@ shown in place under its `label`. The children, `class` and `style` are the trig
 | `title` | `.title(..)` | `string` | none | iOS and Android: the menu's title, above its items. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It cannot be pressed and opens nothing. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say for the button. |
+| `accessibilityHint` | `.accessibility_hint(..)` | `string` | none | Explains what opening the menu offers, as a view's `accessibilityHint`. |
 | `class`, `style`, `children` | style methods, `.child(..)` | | none | The trigger the app draws. |
 
-`MenuButtonItem` is `{ id, label, icon?, svg?, checked?, disabled?, destructive?, items?, inline? }` (Rust:
-`MenuButtonItem::new(id, label)`, `::submenu(label, items)`, `::section(label, items)`, then `.icon(..)`, `.svg(..)`,
-`.checked(..)`, `.disabled(..)`, `.destructive(..)`). Its one event is `onSelect({ id })` (Rust:
+`accessibilityHint` follows reactive values; setting it to `undefined` removes the hint. On iOS and Android, the
+hint reaches the native button that screen readers activate.
+
+`MenuButtonItem` is `{ id, label, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`
+(Rust: `MenuButtonItem::new(id, label)`, `::submenu(label, items)`, `::section(label, items)`, then `.icon(..)`,
+`.svg(..)`, `.checked(..)`, `.disabled(..)`, `.destructive(..)`, `.single_selection(..)`). Its one event is `onSelect({ id })` (Rust:
 `.on_select(|id: &SharedString| ..)`), after the menu closed.
 
 ## The system's context menu on iOS and Android
@@ -512,6 +627,7 @@ iOS only.
 |---|---|---|---|---|
 | `disabled` | `.disabled(..)` | `boolean` | `false` | Not chosen; `disabled:` styles apply. |
 | `checked` | `.checked(..)` | `boolean` | none | Checked or not, which makes it a checkable item; owned by the app. |
+| `destructive` | `.destructive(..)` | `boolean` | `false` | A destructive action: `data-destructive:` classes apply ([Destructive items](#destructive-items)). |
 | `checkedStyle` | `.checked_style(..)` | `StyleProp<ViewStyle>` | none | Its style while checked, as `checked:` classes. |
 | `role` | `.role(..)` | `AccessibilityRole` | `"menuitemcheckbox"` with `checked`, else `"menuitem"` | What it is for screen readers; `"menuitemradio"` for one choice of a group. |
 | `indicatorClass`, `indicatorStyle` | `.indicator_class(..)`, `.indicator_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The indicator, the part before its content; its `checked:` and `disabled:` classes follow the item. |
@@ -519,7 +635,7 @@ iOS only.
 | `closeOnSelect` | `.close_on_select(..)` | `boolean` | `true` | Choosing it closes the menu. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say, when the content is not enough. |
 | `accessibilityDescription` | `.accessibility_description(..)` | `string` | none | More about it than its name, which screen readers read after it: what a choice does. |
-| `children`, `class`, `style` | `.child(..)`, style methods | | none | Its content and look, with `hover:`, `active:` and `checked:` states. |
+| `children`, `class`, `style` | `.child(..)`, style methods | | none | Its content and look, with `hover:`, `active:`, `checked:` and `data-destructive:` states. |
 
 ### Submenu
 

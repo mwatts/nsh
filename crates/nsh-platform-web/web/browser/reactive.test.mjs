@@ -9,9 +9,11 @@ import { createGestures } from "./gesture.js";
 import { createAnimation } from "./animation.js";
 import { createCanvas } from "./canvas.js";
 import { createNavigation } from "./navigation.js";
+import { createHot } from "./hot.js";
 import { createKeymap } from "./keymap.js";
 import { createEnvironment } from "./environment.js";
 import { createComponents } from "./components.js";
+import { createLists } from "./list.js";
 
 const path = process.env.NSH_BROWSER_WASM;
 
@@ -51,6 +53,33 @@ test("platform props set the props of the web's and the desktop's objects and ig
   platform.desktop = false;
   dom.rt.prop(view, "desktop", { cursor: "default" });
   assert.deepEqual(props(), []);
+});
+
+test("platform backdrops set, update and clear with the matching decoder key", () => {
+  const mac = { blending: "behindWindow" };
+  const macUpdated = { material: "sidebar" };
+  const win = { material: "blur" };
+  for (const [os, group, key, first, updated] of [
+    ["windows", "windows", "windows.backdrop", win, {}],
+    ["macos", "macos", "backdrop", mac, macUpdated],
+  ]) {
+    const values = new Values();
+    const calls = [];
+    const dom = createDom((op, args) => calls.push([op, args]), values, { getOwner: () => null }, () => true, () => {});
+    dom.setPlatform({ os, desktop: true });
+    const view = values.makeNode(2);
+    const other = group === "windows" ? "macos" : "windows";
+    dom.rt.prop(view, group, { backdrop: first });
+    dom.rt.prop(view, other, { backdrop: group === "windows" ? mac : win });
+    dom.rt.prop(view, group, { backdrop: updated });
+    dom.rt.prop(view, other, {});
+    dom.rt.prop(view, group, {});
+    assert.deepEqual(calls, [
+      [303, [view, key, first]],
+      [303, [view, key, updated]],
+      [303, [view, key, undefined]],
+    ]);
+  }
 });
 
 test("browser web view refs forward sendInput to the command bridge", () => {
@@ -118,7 +147,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -158,6 +187,25 @@ test("contexts and untracked reads keep their owner across callbacks", { skip: !
   });
   assert.equal(read(), "provided");
   assert.equal(Context(), "default");
+  dispose();
+  close();
+});
+
+test("providers reach functions among their children: nested, alone and wrapped", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Group = api.context("none");
+  const read = value => typeof value === "function" ? read(value()) : Array.isArray(value) ? value.flatMap(read) : [value];
+  const item = id => () => `${id}:${Group()}`;
+  let dispose, nested, alone, wrapped;
+  api.root(stop => {
+    dispose = stop;
+    nested = Group.Provider({ value: "A", get children() { return [item("a0"), () => ["x", "y"].map(id => item(`a-${id}`))]; } });
+    alone = Group.Provider({ value: "B", get children() { return () => ["x", "y"].map(id => item(`b-${id}`)); } });
+    wrapped = Group.Provider({ value: "C", get children() { return [[item("c0"), [item("c-x")]]]; } });
+  });
+  assert.deepEqual(read(nested), ["a0:A", "a-x:A", "a-y:A"]);
+  assert.deepEqual(read(alone), ["b-x:B", "b-y:B"]);
+  assert.deepEqual(read(wrapped), ["c0:C", "c-x:C"]);
   dispose();
   close();
 });
@@ -353,6 +401,36 @@ test("a Rust stop function runs once and goes with its owner", { skip: !path }, 
   f.close();
 });
 
+test("a value Rust mirrors to JS reads, tracks and follows its writer", { skip: !path }, async () => {
+  const f = await fixture();
+  const [read, write] = f.newSignal();
+  const seen = [];
+  let dispose;
+  f.api.root(stop => { dispose = stop; f.api.effect(() => seen.push(read())); });
+  assert.deepEqual(seen, [1]);
+  assert.equal(write(2), true);
+  assert.equal(read(), 2);
+  assert.deepEqual(seen, [1, 2]);
+  dispose();
+  f.close();
+  assert.equal(write(3), false);
+});
+
+test("a Rust value's writer keeps nothing alive and says false once JS let the accessor go", { skip: !path || !global.gc }, async () => {
+  const f = await fixture();
+  let write;
+  // Only the writer leaves this scope.
+  (() => {
+    const [read, writer] = f.newSignal();
+    write = writer;
+    assert.equal(write(2), true);
+    assert.equal(read(), 2);
+  })();
+  for (let i = 0; i < 20; i++) { await new Promise(resolve => setTimeout(resolve, 5)); global.gc(); }
+  assert.equal(write(3), false);
+  f.close();
+});
+
 test("active memo payloads survive accessor collection until their owner is disposed", { skip: !path || !global.gc }, async () => {
   const { api, close } = await fixture();
   let dispose, payload;
@@ -406,6 +484,68 @@ test("canvas records paths and gradients through the shared Rust decoder", { ski
   assert.equal(hit,true);assert.equal(context.lineWidth,1);assert.equal(context.canvas.width,20);
   assert.ok(context instanceof canvas.CanvasRenderingContext2D);
   assert.equal(context.isPointInPath(new canvas.Path2D("M0 0L10 0L10 10Z"),7,3),true);
+  dispose();f.close();
+});
+
+// #3725: a canvas redrawn every frame read each recorded number through a
+// value slot of its own, and every slot used up its generations in about
+// 4,000 reads: the value table grew for as long as the canvas drew.
+test("a canvas redrawn many times reads its recording without using up value slots", { skip: !path }, async () => {
+  const f = await fixture();
+  const canvas = createCanvas(f.invoke,f.api,f.dom,()=>!f.values.closed,()=>{});
+  const tick = f.api.signal(0);
+  let node,dispose,draws=0;
+  f.api.root(stop=>{dispose=stop;node=canvas.Canvas({draw(cx){
+    const t=tick();draws++;
+    for(let i=0;i<200;i++){cx.fillStyle=i%2?"#ff0000":"#0000ff";cx.fillRect(i,t,1,1);}
+    const path=new canvas.Path2D();path.rect(0,0,10,10);cx.stroke(path);
+  }});});
+  f.dom.event(f.values.nodeIds.get(node),"onLayout",{bounds:{origin:{x:0,y:0},size:{width:20,height:20}}});
+  const used = () => f.values.slots.reduce((sum,slot)=>sum+(slot?.generation??0),0);
+  const before = { used: used(), slots: f.values.slots.length };
+  const frames = 100;
+  for(let t=1;t<=frames;t++)tick.set(t);
+  assert.equal(draws,frames+1);
+  // About 1,400 values a frame: read one by one, 140,000 slot uses and
+  // dozens of retired slots. Read at once, the path (an object) and a few
+  // calls' arguments a frame.
+  assert.ok(used()-before.used < frames*20, `slot uses: ${used()-before.used}`);
+  assert.ok(f.values.slots.length-before.slots < 4, `slots: ${before.slots} -> ${f.values.slots.length}`);
+  dispose();f.close();
+});
+
+// #3725: every signal update and redraw still puts a few values in slots
+// (a call's arguments and result), and the same few slots are reused: one
+// used up its 4,096 generations every few seconds and was retired for good,
+// so the table grew until it ran out of ids. Generations now start over.
+test("a canvas redrawn for long reuses its value slots once their generations are used up", { skip: !path }, async () => {
+  const f = await fixture();
+  const canvas = createCanvas(f.invoke,f.api,f.dom,()=>!f.values.closed,()=>{});
+  const tick = f.api.signal(0);
+  let node,dispose;
+  f.api.root(stop=>{dispose=stop;node=canvas.Canvas({draw(cx){cx.fillRect(0,tick(),1,1);}});});
+  f.dom.event(f.values.nodeIds.get(node),"onLayout",{bounds:{origin:{x:0,y:0},size:{width:20,height:20}}});
+  f.values.collect(f.values.trace);
+  const slots = f.values.slots.length;
+  const generations = () => f.values.slots.map(slot=>slot?.generation??0);
+  // Slots neither held nor free to reuse: retired.
+  const retired = () => {
+    const free = new Set([...f.values.freeSlots,...f.values.resting]);
+    return f.values.slots.filter((slot,i)=>i>=4&&!slot.refs&&!free.has(i)).length;
+  };
+  // A slot rests at most once between two accountings, so the generations
+  // each moved, modulo 4,096, count the slot's uses.
+  let used = 0, t = 0;
+  for (let round = 0; round < 40; round++) {
+    const before = generations();
+    for (let frame = 0; frame < 60; frame++) tick.set(++t);
+    used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
+    // As the page does at most every 100 ms, outside every call into Wasm.
+    f.values.collect(f.values.trace);
+  }
+  assert.ok(used > 3*4096, `slot uses: ${used}`);
+  assert.equal(retired(), 0);
+  assert.ok(f.values.slots.length - slots < 4, `slots: ${slots} -> ${f.values.slots.length}`);
   dispose();f.close();
 });
 
@@ -467,6 +607,50 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
 });
 
 
+test("a route's page made by nested hot components is the stack's own screen", { skip: !path }, async () => {
+  const f = await fixture();
+  // The nodes each parent shows: what the last insert (op 308) returned.
+  const shown = new Map(), screens = [];
+  const invoke = (op, args) => {
+    const result = f.invoke(op, args);
+    if (op === 300 && args[0] === "screen") screens.push(result);
+    if (op === 308) shown.set(args[0], result);
+    return result;
+  };
+  const dom = createDom(invoke, f.values, f.api, () => true, () => {});
+  const env = createEnvironment(f.api, f.invoke, dom);
+  const { createNavStack, NavStack, NavPage } = createNavigation(f.api, dom, env);
+  // A development bundle's components: each a proxy returning an accessor, here one around the next.
+  const { hot } = createHot(f.api, error => { throw error; });
+  let Screen;
+  const app = sig => () => {
+    const Page = hot.component("App.js", "Page", () => NavPage({ title: "Page" }), sig);
+    Screen = hot.component("App.js", "Screen", () => dom.rt.component(Page, {}), "screen");
+  };
+  hot.define("App.js", app("a"));
+  hot.start("App.js", {});
+  let dispose, nav, stack;
+  f.api.root(stop => {
+    dispose = stop;
+    nav = createNavStack(["home"]);
+    stack = NavStack({ state: nav, children: route => route === "home" ? NavPage({}) : dom.rt.component(Screen, {}) });
+  });
+  nav.push("page");
+  // One screen for each route, each the stack's child.
+  assert.equal(screens.length, 2);
+  assert.deepEqual(shown.get(stack), screens);
+
+  // An edit of the inner component renders the route's screen again.
+  hot.update({ "App.js": app("b") });
+  assert.equal(screens.length, 3);
+  assert.deepEqual(shown.get(stack), [screens[0], screens[2]]);
+
+  // A pop by the user removes the page's route.
+  dom.event(f.values.nodeIds.get(screens[2]), "onDismiss", {});
+  assert.deepEqual(nav.routes(), ["home"]);
+  dispose(); f.close();
+});
+
 test("touch dispatch captures, grants, tracks the Rust pan, and releases", { skip: !path }, async () => {
   const f=await fixture();const gestures=createGestures(f.invoke,f.values,f.api,f.dom,()=>!f.values.closed,()=>{});f.dom.setTouches(gestures);
   const seen=[];let child,parent,dispose;
@@ -514,6 +698,68 @@ test("virtualized lists recycle owners and preserve the last item while data shr
   lists.bind(id, [[0, 0]]);
   assert.equal(rows.length, 2);
   close();
+});
+
+test("virtualized lists make no new cell for a row past the end after data shrinks", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const calls = [];
+  const invoke = (op, args) => calls.push([op, args]);
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), rows = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) {
+      const row = { id: item().id };
+      rows.push(row);
+      return row.id;
+    },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 0], [1, 1]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1"]);
+
+  data.set(all.slice(0, 2));
+  assert.doesNotThrow(() => lists.bind(id, [[2, 4]]));
+  assert.equal(rows.length, 2);
+  lists.bind(id, [[1, 1]]);
+  assert.equal(rows.length, 2);
+
+  data.set(all);
+  lists.bind(id, [[2, 4]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
 });
 
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
@@ -586,6 +832,98 @@ test("a list separator that is one If follows its condition after rows move", { 
   close();
 });
 
+test("list reads props.each once per reactive change across empty, separator and viewability", { skip: !path }, async () => {
+  const { createLists } = await import("./list.js");
+  const { api, invoke, values, dom, close } = await fixture();
+  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const data = api.signal([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  const reports = [];
+  let reads = 0, node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    node = lists.render({
+      get each() { reads++; return data(); },
+      keyExtractor: item => item.id,
+      empty: () => "empty",
+      separator: () => "-",
+      onViewableItemsChange: info => reports.push(info),
+      children: item => () => item()?.id,
+    });
+  });
+  assert.equal(reads, 1);
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 0], [1, 1], [2, 2]]);
+  lists.bind(id, [[0, 2], [1, 1], [2, 0]]);
+  assert.equal(reads, 1);
+  dom.event(id, "onViewableItemsChange", { first: 0, last: 1 });
+  dom.event(id, "onViewableItemsChange", { first: 1, last: 2 });
+  assert.equal(reads, 1);
+  assert.deepEqual(reports[1].viewableItems.map(t => t.key), ["b", "c"]);
+  data.set([{ id: "x" }, { id: "y" }]);
+  assert.equal(reads, 2);
+  lists.bind(id, [[0, 0], [1, 1]]);
+  dom.event(id, "onViewableItemsChange", { first: 0, last: 1 });
+  assert.equal(reads, 2);
+  assert.deepEqual(reports[2].viewableItems.map(t => t.key), ["x", "y"]);
+  data.set([]);
+  assert.equal(reads, 3);
+  dispose();
+  close();
+});
+
+test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as changes", () => {
+  const splicesOnRebuild = (keyExtractor, nextIds = ["a", "b", "c", "d"]) => {
+    const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+    const effects = [], setProps = [];
+    let nextNodeId = 0;
+    const reactive = {
+      getOwner: () => null,
+      cleanup() {},
+      untracked: f => f(),
+      batch: f => f(),
+      runWithOwner: (owner, f) => f(),
+      root: f => f(() => {}),
+      signal(value) {
+        const get = () => value;
+        get.set = next => { value = next; };
+        return get;
+      },
+      computed(fn) {
+        let previous;
+        return () => { previous = fn(previous); return previous; };
+      },
+      renderEffect(fn) { effects.push(fn); fn(); },
+    };
+    const dom = {
+      rt: {
+        element(kind) {
+          const node = { kind };
+          nextNodeId += 2;
+          values.nodeIds.set(node, nextNodeId);
+          return node;
+        },
+        prop(node, key, value) { setProps.push([key, value]); },
+        append() {},
+        insert() {},
+      },
+      listen() {},
+    };
+    const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
+    const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
+    lists.render({ get each() { return data(); }, keyExtractor, children: () => null });
+    data.set(nextIds.map(id => ({ id })));
+    for (const effect of effects) effect();
+    return setProps.filter(([key]) => key === "splice").map(([, value]) => value);
+  };
+
+  assert.deepEqual(splicesOnRebuild(item => item.id), [[3, 0, 1]]);
+  assert.deepEqual(splicesOnRebuild(), [[0, 3, 4]]);
+  assert.deepEqual(splicesOnRebuild(item => {
+    if (item.id === "b") throw new Error("missing key");
+    return item.id;
+  }, ["a", "b", "c"]), [[1, 1, 1]]);
+});
+
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
   const { createResource } = await import("./resource.js");
   const { api, invoke, close } = await fixture();
@@ -650,7 +988,7 @@ test("standard utilities retain Buffer, hash, compression, and virtual path beha
   for (const [compress, decompress] of [["gzip", "gunzip"], ["deflate", "inflate"], ["deflateRaw", "inflateRaw"], ["brotliCompress", "brotliDecompress"], ["zstdCompress", "zstdDecompress"]]) {
     assert.equal(zlib[decompress + "Sync"](zlib[compress + "Sync"](bytes)).toString(), "Native Shell");
   }
-  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), /output exceeds/);
+  assert.throws(() => zlib.gunzipSync(zlib.gzipSync(bytes), { maxOutputLength: 1 }), { name: "RangeError", message: /output exceeds/ });
   assert.equal(paths.resolve("docs", "..", "images"), "/images");
   assert.equal(url.pathToFileURL("docs/a b#c%20.txt").href, "file:///docs/a%20b%23c%2520.txt");
   assert.equal(url.fileURLToPath("file:///a%20b"), "/a%20b");
@@ -834,6 +1172,22 @@ test("Rust renderer getters retain their error boundary owner", { skip: !path },
   dispose(); close();
 });
 
+test("a Rust renderer of a pair gets the pair as two arguments", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const Component = components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: [] }, () => {});
+  const calls = [];
+  let node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    node = Component({ cell: (...args) => { calls.push(args); return null; } });
+  });
+  const id = values.nodeIds.get(node);
+  components.render(id, "cell", "a", { src: "x" }, false);
+  components.render(id, "cell", "b", [{ src: "x" }, { link: { url: "u" } }], true);
+  assert.deepEqual(calls, [[{ src: "x" }], [{ src: "x" }, { link: { url: "u" } }]]);
+  dispose(); close();
+});
+
 test("cleanup returns its callback and permits an unowned registration", { skip: !path }, async () => {
   const { api, close } = await fixture();
   let calls = 0;
@@ -866,8 +1220,18 @@ test("native touch payloads keep each point's pointer type, pressure and tilt", 
     const pointers = [["mouse", 0.5, 0, 0], ["pen", 0.25, 30, -15], ["touch", 0.5, 0, 0]];
     assert.deepEqual(f.touchEvents(), pointers.map(([pointerType, pressure, tiltX, tiltY]) => ({
       phase: "move", timestamp: 10, activated: undefined,
-      points: [{ identifier: 1, target: 2, path: [2, 1], pageX: 30, pageY: 40, locationX: 3, locationY: 4, changed: true, timestamp: 10, pointerType, pressure, tiltX, tiltY }],
+      points: [{ identifier: 1, target: 2, path: [2, 1], pageX: 30, pageY: 40, locationX: 3, locationY: 4, changed: true, timestamp: 10, pointerType, pressure, tiltX, tiltY, eraser: false, barrel: false, coalesced: [] }],
     })));
+  } finally { f.close(); }
+});
+
+test("a key's payload carries the native host's fields, its time included", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    assert.deepEqual(f.keyEvent(), {
+      key: "Enter", code: "Enter", repeat: false, defaultPrevented: false, timestamp: 1234.5,
+      modifiers: { control: false, alt: false, shift: false, platform: false },
+    });
   } finally { f.close(); }
 });
 
@@ -895,8 +1259,8 @@ test("native file drops preserve URIs and optional page position", { skip: !path
     const uris = ["file:///tmp/hello.txt", "file:///tmp/world.txt"];
     const mimeTypes = ["text/plain", "text/plain"];
     assert.deepEqual(f.fileDropEvents(), [
-      { uris, mimeTypes },
-      { uris, mimeTypes, pagePosition: { x: 30, y: 40 } },
+      { uris, mimeTypes, files: [] },
+      { uris, mimeTypes, files: [], pagePosition: { x: 30, y: 40 } },
     ]);
   } finally { f.close(); }
 });
@@ -930,6 +1294,99 @@ test("what a component's children read runs them alone, never the expression tha
   assert.equal(made, 2);
   assert.equal(runs, 6);
   dispose(); close();
+});
+
+test("nested dynamic arrays isolate sibling memos and prevent effect-driven remount loops", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  let mounts = 0, siblingRuns = 0, dispose;
+  let trigger = null;
+  let cached = null;
+  const UsageWidget = () => {
+    mounts++;
+    const obs = api.signal(null);
+    api.effect(() => {
+      if (cached !== null && mounts < 5) obs.set(cached);
+      trigger = value => { cached = value; obs.set(value); };
+    });
+    return dom.rt.cond(() => obs() !== null, () => dom.rt.text("ok:" + obs()));
+  };
+  const slots = api.signal(["other", "usage"]);
+  api.root(stop => {
+    dispose = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, [
+      dom.rt.cond(() => false, () => dom.rt.element("view")),
+      dom.rt.cond(() => true, () => [
+        dom.rt.element("view"),
+        dom.rt.cond(() => true, () =>
+          dom.rt.each(slots, item => item() === "usage"
+            ? dom.rt.cond(() => true, () => () => dom.rt.component(UsageWidget, {}))
+            : dom.rt.element("view"), item => item),
+        ),
+        dom.rt.cond(() => false, () => dom.rt.element("view"), () => () => { siblingRuns++; return dom.rt.element("view"); }),
+      ]),
+    ]);
+  });
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("ready");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("updated");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  slots.set(["usage"]);
+  const mountsAfterResize = mounts;
+  trigger(null);
+  trigger("single-slot");
+  assert.equal(mounts, mountsAfterResize);
+  assert.equal(siblingRuns, 1);
+
+  // Directly nested arrays inside insert() also isolate dynamic siblings.
+  const nestedA = api.signal("a0");
+  let nestedARuns = 0, nestedBRuns = 0;
+  let disposeNested;
+  api.root(stop => {
+    disposeNested = stop;
+    dom.rt.insert(dom.rt.element("view"), [
+      [() => { nestedARuns++; return nestedA(); }, () => { nestedBRuns++; return "b"; }],
+      dom.rt.element("view"),
+    ]);
+  });
+  assert.equal(nestedARuns, 1);
+  assert.equal(nestedBRuns, 1);
+  nestedA.set("a1");
+  assert.equal(nestedARuns, 2);
+  assert.equal(nestedBRuns, 1);
+  disposeNested();
+  dispose(); close();
+});
+
+test("item memo does not swallow in-place array updates notified via equals: false signals", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  const contains = (p, c) => Boolean(invoke(313, [values.nodeIds.get(p), values.nodeIds.get(c)]));
+  for (const withSibling of [false, true]) {
+    let dispose;
+    const parent = dom.rt.element("view");
+    const a = dom.rt.element("view");
+    const b = dom.rt.element("view");
+    const footer = dom.rt.element("view");
+    const items = [a];
+    const children = api.signal(items, { equals: false });
+    api.root(stop => {
+      dispose = stop;
+      dom.rt.insert(parent, withSibling ? [children, footer] : [children]);
+    });
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), false);
+    items.push(b);
+    children.set(items);
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), true);
+    if (withSibling) assert.equal(contains(parent, footer), true);
+    dispose();
+  }
+  close();
 });
 
 test("native video loads nest their size as the native JS host does", { skip: !path }, async () => {

@@ -350,6 +350,12 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
+/// Whether cleaned JSX text is only spacing: what is left of whitespace
+/// written on one line between children (`<Text>a</Text> <Text>b</Text>`).
+fn is_spacing(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
 /// How many values `children` give (text that is not only whitespace,
 /// elements, fragments and expressions).
 fn child_count(children: &[JSXChild<'_>]) -> usize {
@@ -817,10 +823,11 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
         }
-        if core != "text" {
+        let shows_text = core == "text";
+        if !shows_text {
             self.check_unshown_text(core, &el.children);
         }
-        self.host_children(&v, el.children, g, body);
+        self.host_children(&v, el.children, shows_text, g, body);
         v
     }
 
@@ -834,8 +841,8 @@ impl<'a> Compiler<'a, '_> {
         for child in children {
             let (text, span) = match child {
                 JSXChild::Text(t) => match clean_text(&t.value) {
-                    Some(text) => (text, trimmed_span(t.span, &t.value)),
-                    None => continue,
+                    Some(text) if !is_spacing(&text) => (text, trimmed_span(t.span, &t.value)),
+                    _ => continue,
                 },
                 JSXChild::ExpressionContainer(c) => match &c.expression {
                     JSXExpression::StringLiteral(s) => (s.value.to_string(), s.span),
@@ -957,11 +964,14 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// A host element's children: static ones made and appended in order,
-    /// runs of dynamic ones inserted before the next static one.
+    /// runs of dynamic ones inserted before the next static one. Spacing
+    /// between children (`<Text>a</Text> <Text>b</Text>`) is kept only where
+    /// text shows: elsewhere it would be a node that shows nothing.
     fn host_children(
         &mut self,
         v: &str,
         children: oxc::allocator::Vec<'a, JSXChild<'a>>,
+        shows_text: bool,
         g: &mut Gen<'a>,
         body: &mut String,
     ) {
@@ -973,7 +983,9 @@ impl<'a> Compiler<'a, '_> {
         for child in children {
             match child {
                 JSXChild::Text(t) => {
-                    if let Some(text) = clean_text(&t.value) {
+                    if let Some(text) = clean_text(&t.value)
+                        && (shows_text || !is_spacing(&text))
+                    {
                         let tv = self.var();
                         let make = self.use_helper("text");
                         body.push_str(&format!("const {tv} = {make}({});", quote(&text)));
@@ -1258,7 +1270,11 @@ impl<'a> Compiler<'a, '_> {
         let cond = self.use_helper("cond");
         // `{(user) => …}`: the child is called with an accessor of `when`'s
         // value, truthy while the branch shows (Solid's `<Show>`); `when`
-        // is read through it, once per read.
+        // is read through it, once per read. Once `when` turns falsy the
+        // branch is disposed, but its `cleanup()`s and its children's prop
+        // getters can still read the accessor: it keeps the branch's last
+        // truthy value (the `NonNullable<T>` it is typed as). Each branch
+        // made keeps its own, so a closed branch holds nothing.
         if lone_function_child(&el.children) {
             let mut render = String::new();
             for child in el.children {
@@ -1268,7 +1284,10 @@ impl<'a> Compiler<'a, '_> {
                     render = g.hole(e);
                 }
             }
-            let then = format!("() => ({render})({HOLE}w)");
+            let then = format!(
+                "() => {{ let {HOLE}l; return ({render})(() => {{ const {HOLE}x = {HOLE}w(); \
+                 return {HOLE}x ? ({HOLE}l = {HOLE}x) : {HOLE}l; }}); }}"
+            );
             let branches = match get("else") {
                 Some(otherwise) => format!("{then}, () => {otherwise}"),
                 None => then,
@@ -1307,7 +1326,7 @@ impl<'a> Compiler<'a, '_> {
         let mut render = None;
         for child in el.children {
             match child {
-                JSXChild::Text(t) if clean_text(&t.value).is_none() => {}
+                blank if is_blank_child(&blank) => {}
                 JSXChild::ExpressionContainer(c) if render.is_none() => {
                     if let Some(e) = self.expression(c.unbox().expression) {
                         render = Some(g.hole(e));
@@ -1337,17 +1356,27 @@ impl<'a> Compiler<'a, '_> {
     }
 }
 
-/// Whether `children` are one function written in place, whitespace aside
-/// (`<If>`'s `{(value) => …}`).
+/// Whether `children` are one function written in place, whitespace and
+/// `{/* comments */}` aside (`<If>`'s `{(value) => …}`).
 fn lone_function_child(children: &[JSXChild<'_>]) -> bool {
-    let mut meaningful = children
-        .iter()
-        .filter(|c| !matches!(c, JSXChild::Text(t) if clean_text(&t.value).is_none()));
+    let mut meaningful = children.iter().filter(|c| !is_blank_child(c));
     match (meaningful.next(), meaningful.next()) {
         (Some(JSXChild::ExpressionContainer(c)), None) => matches!(
             c.expression,
             JSXExpression::ArrowFunctionExpression(_) | JSXExpression::FunctionExpression(_)
         ),
+        _ => false,
+    }
+}
+
+/// Whitespace text or an empty `{/* comment */}`: children that render
+/// nothing, as TypeScript ignores them.
+fn is_blank_child(child: &JSXChild<'_>) -> bool {
+    match child {
+        JSXChild::Text(t) => clean_text(&t.value).is_none(),
+        JSXChild::ExpressionContainer(c) => {
+            matches!(c.expression, JSXExpression::EmptyExpression(_))
+        }
         _ => false,
     }
 }
@@ -1764,6 +1793,28 @@ mod tests {
     }
 
     #[test]
+    fn spacing_between_children_stays_only_where_text_shows() {
+        // A space between elements on one line used to be reported as unshown
+        // text, with a reversed label span (a panic in debug builds).
+        let code = flat(
+            &compile(
+                r#"import { Text, View } from "nsh";
+            export const a = <View><Text>a</Text> <Text>b</Text></View>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(!code.contains(r#"(" ")"#), "{code}");
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            export const a = <Text><Text>a</Text> <Text>b</Text></Text>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(code.contains(r#"(" ")"#), "{code}");
+    }
+
+    #[test]
     fn an_if_with_a_function_child_hands_it_an_accessor_of_when() {
         let code = flat(
             &compile(
@@ -1776,12 +1827,61 @@ mod tests {
             .unwrap(),
         );
         assert!(
-            code.contains("((__nsh_hw) => _$cond(__nsh_hw, () => ((u) => (() => {"),
+            code.contains(
+                "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {"
+            ),
             "{code}"
         );
-        // Called with the accessor; `else` as it was; `when` read through it.
-        assert!(code.contains("})())(__nsh_hw), () => (() => {"), "{code}");
+        // Called with an accessor that reads `when` and, once it turns
+        // falsy, keeps the branch's last truthy value; `else` as it was.
+        assert!(
+            code.contains(
+                "})())(() => { const __nsh_hx = __nsh_hw(); \
+                 return __nsh_hx ? __nsh_hl = __nsh_hx : __nsh_hl; }); }, () => (() => {"
+            ),
+            "{code}"
+        );
         assert!(code.contains("))(() => user());"), "{code}");
+    }
+
+    #[test]
+    fn comments_beside_a_function_child_leave_it_alone() {
+        for children in [
+            "{/* name */}\n{(u) => <Text>{u().name}</Text>}",
+            "{(u) => <Text>{u().name}</Text>}\n{/* name */}",
+            "\n  {/* a */}\n  {(u) => <Text>{u().name}</Text>}\n  {/* b */}\n",
+        ] {
+            let code = flat(
+                &compile(&format!(
+                    r#"import {{ Text }} from "nsh";
+            declare const user: () => {{ name: string }} | null, items: () => {{ name: string }}[];
+            export const a = <If when={{user()}}>{children}</If>;
+            export const b = <Each of={{items()}}>{children}</Each>;"#
+                ))
+                .unwrap(),
+            );
+            assert!(
+                code.contains(
+                    "((__nsh_hw) => _$cond(__nsh_hw, () => { let __nsh_hl; return ((u) => (() => {"
+                ),
+                "{children}: {code}"
+            );
+            assert!(
+                code.contains("_$each(() => items(), (u) => (() => {"),
+                "{children}: {code}"
+            );
+        }
+        // A function beside another real child is still a plain child.
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            declare const on: () => boolean;
+            export const a = <If when={on()}><Text>x</Text>{/* c */}{() => "y"}</If>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(code.contains("_$cond(() => on(), () => ["), "{code}");
+        assert!(!code.contains("__nsh_hw"), "{code}");
     }
 
     #[test]

@@ -14,39 +14,10 @@ drops, which run natively frame by frame, resizing splits and docks, opening and
 look is the app's: the tabs, the tab bars, the handles, the drop indicator and each panel's content are what the app
 renders and styles, and the area draws nothing of its own.
 
-```rust tabs
-use nsh_base::{
-    dock::{DockAreaLayout, DockLayout, DockPanel, DockPlacement, DockRegion, DockTab},
-    dock_area, theme,
-};
-use nsh_core::prelude::*;
-
-fn workspace() -> impl IntoElement {
-    let layout = signal(
-        DockAreaLayout::new(
-            DockLayout::h_split()
-                .child(DockLayout::tabs().panel("readme").panel("main"), None)
-                .child(DockLayout::tabs().panel("preview"), Some(px(320.0))),
-        )
-        .with_dock(DockPlacement::Left, DockRegion::new(DockLayout::tabs().panel("files")))
-        .with_dock(DockPlacement::Bottom, DockRegion::new(DockLayout::tabs().panel("terminal"))),
-    );
-    dock_area()
-        .layout(move || layout.get())
-        .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
-        .handle_style(|s| s.bg(move || theme().border()))
-        .tab_bar_style(|s| s.flex_row().border_b_1().border_color(move || theme().border()))
-        .tab_style(|s| s.px_3().py_1().selected(|s| s.bg(move || theme().muted())))
-        .render_tab(|tab: &DockTab| text(tab.panel.to_string()).text_sm().text_color(move || theme().foreground()))
-        .render_panel(|panel: &DockPanel| {
-            text(format!("{} content", panel.id)).p_4().text_color(move || theme().foreground())
-        })
-}
-```
-
 ```tsx tabs
 import { mount, signal, Text } from "nsh";
 import { DockArea, type DockAreaLayout } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 const titles: Record<string, string> = {
   files: "Files", readme: "README.md", main: "main.rs", preview: "Preview", terminal: "Terminal",
@@ -80,7 +51,41 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
+```rust tabs
+use nsh_base::{
+    dock::{DockAreaLayout, DockLayout, DockPanel, DockPlacement, DockRegion, DockTab},
+    dock_area, theme,
+};
+use nsh_core::prelude::*;
+
+fn workspace() -> impl IntoElement {
+    let layout = signal(
+        DockAreaLayout::new(
+            DockLayout::h_split()
+                .child(DockLayout::tabs().panel("readme").panel("main"), None)
+                .child(DockLayout::tabs().panel("preview"), Some(px(320.0))),
+        )
+        .with_dock(DockPlacement::Left, DockRegion::new(DockLayout::tabs().panel("files")))
+        .with_dock(DockPlacement::Bottom, DockRegion::new(DockLayout::tabs().panel("terminal"))),
+    );
+    dock_area()
+        .layout(move || layout.get())
+        .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
+        .handle_style(|s| s.bg(move || theme().border()))
+        .tab_bar_style(|s| s.flex_row().border_b_1().border_color(move || theme().border()))
+        .tab_style(|s| s.px_3().py_1().selected(|s| s.bg(move || theme().muted())))
+        .render_tab(|tab: &DockTab| text(tab.panel.to_string()).text_sm().text_color(move || theme().foreground()))
+        .render_panel(|panel: &DockPanel| {
+            text(format!("{} content", panel.id)).p_4().text_color(move || theme().foreground())
+        })
+}
 ```
 
 `DockArea` and the values it takes come from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust
@@ -162,6 +167,33 @@ The tabs are a row in a horizontal scroll view inside the bar: tabs that do not 
 bar's end, and the tab that becomes the displayed one is brought into view. The bar's classes style the bar itself,
 so space the tabs with `tabClass` (a margin), not with a `gap` on `tabBarClass`.
 
+`renderToolbar` renders the toolbar at the end of a group's tab bar for the group's displayed tab: that panel's
+actions, such as a button that adds a tab or a zoom button, as a GPUI dock panel's toolbar buttons. It gets the
+same `DockTab` as `renderTab` (`panel`, `group`, `index`, `zoomed`, ...), so a different panel shows different
+actions and the ref's `toggleZoom(tab.group)` acts on its group. It is a child of the tab bar after the tabs' scroll
+view, so it keeps its place while the tabs scroll. It takes the room the tabs leave in the bar, and never less than
+what it returns needs: `ml-auto` on what it returns pushes it to the end of the bar, and `flex-1` fills the rest of the
+bar, for a line under it that runs to the bar's end. In the compact presentation the one tab bar ends with the shown tab's.
+
+`renderTabBarPrefix` is its counterpart at the start of the bar, before the tabs' scroll view, with the same
+`DockTab`: room or controls that stay put while the tabs scroll, such as space for window controls over the
+top-left group only (`tabBarStyle` would give every group that space).
+
+```tsx
+renderToolbar={(tab) => (
+  <View class="ml-auto flex-row items-center gap-2 px-2">
+    {tab.panel === "editor" && (
+      <Button onPress={() => openFile(tab.group)}>
+        <Text>New</Text>
+      </Button>
+    )}
+    <Button onPress={() => area.toggleZoom(tab.group)}>
+      <Text>{tab.zoomed ? "Restore" : "Zoom"}</Text>
+    </Button>
+  </View>
+)}
+```
+
 ```tsx
 let area!: DockAreaRef;
 
@@ -193,10 +225,12 @@ A tab dragged over a group shows where it would land, and the drop puts it there
 | The middle of a group's content | Joins that group |
 | An edge of a group's content (its outer 35% on each side) | Splits that group: a new group of its own on that side |
 
-While a drag hovers, the area shows the drop indicator over the part of the group the panel would take (all of its
+While a drag hovers a group's content, the area shows the drop indicator over the part of the group the panel would take (all of its
 content to join, half of it to split): a part the
 app styles (`dropIndicatorClass`), with content of its own if the app renders some (`renderDropIndicator`, told the
-`group`, the `side` it splits off or the tab bar `index`). It moves to each new place natively, easing there and fading in on another group as the last one fades out (at once when the user asks for less motion). What follows the pointer or finger is the app's too
+`group` and the `side` it splits off). While a drag runs along a tab bar (the compact strip's too), the area draws an
+insertion line instead, between the tabs where the panel would land: a 2-point line as tall as the bar (across a
+vertical bar), in the theme's `ring` color, and the content is not tinted. It moves to each new place natively, easing there and fading in on another group as the last one fades out (at once when the user asks for less motion). What follows the pointer or finger is the app's too
 (`renderDragPreview`). A drop is one change of the layout, reported once; a drop that would change nothing changes nothing.
 
 A locked area, a zoomed one, and a group's last panel when nothing sits beside the group drag nothing.
@@ -334,7 +368,9 @@ rest of the area.
 | `panels` | `.panels(..)` | `DockPanelOptions[]` | `[]` | What each panel allows, by key: `closable`, `zoomable`, `visible`. |
 | `renderPanel` | `.render_panel(\|panel\| ..)` | `(panel: DockPanel) => JSX.Element` | none | A panel's content, by its key (`panel.id`). |
 | `renderTab` | `.render_tab(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | the key | What a tab shows. |
-| `renderDropIndicator` | `.render_drop_indicator(\|drop\| ..)` | `(drop: DockDropIndicator) => JSX.Element` | none | What is inside the drop indicator: `group`, `side`, `index`. |
+| `renderToolbar` | `.render_toolbar(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | none | The toolbar at the end of a group's tab bar, for its displayed tab: that panel's actions (a new tab, a zoom button). |
+| `renderTabBarPrefix` | `.render_tab_bar_prefix(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | none | What a group's tab bar starts with, before its tabs, for its displayed tab. |
+| `renderDropIndicator` | `.render_drop_indicator(\|drop\| ..)` | `(drop: DockDropIndicator) => JSX.Element` | none | What is inside the drop indicator over a group's content: `group`, `side` (not called over a tab bar, which shows the insertion line). |
 | `renderDock` | `.render_dock(\|dock\| ..)` | `(dock: DockInfo) => JSX.Element` | none | A dock's own chrome, before its layout: `placement`, `open` (shown in the current presentation), `size`, `collapsible`. |
 | `renderEmpty` | `.render_empty(\|placement\| ..)` | `(placement: DockPlacement) => JSX.Element` | none | What an empty center shows. |
 | `renderDragPreview` | `.render_drag_preview(\|tab\| ..)` | `(tab: DockTab) => JSX.Element` | none | What follows the pointer or finger while a tab is dragged. |
@@ -372,11 +408,13 @@ rest of the area.
 | A tab group | a region | `groupClass`, `groupStyle` | |
 | A tab bar | a group | `tabBarClass`, `tabBarStyle` | |
 | A tab | a tab bar | `tabClass`, `tabStyle`; `renderTab` | `selected:`, `active:`, `hover:` |
+| Tab bar prefix | the start of a tab bar | `renderTabBarPrefix` | |
+| Toolbar | the end of a tab bar | `renderToolbar` | |
 | A group's content | a group | `contentClass`, `contentStyle`; `renderPanel` | |
 | A handle's indicator | between a split's groups, at a dock's edge | `handleClass`, `handleStyle` | `group-hover:`, `group-active:` |
 | A handle's thumb | centered on a handle's line | `handleThumbClass`, `handleThumbStyle` | `group-hover:`, `group-active:` (pressed until the drag ends) |
 | A dock | an edge | `dockClass`, `dockStyle`; `renderDock` | |
-| The drop indicator | over a group during a drag | `dropIndicatorClass`, `dropIndicatorStyle`; `renderDropIndicator` | |
+| The drop indicator | over a group's content during a drag (a tab bar shows an insertion line) | `dropIndicatorClass`, `dropIndicatorStyle`; `renderDropIndicator` | |
 | The drag preview | under the pointer or finger | `renderDragPreview` | |
 | The empty center | the center | `renderEmpty` | |
 | A drawer, the sheet, the backdrop | over the center, compact | `drawerClass`, `sheetClass`, `backdropClass` (and their styles) | |
@@ -385,6 +423,8 @@ rest of the area.
 
 - Each tab is a tab with its selected state for screen readers, as [`Tab`](./tabs.md) is, and activating it selects
   it. Its label is the text `renderTab` draws.
+- Each group's content is a tab panel, which its tabs name as what they control: screen readers say they enter the
+  panel of the selected tab.
 - Every handle, between a split's groups and at each dock's edge, is an adjustable element labeled
   `handleAccessibilityLabel`. The handles between a split's groups are [Resizable](./resizable.md)'s: a screen reader
   moves them 10 points at a time, reported with `onLayoutChange`.

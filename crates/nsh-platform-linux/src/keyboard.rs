@@ -108,12 +108,20 @@ fn keyboard_parent(surface: &Surface, view: &NshView) -> Option<NshView> {
     (parent.id() != view.id() && parent.root() == view.root()).then_some(parent)
 }
 
+/// The core's logical content view of an unfocused window.
+fn key_start(surface: &Surface, view: &NshView) -> NshView {
+    let content = view.state().props.key_content;
+    content
+        .and_then(|id| surface.mounter.try_borrow().ok()?.views.get(&id).cloned())
+        .unwrap_or_else(|| view.clone())
+}
+
 /// Whether `view` or a logical ancestor hears a raw key event, or captures
 /// keys: only then does a key need a [`KeyEvent`], its capture rules and
 /// the per-key state. A view that hears none takes
 /// [`crate::key_focus`]'s original path, with nothing built.
 pub(crate) fn listens(surface: &Surface, view: &NshView) -> bool {
-    let mut current = Some(view.clone());
+    let mut current = Some(key_start(surface, view));
     while let Some(view) = current {
         {
             let state = view.state();
@@ -157,7 +165,7 @@ pub(crate) fn captures(
     group: i32,
 ) -> bool {
     let stroke = shortcut_stroke(view, event, keycode, state, group);
-    let mut current = Some(view.clone());
+    let mut current = Some(key_start(surface, view));
     while let Some(view) = current {
         let state = view.state();
         if !state.props.accessibility.state.disabled
@@ -169,6 +177,45 @@ pub(crate) fn captures(
         current = keyboard_parent(surface, &view);
     }
     false
+}
+
+/// The text input a typing key moves into: the first enabled `Input` inside
+/// the nearest enabled ancestor of `view` (itself included) whose
+/// `captureKeys` rule is `"text"`. `None` when no rule applies or the rule's
+/// view holds no enabled input.
+pub(crate) fn text_target(surface: &Surface, view: &NshView) -> Option<NshView> {
+    let mut current = Some(key_start(surface, view));
+    while let Some(view) = current {
+        let rule = {
+            let state = view.state();
+            !state.props.accessibility.state.disabled && state.props.key_capture.types_into_input()
+        };
+        if rule {
+            return first_input(&view);
+        }
+        current = keyboard_parent(surface, &view);
+    }
+    None
+}
+
+/// The first visible, enabled `Input` in `view`'s subtree, in tree order.
+fn first_input(view: &NshView) -> Option<NshView> {
+    for child in view.child_views() {
+        {
+            let state = child.state();
+            if state.style.hidden || state.props.accessibility.state.disabled {
+                continue;
+            }
+            if state.kind == ViewKind::Input {
+                drop(state);
+                return Some(child);
+            }
+        }
+        if let Some(input) = first_input(&child) {
+            return Some(input);
+        }
+    }
+    None
 }
 
 /// Reports a key transition to the focused view (`KeyDown` / `KeyUp`): the
@@ -255,7 +302,9 @@ fn effective_modifiers(
 /// A real key came up: clear its hold in `window` (whatever view heard its
 /// press) and report `KeyUp` to the view focused now, if any. A held
 /// modifier is tracked even when nothing has the focus or the key went to
-/// a native widget: the next raw event must carry it.
+/// a native widget: the next raw event must carry it. `event` is GDK's
+/// event of the release, which times it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn released(
     surface: &Surface,
     window: Option<&gtk::Window>,
@@ -264,6 +313,7 @@ pub(crate) fn released(
     keycode: u32,
     state: gdk::ModifierType,
     group: i32,
+    event: Option<&gdk::Event>,
 ) {
     track_modifiers(surface, keyval, keycode, false);
     // Only the window the key was pressed in loses its hold (another
@@ -289,7 +339,9 @@ pub(crate) fn released(
     }
     // The view focused now hears the release, even when the press went to
     // another view; its capture decision is the mounted policy now.
+    let time = crate::input::event_time(surface, event);
     let mut event = key_event(surface, keyval, keycode, state, KeyPhase::Up);
+    event.timestamp = time;
     event.default_prevented = captures(surface, view, &event, keycode, state, group);
     notify(surface, view, EventKind::KeyUp, event);
 }

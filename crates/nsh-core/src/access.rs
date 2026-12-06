@@ -23,8 +23,12 @@
 //! }
 //! ```
 //!
-//! `share` lets the app show the system's share sheet (`Share` of `nsh`,
-//! [`crate::share`]): what it shares leaves the app where the user sends
+//! `mediaLibrary` lets image, video and sound sources name Android
+//! MediaStore items (`content://media/…`), which the system grants by the
+//! app's own media permission (`READ_MEDIA_*`) item by item; other
+//! `content://` providers stay refused, as they can be other apps' files.
+//! `share` lets the app show the system's share sheet (`Share` of
+//! `nsh-extra`, which checks it): what it shares leaves the app where the user sends
 //! it, and the files it shares are also checked against `fs.read`.
 //! `openUrl` lets the app open URLs outside it (`openUrl` of `nsh/device`,
 //! [`crate::open_url`]: the browser, the mail or phone app, other apps'
@@ -40,15 +44,19 @@
 //! pages' own subresources are the web content's business); its `input`
 //! lets a web view's ref give the page trusted input (`sendInput`), which
 //! carries user activation and is granted only when declared, also for
-//! apps without a declaration. `host` lists
+//! apps without a declaration; its `runtimeOrigin` lets a web view's
+//! `allowOrigin` prop add one origin, decided while the app runs, to the
+//! hosts that web view may show ([`WebOrigin`]), also granted only when
+//! declared. `host` lists
 //! the functions of the embedding app `nsh/host` may call: names (1 to 128
 //! of `[A-Za-z0-9_.:-]`, without `..`; the core refuses calls of any other
 //! name), or prefixes of them ending in `*` (`true`: all of them); the
 //! host's events need no grant, the host sends them. `application` lets
 //! the app act on the application as a whole (`nsh/desktop`'s main window,
 //! application menu, tray, global shortcuts, `Application.quit`, `restart`
-//! and `setLaunchAtLogin`; context menus, shown in the app's own view, and
-//! the windows `windows` grants need none); `homeDir` lets `os.homedir()` tell the
+//! and `setLaunchAtLogin`, and `nsh/mobile`'s `AppSettings.open`, the app's
+//! page in the system's settings; context menus, shown in the app's own
+//! view, and the windows `windows` grants need none); `homeDir` lets `os.homedir()` tell the
 //! user's home directory. An app without `"capabilities"` (a standalone
 //! app, its developer's own) retains unrestricted HTTP, web views, the
 //! status bar, the clipboard, the picker, the share sheet, speech
@@ -565,6 +573,12 @@ thread_local! {
     static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How many local media paths this thread has resolved on the disk.
+#[cfg(test)]
+pub(crate) fn resolves() -> usize {
+    RESOLVES.with(std::cell::Cell::get)
+}
+
 /// Virtual browser paths use Unix roots. `Path::is_absolute` on
 /// wasm32-unknown-unknown always returns false because it has no OS prefix.
 pub(crate) fn absolute(path: &Path) -> bool {
@@ -639,6 +653,10 @@ pub struct Capabilities {
     /// Web views may take trusted input (`sendInput`, `webview.input`):
     /// never without a declaration ([`Capabilities::all`] leaves it off).
     pub webview_input: bool,
+    /// A web view's `allowOrigin` adds one origin to the hosts it may show
+    /// (`webview.runtimeOrigin`): never without a declaration
+    /// ([`Capabilities::all`] leaves it off).
+    pub webview_runtime_origin: bool,
     /// What web views' pages may capture (`webview.media`): never without a
     /// declaration ([`Capabilities::all`] leaves it empty).
     pub webview_media: Vec<WebMedia>,
@@ -649,11 +667,11 @@ pub struct Capabilities {
     /// The app may show the system's picker (`nsh/picker`): the files the
     /// user picks in it reach the app.
     pub picker: bool,
-    /// The app may show the system's share sheet (`Share` of `nsh`): the
+    /// The app may show the system's share sheet (`Share` of `nsh-extra`): the
     /// text, links and files it shares leave the app where the user sends
     /// them.
     pub share: bool,
-    /// The app may recognize the user's speech (`Speech` of `nsh`): the
+    /// The app may recognize the user's speech (`Speech` of `nsh-extra`): the
     /// microphone listens while a session runs, and the transcript reaches
     /// the app.
     pub speech: bool,
@@ -662,9 +680,14 @@ pub struct Capabilities {
     pub notifications: bool,
     /// The app may play sound (`Sound` and `AudioPlayer` of `nsh`).
     pub audio: bool,
-    /// The app may act on the application as a whole (`nsh/desktop`): the
-    /// main window, the application menu, the tray, global shortcuts,
-    /// quitting, restarting and launching at login.
+    /// Media sources may name Android MediaStore items
+    /// (`content://media/…`), which the system gates by the app's media
+    /// permission (`mediaLibrary`).
+    pub media_library: bool,
+    /// The app may act on the application as a whole: the main window, the
+    /// application menu, the tray, global shortcuts, quitting, restarting
+    /// and launching at login (`nsh/desktop`), and the app's page in the
+    /// system's settings (`nsh/mobile`'s `AppSettings`).
     pub application: bool,
     /// `os.homedir()` may tell the user's home directory.
     pub home_dir: bool,
@@ -676,7 +699,8 @@ pub struct Capabilities {
     /// `None`: none.
     pub open_url: Option<OpenUrlGrant>,
     /// The windows the app may open and what they may do (`nsh/desktop`'s
-    /// `Window`); `None`: none besides its main one.
+    /// `Window`); `None`: no window of the app's own. The first window needs
+    /// the grant too: no window is privileged.
     pub windows: Option<WindowsGrant>,
 }
 
@@ -691,10 +715,11 @@ pub struct WindowsGrant {
     pub kinds: Vec<crate::desktop::WindowKind>,
     /// The levels its windows may float at; empty: every level.
     pub levels: Vec<crate::desktop::WindowLevel>,
-    /// How many windows it may have open at once besides the main one;
+    /// How many windows it may have open at once, its first window included;
     /// `None`: any number.
     pub max: Option<u32>,
-    /// Overlays and click-through windows (`pointerEvents: "none"`).
+    /// Overlays and click-through windows (`pointerEvents: "none"` or
+    /// `"box-none"`).
     pub overlay: bool,
 }
 
@@ -776,6 +801,16 @@ pub(crate) fn media_grant_advice(uri: &str, base: Option<&str>) -> String {
     if media_capability(uri, base) == "fs" {
         return LOCAL_FILE_ADVICE.to_owned();
     }
+    if is_media_store(uri) {
+        return MEDIA_STORE_ADVICE.to_owned();
+    }
+    if let Some(scheme) = scheme_of(uri)
+        && !["http", "https", "ws", "wss"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return OTHER_SCHEME_ADVICE.to_owned();
+    }
     let unambiguous = !uri.contains('\\') && !uri.bytes().any(|b| b.is_ascii_control());
     if scheme_of(uri).is_none() && uri.starts_with("//") && unambiguous {
         let resolved = base
@@ -811,6 +846,13 @@ const ASSET_ADVICE: &str = "bundled files are named by a path inside the app's f
 /// [`media_grant_advice`] for a local file.
 const LOCAL_FILE_ADVICE: &str =
     "a local file is read under capabilities.fs.read in nsh.json: add a root that holds it";
+
+/// [`media_grant_advice`] for an Android MediaStore item.
+const MEDIA_STORE_ADVICE: &str = "a MediaStore item (content://media/…) is granted by \"mediaLibrary\": true in capabilities in nsh.json";
+
+/// [`media_grant_advice`] for a scheme no grant loads (`content:` of other
+/// providers, custom schemes): a host grant would not change it.
+const OTHER_SCHEME_ADVICE: &str = "media loads http(s) URLs, local files, asset:, data:, blob: and content://media/ items only: no grant loads this scheme";
 
 /// [`media_grant_advice`] for a protocol-relative source without a base.
 const NO_SCHEME_ADVICE: &str =
@@ -989,9 +1031,21 @@ fn scheme_of(uri: &str) -> Option<&str> {
 
 /// Whether an app without capabilities loads media source `uri`: as before
 /// its sources were read as WHATWG's parser reads them, anything without
-/// `://`, and URLs `allows_http` grants.
+/// `://`, Android MediaStore items, and URLs `allows_http` grants.
 fn media_as_written(uri: &str, allows_http: impl Fn(&str) -> bool) -> bool {
-    !uri.contains("://") || is_own_media(uri) || local_file(uri).is_some() || allows_http(uri)
+    !uri.contains("://")
+        || is_own_media(uri)
+        || local_file(uri).is_some()
+        || is_media_store(uri)
+        || allows_http(uri)
+}
+
+/// Whether `uri` is an Android MediaStore item (`content://media/…`). The
+/// OS gates it with the app's own media permission (`READ_MEDIA_*`), and
+/// `MediaPlayer` opens it through the provider (#4075). Other providers'
+/// `content://` URIs stay refused: they can be another app's files.
+pub(crate) fn is_media_store(uri: &str) -> bool {
+    starts_with_ignoring_case(uri, "content://media/")
 }
 
 /// `serialized`, or `written` when the two are the same.
@@ -1072,6 +1126,144 @@ fn read_url(url: &str) -> Result<UrlParts<'_>, Unread> {
     })
 }
 
+/// One origin a web view may show besides the hosts `webview.hosts`
+/// grants: its `allowOrigin`, for an origin known only while the app runs
+/// (a server the user named, a computer on the local network). Exact:
+/// the same scheme (`http` or `https`), the same host (ASCII, compared in
+/// lower case, never a subdomain or a suffix) and the same port (the
+/// scheme's default when none is written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl WebOrigin {
+    /// Reads `origin`, `scheme://host[:port]` with `http` or `https` and
+    /// nothing else: no user info, no path but `/`, no query or fragment,
+    /// an ASCII host (IDNA hosts are written in punycode) and no wildcard.
+    pub fn parse(origin: &str) -> Result<Self, String> {
+        let refused = |why: &str| Err(format!("`{origin}` is not an origin: {why}"));
+        let Some((scheme, rest)) = origin.split_once("://") else {
+            return refused("it is not `http://host` or `https://host`");
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return refused("its scheme is not http or https");
+        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, after) = rest.split_at(end);
+        if !matches!(after, "" | "/") {
+            return refused("it has a path, a query or a fragment");
+        }
+        if authority.contains('@') {
+            return refused("it has user info");
+        }
+        if !authority.is_ascii() || authority.contains('*') {
+            return refused("its host is not an ASCII host name or address");
+        }
+        let Ok(parts) = read_url(origin) else {
+            return refused("its host or port cannot be read");
+        };
+        let port = parts.port.unwrap_or(default_port(&scheme));
+        Ok(Self {
+            scheme,
+            host: parts.host,
+            port,
+        })
+    }
+
+    /// Whether `url` is at this origin: its scheme, host and port (the
+    /// scheme's default when it writes none). A `blob:` URL is at the
+    /// origin it embeds; an opaque one (`blob:null/…`) is at none.
+    pub fn contains(&self, url: &str) -> bool {
+        let url = blob_origin(url).unwrap_or(url);
+        read_url(url).is_ok_and(|parts| {
+            parts.scheme == self.scheme
+                && parts.host == self.host
+                && parts.port.unwrap_or(default_port(&parts.scheme)) == self.port
+        })
+    }
+}
+
+/// `scheme://host`, with `:port` when it is not the scheme's default.
+impl std::fmt::Display for WebOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}://{}", self.scheme, self.host)?;
+        if self.port != default_port(&self.scheme) {
+            write!(f, ":{}", self.port)?;
+        }
+        Ok(())
+    }
+}
+
+/// The hosts one web view may show and navigate to, narrower than the
+/// app's grant: its `allowNavigation`, the same host patterns as
+/// `webview.hosts` (`*`, `*.example.com`, a host name). It only takes
+/// away: an `http` or `https` URL must match one of them as well as be
+/// granted by the app's capabilities, and an empty list refuses every web
+/// page. URLs of other schemes (`about:blank`, the app's own `file://`
+/// page and URL schemes) are left to the app's rules. The check runs where
+/// the platform decides a navigation, before its request is made.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WebHosts(Vec<HostPattern>);
+
+impl WebHosts {
+    /// Reads `patterns`, failing on the first that is not a host pattern.
+    pub fn parse<S: AsRef<str>>(patterns: &[S]) -> Result<Self, String> {
+        patterns
+            .iter()
+            .map(|p| HostPattern::new(p.as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
+    }
+
+    /// Whether `url` stays within these hosts: true for a URL that is not
+    /// `http` or `https`.
+    pub fn allows(&self, url: &str) -> bool {
+        let url = blob_origin(url).unwrap_or(url);
+        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+        if !matches!(scheme.as_deref(), Some("http" | "https")) {
+            return true;
+        }
+        match read_url(url) {
+            Ok(parts) => self.0.iter().any(|h| h.matches(&parts.host)),
+            Err(Unread::Ambiguous(_)) => self.0.iter().any(HostPattern::is_any),
+            Err(Unread::NotUrl) => false,
+        }
+    }
+
+    /// The patterns, as written (lower case).
+    pub fn patterns(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(HostPattern::as_str)
+    }
+}
+
+/// The patterns one per line, which [`WebHosts::parse`] reads back after
+/// splitting the lines.
+impl std::fmt::Display for WebHosts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, p) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            f.write_str(p.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+/// The port a URL of `scheme` uses when it writes none (0: none).
+fn default_port(scheme: &str) -> u16 {
+    match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => 0,
+    }
+}
+
 /// The origin a `blob:` URL embeds (`blob:<origin>/<id>`, as
 /// `URL.createObjectURL` writes it), when `url` is one. A blob's origin is
 /// its creator's: a browser only makes a blob URL in the origin of the
@@ -1103,6 +1295,7 @@ impl Capabilities {
             speech: true,
             notifications: true,
             audio: true,
+            media_library: true,
             application: true,
             home_dir: true,
             open_url: Some(OpenUrlGrant::default()),
@@ -1159,7 +1352,7 @@ impl Capabilities {
     /// `dropped`: lenient, recording what unknown keys dropped; `None`:
     /// strict.
     fn parse(value: &Value, mut dropped: Option<&mut Vec<String>>) -> Result<Self, String> {
-        const KNOWN: [&str; 16] = [
+        const KNOWN: [&str; 17] = [
             "windows",
             "network",
             "webview",
@@ -1170,6 +1363,7 @@ impl Capabilities {
             "speech",
             "notifications",
             "audio",
+            "mediaLibrary",
             "application",
             "homeDir",
             "openUrl",
@@ -1267,7 +1461,7 @@ impl Capabilities {
             if check(
                 webview,
                 "capabilities.webview",
-                &["hosts", "input", "media"],
+                &["hosts", "input", "media", "runtimeOrigin"],
                 "capabilities.webview",
             )? {
                 caps.webview = Some(match webview.get("hosts") {
@@ -1278,6 +1472,11 @@ impl Capabilities {
                     caps.webview_input = input
                         .as_bool()
                         .ok_or("capabilities.webview.input must be a boolean")?;
+                }
+                if let Some(runtime_origin) = webview.get("runtimeOrigin") {
+                    caps.webview_runtime_origin = runtime_origin
+                        .as_bool()
+                        .ok_or("capabilities.webview.runtimeOrigin must be a boolean")?;
                 }
                 if let Some(media) = webview.get("media") {
                     caps.webview_media = strings(media, "capabilities.webview.media")?
@@ -1327,6 +1526,11 @@ impl Capabilities {
             caps.audio = audio
                 .as_bool()
                 .ok_or("capabilities.audio must be a boolean")?;
+        }
+        if let Some(media_library) = obj.get("mediaLibrary") {
+            caps.media_library = media_library
+                .as_bool()
+                .ok_or("capabilities.mediaLibrary must be a boolean")?;
         }
         if let Some(application) = obj.get("application") {
             caps.application = application
@@ -1571,6 +1775,9 @@ impl Capabilities {
             if self.webview_input {
                 w.insert("input".into(), true.into());
             }
+            if self.webview_runtime_origin {
+                w.insert("runtimeOrigin".into(), true.into());
+            }
             if !self.webview_media.is_empty() {
                 let media = self.webview_media.iter().map(|m| m.as_str().into());
                 w.insert("media".into(), Value::Array(media.collect()));
@@ -1592,6 +1799,9 @@ impl Capabilities {
         }
         if self.audio {
             obj.insert("audio".into(), true.into());
+        }
+        if self.media_library {
+            obj.insert("mediaLibrary".into(), true.into());
         }
         if self.application {
             obj.insert("application".into(), true.into());
@@ -1676,11 +1886,17 @@ fn valid_command(command: &str) -> bool {
         && !command.contains(['\0', '*'])
         // `absolute`, not `Path::is_absolute`: in the browser that is false for
         // every path, so `/bin/sh` refused the whole manifest and the app never
-        // started there.
-        && (absolute(Path::new(command))
+        // started there. A rooted path counts on Windows too, where
+        // `is_absolute` wants a drive (`/bin/sh`): one manifest serves every
+        // platform.
+        && (Path::new(command).has_root()
+            || absolute(Path::new(command))
             // A bare name has no drive (`C:git` is relative to the host's
             // directory on drive C).
-            || (!command.contains(['/', '\\', ':']) && command != "." && command != ".."))
+            || (!command.contains(['/', '\\', ':']) && command != "." && command != "..")
+            // A bundled file of the app's, run where the host put it
+            // (`process.run` of an `asset:/…` program resolves it there).
+            || command.starts_with("asset:/"))
 }
 
 fn validate_path_pattern(path: &str) -> Result<(), String> {
@@ -2259,6 +2475,9 @@ impl Access {
             return media_as_written(uri, |url| self.allows_http("GET", url))
                 .then_some(Cow::Borrowed(uri));
         }
+        if is_media_store(uri) {
+            return self.each(|c| c.media_library).then_some(Cow::Borrowed(uri));
+        }
         let file_url = starts_with_ignoring_case(uri, "file:");
         if (base.is_none() || file_url)
             && let Some(path) = local_file(uri)
@@ -2356,6 +2575,34 @@ impl Access {
         }
     }
 
+    /// Whether a web view may show (or navigate to) `url`, granted by
+    /// `webview.hosts` ([`Self::allows_webview`]) or, when the app may add
+    /// one at run time ([`Self::allows_runtime_origin`]), at `origin`, the
+    /// web view's own `allowOrigin`.
+    pub fn allows_webview_with(&self, url: &str, origin: Option<&WebOrigin>) -> bool {
+        self.allows_webview(url)
+            || origin.is_some_and(|o| self.allows_runtime_origin() && o.contains(url))
+    }
+
+    /// [`Self::allows_webview_with`], narrowed by the web view's own
+    /// `allowNavigation` (`hosts`, none: not narrowed). What a web view's
+    /// backend checks each top-level navigation with.
+    pub fn allows_webview_in(
+        &self,
+        url: &str,
+        origin: Option<&WebOrigin>,
+        hosts: Option<&WebHosts>,
+    ) -> bool {
+        hosts.is_none_or(|h| h.allows(url)) && self.allows_webview_with(url, origin)
+    }
+
+    /// Whether a web view's `allowOrigin` may add an origin to the hosts
+    /// it may show (`webview.runtimeOrigin`): declared and granted, never
+    /// by default.
+    pub fn allows_runtime_origin(&self) -> bool {
+        self.each(|c| c.webview.is_some() && c.webview_runtime_origin)
+    }
+
     /// Whether a web view's ref may give its page trusted input
     /// (`sendInput`): declared and granted, never by default.
     pub fn allows_web_input(&self) -> bool {
@@ -2423,8 +2670,8 @@ impl Access {
     /// Leaves out of `attributes` what the app's capabilities do not grant
     /// a window (an ungranted level, click-through without `overlay`) and
     /// returns their
-    /// names, for a warning. The main window needs no `windows` grant for
-    /// the rest.
+    /// names, for a warning. Without a `windows` grant only the defaults
+    /// remain; no window is privileged.
     pub fn deny_window_attributes(
         &self,
         attributes: &mut crate::desktop::WindowAttributes,
@@ -2457,7 +2704,7 @@ impl Access {
     }
 
     /// Whether the app may show the system's share sheet (`Share` of
-    /// `nsh`).
+    /// `nsh-extra`, which checks it).
     pub fn allows_share(&self) -> bool {
         self.each(|c| c.share)
     }
@@ -2472,7 +2719,8 @@ impl Access {
         self.each(|c| c.picker)
     }
 
-    /// Whether the app may recognize the user's speech (`Speech` of `nsh`).
+    /// Whether the app may recognize the user's speech (`Speech` of
+    /// `nsh-extra`, which checks it).
     pub fn allows_speech(&self) -> bool {
         self.each(|c| c.speech)
     }
@@ -2490,7 +2738,8 @@ impl Access {
 
     /// Whether the app may act on the application as a whole: the main
     /// window, the application menu, the tray, global shortcuts, quitting,
-    /// restarting and launching at login (`nsh/desktop`).
+    /// restarting and launching at login (`nsh/desktop`), and the app's page
+    /// in the system's settings (`nsh/mobile`'s `AppSettings`).
     pub fn allows_application(&self) -> bool {
         self.each(|c| c.application)
     }
@@ -2527,6 +2776,19 @@ pub fn resolve_reference(base: &str, location: &str) -> String {
     match url::Url::parse(base).and_then(|base| base.join(location)) {
         Ok(url) => url.into(),
         Err(_) => location.to_owned(),
+    }
+}
+
+/// Whether URLs `a` and `b` have the same origin (scheme, host and port,
+/// a scheme's default port included), as WHATWG's parser reads them. A URL
+/// it cannot read, or one with an opaque origin, shares none.
+pub fn is_same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            let origin = a.origin();
+            origin.is_tuple() && origin == b.origin()
+        }
+        _ => false,
     }
 }
 
@@ -2592,8 +2854,6 @@ mod tests {
             ]
         );
     }
-    use std::cell::Cell;
-
     use super::*;
 
     fn caps(json: &str) -> Capabilities {
@@ -2617,6 +2877,12 @@ mod tests {
             all.check_window(WindowKind::Normal, &click_through, 0)
                 .is_err()
         );
+        // Through where nothing in it takes the pointer: the same grant.
+        let box_none = WindowAttributes {
+            pointer_events: Some(WindowPointerEvents::BoxNone),
+            ..Default::default()
+        };
+        assert!(all.check_window(WindowKind::Popup, &box_none, 0).is_err());
         // Declared without `windows`: none.
         let declared = |json: &str| Access {
             declared: caps(json),
@@ -2642,6 +2908,11 @@ mod tests {
         assert!(
             overlay
                 .check_window(WindowKind::Overlay, &click_through, 0)
+                .is_ok()
+        );
+        assert!(
+            overlay
+                .check_window(WindowKind::Popup, &box_none, 0)
                 .is_ok()
         );
         // `set()` keeps what is granted and leaves out the rest.
@@ -3173,6 +3444,131 @@ mod tests {
             granted: Some(caps(r#"{ "host": ["bridge.*"] }"#)),
         };
         assert!(narrowed.allows_host("bridge.call") && !narrowed.allows_host("getUserInfo"));
+    }
+
+    #[test]
+    fn a_runtime_origin_is_exact() {
+        let o = |s: &str| WebOrigin::parse(s).unwrap();
+        let lan = o("http://192.168.1.5:9876");
+        for url in [
+            "http://192.168.1.5:9876/session-page/T/index.html",
+            "http://192.168.1.5:9876",
+            "HTTP://192.168.1.5:9876/x",
+            "blob:http://192.168.1.5:9876/6f3c2f0e",
+        ] {
+            assert!(lan.contains(url), "{url}");
+        }
+        for url in [
+            "http://192.168.1.5:9877/",
+            "https://192.168.1.5:9876/",
+            "http://a.192.168.1.5:9876/",
+            "http://192.168.1.5:9876@evil.com/",
+            "http://192.168.1.5:9876.evil.com/",
+            "blob:null/6f3c2f0e",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "http://192.168.1.5\\@evil.com:9876/",
+        ] {
+            assert!(!lan.contains(url), "{url}");
+        }
+        let named = o("https://Name.Example.net:443");
+        assert_eq!(named.to_string(), "https://name.example.net");
+        assert!(named.contains("https://name.example.net/x"));
+        assert!(named.contains("https://NAME.example.net:443/x"));
+        for url in [
+            "https://evil.name.example.net/",
+            "https://name.example.net.evil.com/",
+            "http://name.example.net/",
+        ] {
+            assert!(!named.contains(url), "{url}");
+        }
+        assert_eq!(o("http://h:80/").to_string(), "http://h");
+        assert_eq!(o("http://[::1]:8080").to_string(), "http://[::1]:8080");
+        for bad in [
+            "http://h/path",
+            "http://h?q",
+            "http://h#f",
+            "http://u@h",
+            "*",
+            "http://*",
+            "ftp://h",
+            "h:80",
+            "http://",
+            "http://h:99999",
+            "http://bücher.example",
+        ] {
+            assert!(WebOrigin::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn allow_navigation_only_narrows_a_web_view() {
+        let access = Access {
+            declared: caps(r#"{ "webview": { "hosts": ["*"] } }"#),
+            granted: None,
+        };
+        let hosts = WebHosts::parse(&["127.0.0.1", "*.localhost"]).unwrap();
+        let ok = |url: &str| access.allows_webview_in(url, None, Some(&hosts));
+        assert!(ok("http://127.0.0.1:8001/"));
+        assert!(ok("http://app.localhost:3000/a"));
+        assert!(ok("blob:http://127.0.0.1:8001/1234"));
+        assert!(!ok("http://127.0.0.1.evil.test:8002/leaked"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://localhost/"));
+        // Other schemes stay with the app's own rules.
+        assert!(ok("about:blank"));
+        // It never widens what the app grants.
+        let narrow = Access {
+            declared: caps(r#"{ "webview": { "hosts": ["example.com"] } }"#),
+            granted: None,
+        };
+        assert!(!narrow.allows_webview_in("http://127.0.0.1/", None, Some(&hosts)));
+        assert!(narrow.allows_webview_in("https://example.com/", None, None));
+        // An empty list refuses every web page.
+        let none = WebHosts::default();
+        assert!(!access.allows_webview_in("https://example.com/", None, Some(&none)));
+        // Bad patterns do not read; the written form reads back.
+        assert!(WebHosts::parse(&["http://127.0.0.1"]).is_err());
+        let text = hosts.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(WebHosts::parse(&lines).unwrap(), hosts);
+    }
+
+    #[test]
+    fn a_runtime_origin_needs_an_explicit_grant() {
+        let access = |json: &str| Access {
+            declared: caps(json),
+            granted: None,
+        };
+        let lan = WebOrigin::parse("http://192.168.1.5:9876").unwrap();
+        let page = "http://192.168.1.5:9876/index.html";
+        let declared = r#"{ "webview": { "hosts": ["127.0.0.1"], "runtimeOrigin": true } }"#;
+        assert!(access(declared).allows_runtime_origin());
+        assert!(access(declared).allows_webview_with(page, Some(&lan)));
+        assert!(!access(declared).allows_webview_with(page, None));
+        assert!(access(declared).allows_webview_with("http://127.0.0.1:1/", Some(&lan)));
+        // Not declared: the origin adds nothing, also for an app with every
+        // host's grant (which has the page through `hosts`).
+        let hosts = r#"{ "webview": { "hosts": ["127.0.0.1"] } }"#;
+        assert!(!access(hosts).allows_runtime_origin());
+        assert!(!access(hosts).allows_webview_with(page, Some(&lan)));
+        assert!(!Access::all().allows_runtime_origin());
+        assert!(Access::all().allows_webview_with(page, None));
+        assert!(
+            Capabilities::from_json(&serde_json::json!({ "webview": { "runtimeOrigin": 1 } }))
+                .is_err()
+        );
+        // It round-trips, and the embedding app may withhold it.
+        assert_eq!(
+            Capabilities::from_json(&caps(declared).to_json()),
+            Ok(caps(declared))
+        );
+        let narrowed = Access {
+            declared: caps(declared),
+            granted: Some(caps(r#"{ "webview": { "hosts": ["*"] } }"#)),
+        };
+        assert!(!narrowed.allows_runtime_origin());
     }
 
     #[test]
@@ -3889,7 +4285,7 @@ mod tests {
             granted: None,
         };
         let files = MediaFiles::new(&access, None, &TrustedPaths::default(), true);
-        let resolves = || RESOLVES.with(Cell::get);
+        let resolves = || RESOLVES.with(std::cell::Cell::get);
         let before = resolves();
         for outside in [
             root.join("elsewhere/x.png"),
@@ -4284,16 +4680,35 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn file_urls_name_their_decoded_path() {
-        assert_eq!(
-            file_url_path("file:///tmp/a%20b.png"),
-            Some(PathBuf::from("/tmp/a b.png"))
-        );
-        assert_eq!(
-            file_url_path("file://localhost/tmp/a.png"),
-            Some(PathBuf::from("/tmp/a.png"))
-        );
         #[cfg(unix)]
-        assert_eq!(file_url_path("file://host/tmp/a.png"), None);
+        {
+            assert_eq!(
+                file_url_path("file:///tmp/a%20b.png"),
+                Some(PathBuf::from("/tmp/a b.png"))
+            );
+            assert_eq!(
+                file_url_path("file://localhost/tmp/a.png"),
+                Some(PathBuf::from("/tmp/a.png"))
+            );
+            assert_eq!(file_url_path("file://host/tmp/a.png"), None);
+        }
+        #[cfg(windows)]
+        {
+            // A `file:` URL there names a drive: a path without one is no
+            // Windows path (this is what the URL standard says, and what
+            // the loaders resolve), and `localhost` is still no host to
+            // refuse.
+            assert_eq!(
+                file_url_path("file:///C:/a%20b.png"),
+                Some(PathBuf::from("C:\\a b.png"))
+            );
+            assert_eq!(
+                file_url_path("file://localhost/C:/a.png"),
+                Some(PathBuf::from("C:\\a.png"))
+            );
+            assert_eq!(file_url_path("file:///tmp/a.png"), None);
+            assert_eq!(file_url_path("file://localhost/tmp/a.png"), None);
+        }
         assert_eq!(file_url_path("not a url"), None);
         assert_eq!(file_url_path("https://a/b"), None);
     }
@@ -4385,6 +4800,63 @@ mod tests {
             Access::default().media_url("//bank.example/x.png", None, None),
             Some(std::borrow::Cow::Borrowed("//bank.example/x.png"))
         ));
+    }
+
+    #[test]
+    fn media_library_grants_media_store_items_only() {
+        let item = "content://media/external/video/media/1";
+        let access = |declared: serde_json::Value, granted: Option<serde_json::Value>| Access {
+            declared: Capabilities::from_json(&declared).unwrap(),
+            granted: granted.map(|g| Capabilities::from_json(&g).unwrap()),
+        };
+        let library = serde_json::json!({ "mediaLibrary": true, "network": { "hosts": ["*"] } });
+        let granted = access(library.clone(), None);
+        assert_eq!(granted.media_url(item, None, None).as_deref(), Some(item));
+        assert!(granted.allows_media("CONTENT://media/external/images/media/7"));
+        assert!(!granted.allows_media("content://com.other.app.files/secret"));
+        assert!(!granted.allows_media("content://media.evil/x"));
+        // The embedder must grant it too.
+        let denied = access(
+            library,
+            Some(serde_json::json!({ "network": { "hosts": ["*"] } })),
+        );
+        assert_eq!(denied.media_url(item, None, None), None);
+        // Serialized only when granted, and read back.
+        let caps = Capabilities::from_json(&serde_json::json!({ "mediaLibrary": true })).unwrap();
+        assert!(caps.media_library);
+        assert_eq!(caps.to_json()["mediaLibrary"], serde_json::json!(true));
+        assert!(
+            Capabilities::default()
+                .to_json()
+                .get("mediaLibrary")
+                .is_none()
+        );
+        assert!(Capabilities::from_json(&serde_json::json!({ "mediaLibrary": "yes" })).is_err());
+        assert_eq!(media_grant_advice(item, None), MEDIA_STORE_ADVICE);
+        assert_eq!(
+            media_grant_advice("content://com.other.app.files/secret", None),
+            OTHER_SCHEME_ADVICE
+        );
+    }
+
+    #[test]
+    fn an_app_without_capabilities_plays_media_store_items_only() {
+        let item = "content://media/external/video/media/1";
+        assert_eq!(
+            Access::default().media_url(item, None, None).as_deref(),
+            Some(item)
+        );
+        assert_eq!(
+            Access::default().media_url("content://com.other.app.files/secret", None, None),
+            None
+        );
+        let caps =
+            Capabilities::from_json(&serde_json::json!({ "network": { "hosts": ["*"] } })).unwrap();
+        let restricted = Access {
+            declared: caps,
+            granted: None,
+        };
+        assert_eq!(restricted.media_url(item, None, None), None);
     }
 
     #[test]

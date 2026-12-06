@@ -123,6 +123,44 @@ pub(crate) enum Named {
     Ref(RefTarget),
 }
 
+/// A Rust ref, as the element carrying it (a component's prop that names
+/// an element, set from Rust: `Some(error_line)`).
+impl From<ElementRef> for Option<ElementTarget> {
+    fn from(element: ElementRef) -> Self {
+        element.element_target()
+    }
+}
+
+/// `ViewRef`: a node JS passes (a `ref`), as a component's prop that names
+/// an element.
+impl super::JsValue for ElementTarget {
+    fn ts_type(_types: &mut super::TsTypes) -> String {
+        "ViewRef".into()
+    }
+
+    fn from_js(value: super::JsIn<'_>) -> Result<Self, super::PropError> {
+        value
+            .host()
+            .node(value.raw())
+            .map(Self::of_node)
+            .ok_or_else(|| value.expected("a node"))
+    }
+
+    /// The node's JS object (`null` while none carries it).
+    fn to_js<'a>(
+        &self,
+        host: &'a dyn super::JsHost,
+    ) -> Result<super::JsOwned<'a>, super::PropError> {
+        Ok(super::JsOwned::new(
+            host,
+            match self.node() {
+                Some(node) => host.node_value(node),
+                None => host.null(),
+            },
+        ))
+    }
+}
+
 impl ElementTarget {
     /// Node `node` (JS's ref).
     pub(crate) fn of_node(node: NodeId) -> Self {
@@ -217,10 +255,53 @@ impl ElementRef {
     /// count: it is going, and keys typed ahead (Down, then Return) move
     /// the focus to the item they choose in the commit that closes it. The
     /// last one asked for in a commit is the one that counts.
+    ///
+    /// On macOS and iOS, a popup opened by a pointer ([`Self::focus_back_origin`] called on
+    /// this element as it opened) gives the focus back where it was when
+    /// it opened instead, or takes it off the popup when nothing had it:
+    /// a pointer's press leaves the keyboard focus where it is, so the
+    /// trigger it pressed never had it.
     #[doc(hidden)]
     pub fn focus_back(&self, from: ElementRef) {
         let from = from.node();
-        self.reach(|to, executor| executor.act(Action::FocusBack { to, from }));
+        self.reach(|to, executor| {
+            executor.act(Action::FocusBack {
+                to,
+                from,
+                past: None,
+            })
+        });
+    }
+
+    /// [`Self::focus_back`], to the stop that comes after the element in
+    /// the Tab order (`forward`) or before it instead, as a Tab or
+    /// Shift+Tab pressed on it would move the focus: a menu Tab closes
+    /// moves the focus on from its trigger in that one press (WAI-ARIA's
+    /// menu button). The stops are those of the element's window (or the
+    /// dialog it is in), in the app's tree order, past `from` and wrapping
+    /// around at the ends; with no other stop, the element itself. On
+    /// every platform, whether its own toolkit or the core orders Tab:
+    /// the key itself stops at the popup, whose window may be the key one.
+    #[doc(hidden)]
+    pub fn focus_past(&self, from: impl Into<Option<ElementRef>>, forward: bool) {
+        let from = from.into().and_then(|from| from.node());
+        self.reach(|to, executor| {
+            executor.act(Action::FocusBack {
+                to,
+                from,
+                past: Some(forward),
+            })
+        });
+    }
+
+    /// A popup that gives the keyboard focus back to the element
+    /// ([`Self::focus_back`]) opens: the core notes the focus and whether
+    /// a pointer opened it, so a popup opened by the keyboard gives the
+    /// focus back to its trigger and, on macOS and iOS, one opened by a
+    /// pointer gives it back where it was.
+    #[doc(hidden)]
+    pub fn focus_back_origin(&self) {
+        self.reach(|to, executor| executor.act(Action::FocusOrigin { to }));
     }
 
     /// Ends the press going on in the element (or inside it) without its
@@ -235,6 +316,22 @@ impl ElementRef {
     /// takes presses.
     pub fn blur(&self) {
         self.send(Command::Blur);
+    }
+
+    /// Clears the selection of a selectable view the element is, is inside
+    /// or holds (TS: `ref.clearSelection()`): its texts lose the highlight
+    /// and the selectable view hears `on_text_selection_change` with
+    /// nothing selected.
+    pub fn clear_selection(&self) {
+        self.send(Command::ClearSelection);
+    }
+
+    /// Selects all the text of the selectable view the element is or is
+    /// inside (TS: `ref.selectAll()`), as the selection menu's Select All
+    /// does: its texts are highlighted, phones show the handles and the
+    /// edit menu, and the selectable view hears `on_text_selection_change`.
+    pub fn select_all(&self) {
+        self.send(Command::SelectAll);
     }
 
     /// Moves the screen reader's focus to the element (TS:

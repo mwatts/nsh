@@ -8,10 +8,17 @@
 //! batches find their surface).
 //!
 //! The status line ("Connecting…", "Building…") and the error overlay are
-//! AppKit views above the surface in [`AppView`]'s container. The status
-//! line lets the pointer through; the overlay takes it, and a click that
-//! selects no text dismisses it; its Copy button puts the error on the
-//! pasteboard. Cmd+R loads the latest build again.
+//! AppKit views above the surface: the status line and the update prompt
+//! in the app's own window the developer sees (an app mounting `<Window>`
+//! leaves the host's window hidden), the overlay in [`AppView`]'s
+//! container. The status line lets the pointer through; the overlay takes it, and a click that
+//! selects no text dismisses it; Cmd+C copies the selected text and the
+//! Copy action beside the title puts the whole error on the pasteboard. Cmd+R loads the latest build again.
+//!
+//! A build after the first does not interrupt the app: the client keeps it
+//! and the host shows a small "Update ready · Reload" button at the top
+//! center ([`DevEvent::UpdateReady`]); a click, or Cmd+R, applies it
+//! ([`DevClient::reload`]).
 
 use std::{
     cell::RefCell,
@@ -36,12 +43,15 @@ use objc2::{
     runtime::AnyObject, sel,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSColor, NSControl, NSEvent, NSEventMask,
+    NSAutoresizingMaskOptions, NSButton, NSColor, NSControl, NSCursor, NSEvent, NSEventMask,
     NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeightRegular, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSLineBreakMode, NSPasteboard, NSPasteboardTypeString,
     NSResponder, NSScrollView, NSText, NSTextField, NSTextView, NSView,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSMutableAttributedString, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
+    NSString,
+};
 use rustc_hash::FxHashMap;
 
 use crate::{app::AppView, image::AssetBase};
@@ -126,6 +136,7 @@ impl Drop for DevSession {
             .flatten();
         if let Some(ui) = &ui {
             hide_status(ui);
+            hide_prompt(ui);
             hide_error(ui);
         }
         drop(ui);
@@ -143,6 +154,10 @@ struct DevUi {
     latest: Option<(u64, u64, Bundle)>,
     /// The status line: a pill holding its label.
     status: Option<(Retained<NSView>, Retained<NSTextField>)>,
+    /// The update prompt, while a build waits for the developer.
+    prompt: Option<Retained<NSButton>>,
+    /// The session's client, which applies the build that waits.
+    client: std::sync::Weak<DevClient>,
     error: Option<Retained<NSView>>,
 }
 
@@ -158,6 +173,8 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         running: None,
         latest: None,
         status: None,
+        prompt: None,
+        client: std::sync::Weak::new(),
         error: None,
     }));
     SESSIONS.with(|s| s.borrow_mut().insert(key, ui.clone()));
@@ -175,29 +192,38 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         }
     });
 
-    let host = HostInfo {
-        device: device_name(),
-        platform: HostPlatform::MacOs,
-        bytecode_version: BYTECODE_VERSION.to_owned(),
-        ui_sets: crate::app::ui_sets()
-            .iter()
-            .flat_map(nsh_core::element::Registry::sets)
-            .filter_map(|set| set.specifier().map(str::to_owned))
-            .collect(),
-        tests: true,
-    };
-    // A test session (`nsh test --target macos`): the surface keeps the
-    // model the agent's steps see, from the first bundle on.
+    let mut host = HostInfo::new(HostPlatform::MacOs);
+    host.device = device_name();
+    host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.ui_sets = crate::app::ui_sets()
+        .iter()
+        .flat_map(nsh_core::element::Registry::sets)
+        .filter_map(|set| set.specifier().map(str::to_owned))
+        .collect();
+    host.tests = true;
+    host.attach = true;
+    host.reload_prompt = true;
+    // A test session (`nsh test --target macos`), or a development session
+    // `nsh test --attach` may drive: the surface keeps the model the agent's
+    // steps see, from the first bundle on. Only a test changes how the app
+    // runs (`Surface::testing`).
     let key_of_surface = surface.key();
-    let tester = nsh_testing::agent::Tester::new(move |model| {
+    let keep_model = move |model, testing| {
         DispatchQueue::main().exec_async(move || {
             if let Some(surface) = crate::surface::Surface::with_key(key_of_surface) {
-                surface.set_test_model(Some(model));
-                crate::system::testing_started(&surface);
+                surface.set_test_model(Some(model), testing);
+                if testing {
+                    crate::system::testing_started(&surface);
+                }
             }
         });
         Box::new(crate::agent::MacNative::new(key_of_surface))
-    });
+            as Box<dyn nsh_testing::agent::Native>
+    };
+    let tester = nsh_testing::agent::Tester::with_attach(
+        move |model| keep_model(model, true),
+        move |model| keep_model(model, false),
+    );
     let tests = tester.clone();
     let started = DevClient::start(url, host, move |event| {
         // Taken off the main queue: a step waits for what it does there.
@@ -221,6 +247,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
             let client = Arc::new(client);
             tester.set_client(&client);
             *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
+            ui.borrow_mut().client = Arc::downgrade(&client);
             *view.dev.borrow_mut() = Some(DevSession {
                 key,
                 _client: client,
@@ -285,7 +312,11 @@ fn reload_key(key: u64) -> Option<Retained<AnyObject>> {
             && let Some(ui) = session(key)
             && in_window(&ui, e)
         {
-            reload_latest(&ui);
+            if ui.borrow().prompt.is_some() {
+                apply_update(&ui);
+            } else {
+                reload_latest(&ui);
+            }
             return std::ptr::null_mut();
         }
         event.as_ptr()
@@ -301,10 +332,20 @@ fn in_window(ui: &RefCell<DevUi>, event: &NSEvent) -> bool {
         return false;
     };
     let mtm = MainThreadMarker::new().expect("main thread");
-    let ours = view.container().window();
-    event
-        .window(mtm)
-        .is_some_and(|w| ours.as_deref() == Some(&*w))
+    let Some(window) = event.window(mtm) else {
+        return false;
+    };
+    [view.container().window(), overlay_container(&view).window()]
+        .iter()
+        .any(|ours| ours.as_deref() == Some(&*window))
+}
+
+/// Where the status line and the update prompt go: the app's own window
+/// the developer sees (an app mounting `<Window>` shows nothing in the
+/// host's window, which stays hidden), else the host's container.
+fn overlay_container(view: &AppView) -> Retained<NSView> {
+    crate::window::visible_container(view.surface())
+        .unwrap_or_else(|| Retained::from(view.container()))
 }
 
 fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
@@ -313,6 +354,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
         DevEvent::Disconnected => show_status(ui, "Dev server disconnected — reconnecting…"),
         // The client's thread hands them to the test agent.
         DevEvent::Testing
+        | DevEvent::Attachable
         | DevEvent::Step { .. }
         | DevEvent::TestSetup { .. }
         | DevEvent::Fetch { .. } => {}
@@ -339,6 +381,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             view.load(app);
         }
         DevEvent::Building => show_status(ui, "Building…"),
+        DevEvent::UpdateReady => {
+            hide_status(ui);
+            show_prompt(ui);
+        }
         DevEvent::BuildFailed(message) => {
             hide_status(ui);
             show_error(ui, "Build failed", &message, false)
@@ -355,8 +401,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             source_map,
             capabilities,
             app_id,
+            url_schemes,
             limits,
             window,
+            application,
         } => {
             hide_status(ui);
             let mut bundle = match format {
@@ -383,8 +431,11 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             }
             // The window is open already: the engine applies its
             // attributes with the first commit.
-            bundle = bundle.with_main_window(window.as_deref());
+            bundle = bundle
+                .with_main_window(window.as_deref())
+                .with_application(application.as_deref());
             bundle = match bundle
+                .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
                 .with_capabilities_json(capabilities.as_deref())
             {
@@ -406,6 +457,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             }
             let Some(view) = view else { return };
             log::info!("loading build {version}");
+            hide_prompt(ui);
             hide_error(ui);
             view.set_limits(limits);
             let app = App::Js(bundle);
@@ -442,9 +494,12 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 log::info!("updating to build {version}");
                 ui.borrow_mut().running = Some((session, version));
                 hide_status(ui);
+                hide_prompt(ui);
                 hide_error(ui);
             }
         }
+        // Events added later for other hosts (`DevEvent` is non-exhaustive).
+        _ => {}
     }
 }
 
@@ -454,7 +509,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
 fn app_came(view: &AppView, app: &App) {
     let visible = app
         .main_window()
-        .is_none_or(nsh_core::desktop::MainWindowOptions::visible_at_launch);
+        .is_some_and(nsh_core::desktop::MainWindowOptions::visible_at_launch);
     crate::app::dev_app_came(view.surface(), visible);
 }
 
@@ -522,7 +577,7 @@ fn show_status(ui: &RefCell<DevUi>, text: &str) {
     let Some(view) = ui.view.upgrade() else {
         return;
     };
-    let container = view.container();
+    let container = overlay_container(&view);
     let (pill, label) = match &ui.status {
         Some((pill, label)) => (pill.clone(), label.clone()),
         None => {
@@ -543,11 +598,13 @@ fn show_status(ui: &RefCell<DevUi>, text: &str) {
             label.setTextColor(Some(&NSColor::whiteColor()));
             label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
             pill.addSubview(&label);
-            container.addSubview(&pill);
             ui.status = Some((pill.clone(), label.clone()));
             (pill, label)
         }
     };
+    if crate::view::superview(&pill).as_deref() != Some(&*container) {
+        container.addSubview(&pill);
+    }
     label.setStringValue(&NSString::from_str(text));
     // Centered at the top, at most the width of the view less margins.
     let bounds = container.bounds();
@@ -580,6 +637,114 @@ fn show_status(ui: &RefCell<DevUi>, text: &str) {
         NSPoint::new(STATUS_PADDING.0, STATUS_PADDING.1),
         NSSize::new(width, fit.height),
     ));
+}
+
+define_class!(
+    /// The update prompt: a small capsule button applying the build that
+    /// waits ([`DevEvent::UpdateReady`]).
+    #[unsafe(super(NSButton, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = u64]
+    #[name = "NshDevReload"]
+    struct ReloadButton;
+
+    unsafe impl NSObjectProtocol for ReloadButton {}
+
+    impl ReloadButton {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(reload:))]
+        fn reload(&self, _sender: Option<&AnyObject>) {
+            if let Some(ui) = session(*self.ivars()) {
+                apply_update(&ui);
+            }
+        }
+    }
+);
+
+/// What the update prompt says.
+const PROMPT_TITLE: &str = "Update ready · Reload";
+
+/// Shows the update prompt at the top center, clear of the window's
+/// corners (its traffic lights, a custom title bar's buttons): AppKit's
+/// inline capsule, which follows light and dark appearance, highlights when
+/// pressed and takes keyboard focus.
+fn show_prompt(ui: &RefCell<DevUi>) {
+    let mut state = ui.borrow_mut();
+    let Some(view) = state.view.upgrade() else {
+        return;
+    };
+    let container = overlay_container(&view);
+    let button = match &state.prompt {
+        Some(button) => button.clone(),
+        None => {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let button = ReloadButton::alloc(mtm).set_ivars(state.key);
+            // SAFETY: NSButton's designated initializer.
+            let button: Retained<ReloadButton> =
+                unsafe { msg_send![super(button), initWithFrame: NSRect::ZERO] };
+            let button: Retained<NSButton> = Retained::into_super(button);
+            button.setBezelStyle(objc2_app_kit::NSBezelStyle::Badge);
+            button.setControlSize(objc2_app_kit::NSControlSize::Small);
+            button.setTitle(&NSString::from_str(PROMPT_TITLE));
+            if let Some(image) =
+                objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("arrow.clockwise"),
+                    None,
+                )
+            {
+                button.setImage(Some(&image));
+                button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            button.setToolTip(Some(&NSString::from_str("Apply the latest build (⌘R)")));
+            // SAFETY: the button is its own target (controls do not retain
+            // their target) and implements the action.
+            unsafe {
+                button.setTarget(Some(&button));
+                button.setAction(Some(sel!(reload:)));
+            }
+            button.sizeToFit();
+            state.prompt = Some(button.clone());
+            button
+        }
+    };
+    if crate::view::superview(&button).as_deref() != Some(&*container) {
+        container.addSubview(&button);
+    }
+    let bounds = container.bounds();
+    let size = button.frame().size;
+    // The container is not flipped: y grows upwards.
+    button.setFrame(NSRect::new(
+        NSPoint::new(
+            ((bounds.size.width - size.width) / 2.0).round(),
+            bounds.size.height - 10.0 - size.height,
+        ),
+        size,
+    ));
+    button.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMinXMargin
+            | NSAutoresizingMaskOptions::ViewMaxXMargin
+            | NSAutoresizingMaskOptions::ViewMinYMargin,
+    );
+}
+
+fn hide_prompt(ui: &RefCell<DevUi>) {
+    if let Some(button) = ui.borrow_mut().prompt.take() {
+        button.removeFromSuperview();
+    }
+}
+
+/// The developer chose to reload: the client applies the build that waits,
+/// or has the session start again after a change to the app's Rust code.
+fn apply_update(ui: &RefCell<DevUi>) {
+    let client = ui.borrow().client.upgrade();
+    hide_prompt(ui);
+    if let Some(client) = client {
+        client.reload();
+    }
 }
 
 fn hide_status(ui: &RefCell<DevUi>) {
@@ -675,19 +840,50 @@ define_class!(
             pasteboard.setString_forType(&NSString::from_str(self.ivars()), unsafe {
                 NSPasteboardTypeString
             });
-            self.setTitle(&NSString::from_str("Copied"));
+            set_copy_label(self, "Copied");
+        }
+
+        /// The default arrow, as over any button: the text view around it
+        /// would otherwise show its I-beam.
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            self.addCursorRect_cursor(self.bounds(), &NSCursor::arrowCursor());
         }
     }
 );
 
-/// Adds the Copy button for `text` to the top right corner of `overlay`.
-fn add_copy_button(overlay: &NSView, text: String, mtm: MainThreadMarker) {
+/// Sets the Copy button's label: quiet text, no bezel, readable on the
+/// overlay's dark fill.
+fn set_copy_label(button: &NSButton, label: &str) {
+    let title = NSMutableAttributedString::from_nsstring(&NSString::from_str(label));
+    let whole = NSRange::new(0, label.encode_utf16().count());
+    // SAFETY: AppKit's attribute name and weight constants.
+    unsafe {
+        title.addAttribute_value_range(
+            NSForegroundColorAttributeName,
+            &NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.7),
+            whole,
+        );
+        title.addAttribute_value_range(
+            NSFontAttributeName,
+            &NSFont::systemFontOfSize_weight(11.0, NSFontWeightSemibold),
+            whole,
+        );
+    }
+    button.setAttributedTitle(&title);
+}
+
+/// Adds the Copy button for `text` to `view` (the error text, flipped),
+/// on the title's line just after it: it scrolls with the text and keeps
+/// clear of the window's corners, where a custom title bar puts its
+/// buttons.
+fn add_copy_button(view: &NSTextView, title_len: usize, text: String, mtm: MainThreadMarker) {
     let button = CopyButton::alloc(mtm).set_ivars(text);
     // SAFETY: NSButton's designated initializer.
     let button: Retained<CopyButton> =
         unsafe { msg_send![super(button), initWithFrame: NSRect::ZERO] };
-    button.setTitle(&NSString::from_str("Copy"));
-    button.setBezelStyle(NSBezelStyle::Push);
+    button.setBordered(false);
+    set_copy_label(&button, "Copy");
     // SAFETY: the button is its own target (controls do not retain their
     // target) and implements the action.
     unsafe {
@@ -695,24 +891,33 @@ fn add_copy_button(overlay: &NSView, text: String, mtm: MainThreadMarker) {
         button.setAction(Some(sel!(copyError:)));
     }
     button.sizeToFit();
-    // Wide enough for "Copied" too, so the button keeps its size.
+    // The title's line, in the text view's (flipped) coordinates.
+    // SAFETY: plain getters; the text view keeps both.
+    let line = unsafe {
+        match (view.layoutManager(), view.textContainer()) {
+            (Some(layout), Some(container)) => {
+                let glyphs = layout.glyphRangeForCharacterRange_actualCharacterRange(
+                    NSRange::new(0, title_len),
+                    std::ptr::null_mut(),
+                );
+                layout.boundingRectForGlyphRange_inTextContainer(glyphs, &container)
+            }
+            _ => NSRect::ZERO,
+        }
+    };
+    let origin = view.textContainerOrigin();
     let size = NSSize::new(
-        button.frame().size.width.max(84.0),
+        button.frame().size.width.max(52.0),
         button.frame().size.height,
     );
-    let bounds = overlay.bounds();
-    // Unflipped: the top is the high y. Clear of the vertical scroller.
     button.setFrame(NSRect::new(
         NSPoint::new(
-            bounds.size.width - size.width - 28.0,
-            bounds.size.height - size.height - 14.0,
+            origin.x + line.origin.x + line.size.width + 12.0,
+            origin.y + line.origin.y + (line.size.height - size.height) / 2.0,
         ),
         size,
     ));
-    button.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
-    );
-    overlay.addSubview(&button);
+    view.addSubview(&button);
 }
 
 /// Shows `title` and `message` over the whole app; a click dismisses it
@@ -792,11 +997,11 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
             let ranges = [
                 (
                     NSRange::new(0, title_len),
-                    NSFont::systemFontOfSize_weight(16.0, NSFontWeightSemibold),
+                    NSFont::systemFontOfSize_weight(14.0, NSFontWeightSemibold),
                 ),
                 (
                     NSRange::new(message_at, units(message)),
-                    NSFont::monospacedSystemFontOfSize_weight(12.0, NSFontWeightRegular),
+                    NSFont::monospacedSystemFontOfSize_weight(11.0, NSFontWeightRegular),
                 ),
                 (
                     NSRange::new(hint_at, units(hint)),
@@ -826,9 +1031,14 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     }
     text.sizeToFit();
     scroll.setDocumentView(Some(&text));
+    add_copy_button(&text, title_len, format!("{title}\n\n{message}"), mtm);
     overlay.addSubview(&scroll);
-    add_copy_button(&overlay, format!("{title}\n\n{message}"), mtm);
     container.addSubview(&overlay);
+    // Cmd+C copies the selected text.
+    if let Some(window) = container.window() {
+        let responder: &NSResponder = &text;
+        let _ = crate::popup::make_first_responder(&window, Some(responder));
+    }
     ui.borrow_mut().error = Some(overlay);
     // The status line stays above the overlay.
     if let Some((pill, _)) = &ui.borrow().status {

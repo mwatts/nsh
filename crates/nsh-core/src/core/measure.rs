@@ -3,9 +3,9 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
-use super::{Core, Key, Kind, NO_KEY};
+use super::{Core, Key, Kind, NO_KEY, list::ListState};
 use crate::{
-    EventPayload, JsonValue, PayloadValue,
+    EventPayload, HeaderSlot, JsonValue, PayloadValue,
     geometry::{Bounds, Point, Points, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
@@ -98,7 +98,7 @@ struct PointerHit {
     inner: Point<Points>,
 }
 
-fn valid(r: &Bounds<Points>) -> bool {
+pub(super) fn valid(r: &Bounds<Points>) -> bool {
     !(r.origin.x.0.is_nan()
         || r.origin.y.0.is_nan()
         || r.size.width.0.is_nan()
@@ -169,11 +169,22 @@ impl<M: TextEngine> Core<M> {
         if !inside && (clips || pointer == PointerEvents::BoxOnly) {
             return None;
         }
+        // Outside its `clipPath`, neither the view nor anything in it.
+        if node
+            .view_style
+            .clip_path()
+            .is_some_and(|c| !c.contains(size, p))
+        {
+            return None;
+        }
         let inner = match node.scroll.as_deref() {
-            Some(scroll) => point(
-                Points((p.x.0 + scroll.offset.0) / scroll.zoom),
-                Points((p.y.0 + scroll.offset.1) / scroll.zoom),
-            ),
+            Some(scroll) => {
+                let (sx, sy) = self.content_offset(node, scroll);
+                point(
+                    Points((p.x.0 + sx) / scroll.zoom),
+                    Points((p.y.0 + sy) / scroll.zoom),
+                )
+            }
             None => p,
         };
         Some(PointerHit {
@@ -345,6 +356,64 @@ impl<M: TextEngine> Core<M> {
         text
     }
 
+    /// The content offset `scroll` shows with this commit: the platform's
+    /// last report, plus the instant scrolls the core sent or queued which
+    /// that report does not count yet. An animated scroll not applied yet
+    /// has not moved the content; its movement is what the platform
+    /// reports while it runs. The cross axis is the reported one. Uses
+    /// `node.list` when `node` is a list (plain scroll views have `None`).
+    pub(super) fn content_offset(
+        &self,
+        node: &super::Node,
+        scroll: &super::ScrollState,
+    ) -> (f32, f32) {
+        let list = node.list.as_deref();
+        // Nothing sent or queued is unreported: what shows is the report.
+        // A list keeps the scrolls it issued in its own `pending`.
+        if list.is_none_or(ListState::settled)
+            && scroll.asked.is_none()
+            && scroll.pending.is_empty()
+        {
+            return scroll.offset;
+        }
+        let reported = if scroll.horizontal {
+            scroll.offset.0
+        } else {
+            scroll.offset.1
+        };
+        let shown = match list.filter(|list| !list.parent) {
+            Some(list) => list.shown_offset(reported),
+            None => super::list::replay_shown(reported, &scroll.pending),
+        };
+        let shown = scroll.asked.as_ref().map_or(shown, |asked| {
+            asked.shown(shown, super::parent_viewport::scroll_bounds(node))
+        });
+        if scroll.horizontal {
+            (shown, scroll.offset.1)
+        } else {
+            (scroll.offset.0, shown)
+        }
+    }
+
+    /// Whether view `key` is a root view of its own, so positions in it do
+    /// not add its ancestors': modals, input accessories and the header
+    /// items a native header places. A screen's drawn `header` slot (no
+    /// native header, as on desktop) is a view in its screen.
+    fn own_root_view(&self, key: Key) -> bool {
+        let n = &self.nodes[key as usize];
+        match n.kind {
+            Kind::Modal | Kind::InputAccessory => true,
+            Kind::HeaderItem => {
+                self.native_header()
+                    || !n
+                        .root
+                        .as_ref()
+                        .is_some_and(|r| r.slot == HeaderSlot::Header)
+            }
+            _ => false,
+        }
+    }
+
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
     pub fn measure(&self, id: NodeId) -> Option<Measurement> {
@@ -363,10 +432,7 @@ impl<M: TextEngine> Core<M> {
             let n = &self.nodes[k as usize];
             // Modals (and the views UIKit places) are root views of their
             // own: positions are in them. A screen fills its stack.
-            if matches!(
-                n.kind,
-                Kind::Modal | Kind::HeaderItem | Kind::InputAccessory
-            ) {
+            if self.own_root_view(k) {
                 break;
             }
             // Spans and raw text have no view; text attachments are placed
@@ -383,10 +449,13 @@ impl<M: TextEngine> Core<M> {
             if parent == NO_KEY {
                 break;
             }
-            // In a scroll view's content: where the content is now.
-            if let Some(scroll) = self.nodes[parent as usize].scroll.as_deref() {
-                x = x * scroll.zoom - scroll.offset.0;
-                y = y * scroll.zoom - scroll.offset.1;
+            // In a scroll view's content: where the content shows with
+            // this batch (`Core::content_offset`).
+            let parent_node = &self.nodes[parent as usize];
+            if let Some(scroll) = parent_node.scroll.as_deref() {
+                let (sx, sy) = self.content_offset(parent_node, scroll);
+                x = x * scroll.zoom - sx;
+                y = y * scroll.zoom - sy;
             }
             k = parent;
         }
@@ -460,10 +529,7 @@ impl<M: TextEngine> Core<M> {
         let (mut width, mut height) = (size.width.0, size.height.0);
         while k != NO_KEY {
             let n = &self.nodes[k as usize];
-            if matches!(
-                n.kind,
-                Kind::Modal | Kind::HeaderItem | Kind::InputAccessory
-            ) {
+            if self.own_root_view(k) {
                 break;
             }
             if n.layout.is_some() && valid(&n.frame) {

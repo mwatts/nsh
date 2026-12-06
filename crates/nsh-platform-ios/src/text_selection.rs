@@ -20,9 +20,9 @@ use objc2::{
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSRange, NSString};
 use objc2_ui_kit::{
-    NSWritingDirection, UITextInput, UITextInputDelegate, UITextInputStringTokenizer,
-    UITextInteraction, UITextInteractionMode, UITextLayoutDirection, UITextPosition, UITextRange,
-    UITextSelectionRect, UIView,
+    NSWritingDirection, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UITextInput,
+    UITextInputDelegate, UITextInputStringTokenizer, UITextInteraction, UITextInteractionMode,
+    UITextLayoutDirection, UITextPosition, UITextRange, UITextSelectionRect, UIView,
 };
 
 use crate::{
@@ -156,6 +156,8 @@ pub(crate) struct Selection {
     /// The text as UIKit reads it (made on first use).
     text: RefCell<Option<Retained<NSString>>>,
     tokenizer: RefCell<Option<Retained<UITextInputStringTokenizer>>>,
+    /// The haptic of a long press selecting (made on first use).
+    feedback: RefCell<Option<Retained<UIImpactFeedbackGenerator>>>,
 }
 
 impl Selection {
@@ -228,8 +230,9 @@ impl TextView {
         self.ivars().selection.range.get() == Some((0, self.text_length()))
     }
 
-    /// The selected text, without the placeholders of attachments and
-    /// hidden runs (`None` when nothing is left of it).
+    /// The selected text as a copy gives it
+    /// ([`nsh_core::AttributedText::copied_text`]; `None` when nothing is
+    /// left of it).
     pub(crate) fn selected_string(&self) -> Option<String> {
         let (a, b) = self.ivars().selection.range.get().filter(|(a, b)| a < b)?;
         let text = self.ivars().text.borrow();
@@ -269,10 +272,48 @@ impl TextView {
     pub(crate) fn sel_set_selected_range(&self, range: Option<&UITextRange>) {
         let range = range.map(bounds).filter(|(a, b)| a < b);
         let len = self.text_length();
+        let had = self.has_selection();
         self.ivars()
             .selection
             .range
             .set(range.map(|(a, b)| (a.min(len), b.min(len))));
+        // Only UIKit's interaction sets the range here (code goes through
+        // `change_selection`): a gesture (the long press, a double tap)
+        // started a selection. UIKit's own text views play a haptic then;
+        // the interaction on a custom `UITextInput` plays none (#2513 gave
+        // selectable views theirs).
+        if !had && self.has_selection() {
+            self.feedback().impactOccurred();
+        }
+    }
+
+    /// The haptic of a long press selecting: a medium impact, the weight
+    /// of a long press opening a menu, as in a selectable view
+    /// (`selectable_view.rs`).
+    // `initWithStyle:` is deprecated from iOS 17.5 for
+    // `feedbackGeneratorForView:`, which iOS 15 lacks.
+    #[allow(deprecated)]
+    fn feedback(&self) -> Retained<UIImpactFeedbackGenerator> {
+        self.ivars()
+            .selection
+            .feedback
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                UIImpactFeedbackGenerator::initWithStyle(
+                    self.mtm().alloc(),
+                    UIImpactFeedbackStyle::Medium,
+                )
+            })
+            .clone()
+    }
+
+    /// A finger landed on selectable text with nothing selected: readies
+    /// the Taptic Engine, so the haptic comes as the long press selects
+    /// (UIKit keeps it ready for a few seconds).
+    pub(crate) fn prepare_selection_haptic(&self) {
+        if self.ivars().selection.is_on() && !self.has_selection() {
+            self.feedback().prepare();
+        }
     }
 
     pub(crate) fn sel_delegate(&self) -> Option<Retained<ProtocolObject<dyn UITextInputDelegate>>> {

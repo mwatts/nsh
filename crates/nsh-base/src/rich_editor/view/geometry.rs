@@ -1,21 +1,32 @@
 //! Where the document is on screen: the blocks' frames as their views
-//! report them, the lines the core laid each textblock's text out in
-//! (`onTextLayout`), and the map between a textblock's document positions
-//! and the offsets of its rendered text (atoms and widgets are one
-//! character there). From them: the caret's box at a position, the boxes
-//! of a range, and the position at a point. Document positions and visual
-//! places stay apart: a position at a line wrap is two places, which the
-//! selection's affinity tells apart.
+//! report them, each textblock's laid-out [`TextGeometry`] and lines
+//! (`Text::on_text_layout`), and the map between a textblock's document
+//! positions and its rendered text offsets (atoms and widgets are one
+//! character there; synthetic span-padding spacers are hidden by
+//! `TextGeometry`). From them: the caret's box at a position, the boxes
+//! of a range, and the position at a point, answered directly by the
+//! platform's [`TextEngine`](nsh_core::TextEngine) without re-measuring.
+//! Document positions and visual places stay apart: a position at a line
+//! wrap is two places, which the selection's affinity tells apart.
 
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
-use nsh_core::{TextLine, prelude::*};
-use unicode_segmentation::UnicodeSegmentation;
+use nsh_core::{TextGeometry, TextLine, TextPosition, prelude::*};
 
 use crate::rich_editor::state::Affinity;
 
 /// The block id of the document itself (its children's parent).
 pub(crate) const DOC: u64 = 0;
+
+/// The id of the slot a node view with an editable content slot renders
+/// its content in (a box measured in its block's box).
+pub(crate) fn slot_id(id: u64) -> u64 {
+    id | (1 << 62)
+}
+
+/// The side of the run an input method's composition is drawn as: after
+/// every widget at the caret's position.
+pub(crate) const COMPOSITION_SIDE: i32 = i32::MAX;
 
 /// A stretch of a textblock's content and of its rendered text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +79,15 @@ impl InlineMap {
         t
     }
 
+    /// The text offset just past the input method's composition drawn at
+    /// content offset `d`, if one is.
+    pub(crate) fn past_composition(&self, d: usize) -> Option<u32> {
+        self.runs
+            .iter()
+            .find(|run| run.doc == d && run.doc_len == 0 && run.side == COMPOSITION_SIDE)
+            .map(|run| run.text + run.text_len)
+    }
+
     /// The content offset of text offset `t`.
     pub(crate) fn to_doc(&self, t: u32) -> usize {
         for run in &self.runs {
@@ -94,47 +114,98 @@ impl InlineMap {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TextGeo {
     /// The textblock's first content position in the document.
+    /// Read through [`Geometry::start`]: later edits' shifts apply lazily.
     pub(crate) start: usize,
+    /// The [`Shifts::epoch`] `start` was written at.
+    pub(crate) epoch: u32,
     pub(crate) map: InlineMap,
-    /// The lines of its text, in the text's box.
+    /// The lines of its text, in the text's box (content offsets).
     pub(crate) lines: Vec<TextLine>,
     /// The text's frame in its block's box.
     pub(crate) frame: Bounds<Points>,
     /// The box the frame is in (the block's own, else a node view's
     /// content slot).
     pub(crate) owner: Option<u64>,
-    /// The box of each inline view and image in its text (in the text's
-    /// box, where the text engine placed it), by its offset in the
-    /// textblock's content: what its attachment character stands for on a
-    /// line. Relative to the block, so an edit in another block leaves
-    /// them in place.
-    pub(crate) widths: HashMap<usize, Bounds<Points>>,
+    /// The text engine's final layout of it (`Text::on_text_layout`),
+    /// answering hit testing, caret edges and range boxes directly.
+    pub(crate) geometry: Option<TextGeometry>,
 }
-
-/// Measures a text in a font (the platform's measurer, captured).
-pub(crate) type Measure = Rc<dyn Fn(&str, &str) -> Points>;
 
 /// The geometry of a rendered document.
 #[derive(Default)]
 pub(crate) struct Geometry {
-    /// Each block's frame in its parent's box, and its parent; `None` for
-    /// a frame measured in the content box directly (a content slot).
-    pub(crate) frames: HashMap<u64, (Option<u64>, Bounds<Points>)>,
+    /// Each block's frame in its parent's box, and its parent (a node view's
+    /// content slot: its block, measured in the block's box); `None` for a
+    /// frame in the content box.
+    pub(crate) frames: rustc_hash::FxHashMap<u64, (Option<u64>, Bounds<Points>)>,
     /// Where a block's children start in its box, when they sit in a
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
     pub(crate) insets: HashMap<u64, Point<Points>>,
+    /// Horizontal scroll offset and visible width of each independently scrolling grid.
+    pub(crate) table_scroll: HashMap<u64, (Points, Points)>,
+    pub(crate) table_scroll_handles: HashMap<u64, ElementRef>,
     /// The textblocks, by block id.
-    pub(crate) texts: HashMap<u64, TextGeo>,
+    pub(crate) texts: rustc_hash::FxHashMap<u64, TextGeo>,
     /// Textblock ids ordered by `TextGeo::start`.
     pub(crate) text_order: Vec<(usize, u64)>,
     /// The atoms and node views edited as units, by block id: their
-    /// position.
-    pub(crate) atoms: HashMap<u64, usize>,
-    /// The font measuring within a line (relative widths only).
-    pub(crate) font: String,
-    /// Captured on the view's engine thread, independent of runtime entry.
-    pub(crate) measure: Option<Measure>,
+    /// position (and the [`Shifts::epoch`] it was written at).
+    pub(crate) atoms: rustc_hash::FxHashMap<u64, (usize, u32)>,
+    /// The shifts edits made to the positions after them, not yet applied
+    /// to `texts` and `atoms`.
+    pub(crate) shifts: Shifts,
+}
+
+/// The shifts edits made to the positions after them, recorded in order
+/// and applied when a position is read, so an edit does not rewrite every
+/// later block's position: `(from, delta)` moved those at `from` or after.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Shifts {
+    ops: Vec<(usize, isize)>,
+}
+
+impl Shifts {
+    /// How many shifts there are: a position written now is current at it.
+    pub(crate) fn epoch(&self) -> u32 {
+        self.ops.len() as u32
+    }
+
+    /// `pos`, written at `epoch`, with the shifts since.
+    pub(crate) fn at(&self, mut pos: usize, epoch: u32) -> usize {
+        for &(from, delta) in self.ops.get(epoch as usize..).unwrap_or_default() {
+            if pos >= from {
+                pos = pos.wrapping_add_signed(delta);
+            }
+        }
+        pos
+    }
+
+    pub(crate) fn push(&mut self, from: usize, delta: isize) {
+        self.ops.push((from, delta));
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ops.clear();
+    }
+}
+
+fn to_text_affinity(affinity: Affinity) -> nsh_core::Affinity {
+    match affinity {
+        Affinity::Upstream => nsh_core::Affinity::Upstream,
+        Affinity::Downstream => nsh_core::Affinity::Downstream,
+    }
+}
+
+fn from_text_affinity(affinity: nsh_core::Affinity) -> Affinity {
+    match affinity {
+        nsh_core::Affinity::Upstream => Affinity::Upstream,
+        nsh_core::Affinity::Downstream => Affinity::Downstream,
+    }
 }
 
 /// The caret's height in the font's ascender and descender: about one em
@@ -151,11 +222,44 @@ pub(crate) enum Hit {
 }
 
 impl Geometry {
-    fn measure_text(&self, text: &str) -> Points {
-        self.measure.as_ref().map_or_else(
-            || measure_text(&self.font, text),
-            |measure| measure(&self.font, text),
-        )
+    /// Textblock `g`'s first content position, with the shifts since.
+    pub(crate) fn start(&self, g: &TextGeo) -> usize {
+        self.shifts.at(g.start, g.epoch)
+    }
+
+    /// Atom `id`'s position.
+    #[cfg(test)]
+    pub(crate) fn atom(&self, id: u64) -> Option<usize> {
+        self.atoms
+            .get(&id)
+            .map(|&(pos, epoch)| self.shifts.at(pos, epoch))
+    }
+
+    /// Applies the pending shifts to every position, so reads stop paying
+    /// for them.
+    pub(crate) fn flush_shifts(&mut self) {
+        if self.shifts.len() == 0 {
+            return;
+        }
+        let shifts = std::mem::take(&mut self.shifts);
+        for g in self.texts.values_mut() {
+            g.start = shifts.at(g.start, g.epoch);
+            g.epoch = 0;
+        }
+        for (pos, epoch) in self.atoms.values_mut() {
+            *pos = shifts.at(*pos, *epoch);
+            *epoch = 0;
+        }
+    }
+
+    pub(crate) fn table_viewport(&self, id: u64) -> Option<Bounds<Points>> {
+        let (offset, width) = self.table_scroll.get(&id)?;
+        let original = self.origin(id)?;
+        let (_, grid) = self.frames.get(&id)?;
+        Some(Bounds::new(
+            Point::new(original.x + *offset, original.y),
+            Size::new(*width, grid.size.height),
+        ))
     }
 
     /// Whether the content point `at` is in a block's box before where its
@@ -186,7 +290,11 @@ impl Geometry {
             at.y += frame.origin.y;
             id = match parent {
                 Some(p) => {
-                    if let Some(inset) = self.insets.get(p) {
+                    // A slot is measured in its block's box, its holder's
+                    // offset included.
+                    if current != slot_id(*p)
+                        && let Some(inset) = self.insets.get(p)
+                    {
                         at.x += inset.x;
                         at.y += inset.y;
                     }
@@ -218,13 +326,13 @@ impl Geometry {
             return self
                 .texts
                 .iter()
-                .find(|(_, g)| pos >= g.start && pos <= g.start + g.map.size)
+                .find(|(_, g)| pos >= self.start(g) && pos <= self.start(g) + g.map.size)
                 .map(|(id, _)| *id);
         }
         let idx = self.text_order.partition_point(|&(start, _)| start <= pos);
         let &(_, id) = self.text_order.get(idx.checked_sub(1)?)?;
         let g = self.texts.get(&id)?;
-        (pos >= g.start && pos <= g.start + g.map.size).then_some(id)
+        (pos >= self.start(g) && pos <= self.start(g) + g.map.size).then_some(id)
     }
 
     /// The textblock ids whose content overlaps `from..=to`, in document order.
@@ -233,9 +341,9 @@ impl Geometry {
             let mut ids: Vec<(&u64, &TextGeo)> = self
                 .texts
                 .iter()
-                .filter(|(_, g)| g.start + g.map.size >= from && g.start <= to)
+                .filter(|(_, g)| self.start(g) + g.map.size >= from && self.start(g) <= to)
                 .collect();
-            crate::sort::sort_by_key(&mut ids, |(_, g)| g.start);
+            crate::sort::sort_by_key(&mut ids, |(_, g)| self.start(g));
             return ids.into_iter().map(|(id, _)| *id).collect();
         }
         let first = self
@@ -247,60 +355,65 @@ impl Geometry {
             .iter()
             .filter_map(|&(_, id)| {
                 let g = self.texts.get(&id)?;
-                (g.start + g.map.size >= from && g.start <= to).then_some(id)
+                (self.start(g) + g.map.size >= from && self.start(g) <= to).then_some(id)
             })
             .collect()
+    }
+
+    /// The content UTF-16 offset for document position `pos` in `geo`.
+    fn text_offset(&self, geo: &TextGeo, pos: usize) -> u32 {
+        if geo.map.size == 0 {
+            0
+        } else {
+            geo.map.to_text(pos - self.start(geo))
+        }
     }
 
     /// The caret's box at `pos`: as high as its line, without width.
     pub(crate) fn caret_rect(&self, pos: usize, affinity: Affinity) -> Option<Bounds<Points>> {
         let id = self.text_at(pos)?;
         let (origin, geo) = self.text_box(id)?;
-        let t = geo.map.to_text(pos - geo.start);
-        let (x, y, h) = match line_of(&geo.lines, t, affinity) {
-            Some(i) => {
-                let line = &geo.lines[i];
-                (line.x + self.x_in_line(geo, line, t), line.y, line.height)
-            }
-            None => (px(0.0), px(0.0), geo.frame.size.height.max(px(1.0))),
-        };
-        Some(Bounds::new(
-            Point::new(origin.x + x, origin.y + y),
-            Size::new(px(0.0), h),
+        Some(text_caret_rect(
+            origin,
+            geo,
+            self.text_offset(geo, pos),
+            affinity,
         ))
     }
 
-    /// The box of the inline view or image at `pos` (content box): from
-    /// the caret before it, as wide as its view and as high as its line.
+    /// The box of the inline leaf at `pos` (content box): from the text
+    /// engine's range box for its single position.
     pub(crate) fn inline_rect(&self, pos: usize) -> Option<Bounds<Points>> {
-        let id = self.text_at(pos)?;
-        let geo = self.texts.get(&id)?;
-        let width = geo.widths.get(&pos.checked_sub(geo.start)?)?.size.width;
-        let b = self.caret_rect(pos, Affinity::Downstream)?;
-        Some(Bounds::new(b.origin, Size::new(width, b.size.height)))
+        self.range_rects(pos, pos + 1)
+            .into_iter()
+            .reduce(|a, b| a.union(&b))
     }
 
     /// The drawn caret at `pos`: about the font's em tall (the ascender
     /// and descender less their own gap, as gpui-kit's input draws 0.85 of
     /// a normal line), centred in the line, rather than the whole line box
-    /// [`Self::caret_rect`] gives.
+    /// [`Self::caret_rect`] gives. While an input method composes at
+    /// `pos`, after the composed text, as a native text view draws it.
     pub(crate) fn caret_glyph_rect(
         &self,
         pos: usize,
         affinity: Affinity,
     ) -> Option<Bounds<Points>> {
-        let b = self.caret_rect(pos, affinity)?;
         let id = self.text_at(pos)?;
-        let (_, geo) = self.text_box(id)?;
-        let t = geo.map.to_text(pos - geo.start);
+        let (origin, geo) = self.text_box(id)?;
+        let t = geo
+            .map
+            .past_composition(pos - self.start(geo))
+            .unwrap_or_else(|| self.text_offset(geo, pos));
+        let b = text_caret_rect(origin, geo, t, affinity);
         let Some(line) = line_of(&geo.lines, t, affinity).map(|i| &geo.lines[i]) else {
             return Some(b);
         };
         let glyphs = (line.ascender + line.descender) * CARET_EM;
-        if glyphs <= px(0.0) || glyphs >= line.height {
+        if glyphs <= px(0.0) || glyphs >= b.size.height {
             return Some(b);
         }
-        let top = b.origin.y + (line.height - glyphs) * 0.5;
+        let top = b.origin.y + (b.size.height - glyphs) * 0.5;
         Some(Bounds::new(
             Point::new(b.origin.x, top),
             Size::new(px(0.0), glyphs),
@@ -332,143 +445,60 @@ impl Geometry {
         let Some(geo) = self.texts.get(&id) else {
             return out;
         };
-        let (start, end) = (geo.start, geo.start + geo.map.size);
+        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size);
         if end < from || start > to {
+            return out;
+        }
+        let through = to > end;
+        if geo.lines.is_empty() {
+            if from <= start && through {
+                out.push(Bounds::new(
+                    Point::default(),
+                    Size::new(px(4.0), geo.frame.size.height),
+                ));
+            }
+            return out;
+        }
+        if geo.map.size == 0 {
+            if from <= start && through {
+                let line = &geo.lines[0];
+                out.push(Bounds::new(
+                    Point::new(line.x, line.y),
+                    Size::new(px(4.0), line.height),
+                ));
+            }
             return out;
         }
         let a = geo.map.to_text(from.max(start) - start);
         let b = geo.map.to_text(to.min(end) - start);
-        for line in &geo.lines {
-            if line.end < a || line.start > b {
-                continue;
-            }
-            let x0 = if a > line.start {
-                self.x_in_line(geo, line, a)
+        if a < b {
+            if let Some(g) = &geo.geometry {
+                out = g.range_rects(a..b);
             } else {
-                px(0.0)
-            };
-            let through =
-                to > end || b > line.end || (b == line.end && to > start + geo.map.to_doc(b));
-            let x1 = if b < line.end || (b == line.end && !through) {
-                self.x_in_line(geo, line, b)
-            } else {
-                line.width + px(4.0)
-            };
-            if x1 <= x0 && !(through && a <= line.end) {
-                continue;
+                fallback_range_rects(&geo.lines, a..b, &mut out);
             }
+            if through {
+                if let Some(last) = out.last_mut() {
+                    last.size.width += px(4.0);
+                } else if let Some(line) = geo.lines.last() {
+                    out.push(Bounds::new(
+                        Point::new(line.x + line.width, line.y),
+                        Size::new(px(4.0), line.height),
+                    ));
+                }
+            }
+        } else if through {
+            let caret = geo
+                .geometry
+                .as_ref()
+                .and_then(|g| g.caret_rect(TextPosition::new(b, nsh_core::Affinity::Downstream)))
+                .unwrap_or_else(|| fallback_caret_rect(geo, b, Affinity::Downstream));
             out.push(Bounds::new(
-                Point::new(line.x + x0, line.y),
-                Size::new((x1 - x0).max(px(4.0)), line.height),
-            ));
-        }
-        if geo.lines.is_empty() && from <= start && to > end {
-            out.push(Bounds::new(
-                Point::default(),
-                Size::new(px(4.0), geo.frame.size.height),
+                caret.origin,
+                Size::new(px(4.0), caret.size.height),
             ));
         }
         out
-    }
-
-    /// Where `x` of a line falls: the nearest boundary between graphemes.
-    fn offset_in_line(&self, geo: &TextGeo, line: &TextLine, x: Points) -> u32 {
-        if x <= px(0.0) || line.text.is_empty() {
-            return line.start;
-        }
-        let widths = self.line_attachments(geo, line);
-        if x >= self.line_end(line, &widths) {
-            return line.end;
-        }
-        let mut best = (line.start, Points(f32::MAX));
-        let mut units = 0u32;
-        let mut boundaries = vec![0u32];
-        for g in line.text.graphemes(true) {
-            units += g.encode_utf16().count() as u32;
-            boundaries.push(units);
-        }
-        for u in boundaries {
-            let d = Points((self.x_at(line, &widths, u) - x).0.abs());
-            if d < best.1 {
-                best = (line.start + u, d);
-            }
-        }
-        best.0.min(line.end)
-    }
-
-    /// The x of text offset `t` in a line (from the line's left).
-    fn x_in_line(&self, geo: &TextGeo, line: &TextLine, t: u32) -> Points {
-        if t <= line.start || line.text.is_empty() {
-            return px(0.0);
-        }
-        let widths = self.line_attachments(geo, line);
-        if t >= line.end {
-            return self.line_end(line, &widths);
-        }
-        self.x_at(line, &widths, t - line.start)
-    }
-
-    /// Where a line ends, from its left: its width, or past its last
-    /// inline view where the engine gave less (one that reports a line as
-    /// wide as its box keeps its width).
-    fn line_end(&self, line: &TextLine, attachments: &[(u32, Bounds<Points>)]) -> Points {
-        let last = attachments
-            .iter()
-            .map(|(_, b)| b.origin.x - line.x + b.size.width)
-            .fold(px(0.0), |a, b| if b > a { b } else { a });
-        if last > line.width { last } else { line.width }
-    }
-
-    /// The attachments of a line (its inline views and images) whose box
-    /// is known: their offset in the line's text and their box.
-    fn line_attachments(&self, geo: &TextGeo, line: &TextLine) -> Vec<(u32, Bounds<Points>)> {
-        if geo.widths.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut k = 0u32;
-        for c in line.text.chars() {
-            if c == nsh_core::ATTACHMENT_CHAR
-                && let Some(w) = geo.widths.get(&geo.map.to_doc(line.start + k))
-            {
-                out.push((k, *w));
-            }
-            k += c.len_utf16() as u32;
-        }
-        out
-    }
-
-    /// The x of `k` units into a line. An attachment is where the text
-    /// engine placed its view, as wide as the view, whatever the font says
-    /// of its character: the views' edges are fixed points of the line.
-    /// Between two of them (or a view and an end of the line) the font
-    /// only gives relative widths (`Self::measure`), so that run of text is
-    /// scaled to the room it has there.
-    fn x_at(&self, line: &TextLine, attachments: &[(u32, Bounds<Points>)], k: u32) -> Points {
-        let units: Vec<u16> = line.text.encode_utf16().collect();
-        let k = (k as usize).min(units.len());
-        // The fixed points: the line's ends and each view's edges.
-        let mut anchors: Vec<(usize, f32)> = vec![(0, 0.0)];
-        for (at, b) in attachments {
-            let left = (b.origin.x - line.x).0;
-            anchors.push((*at as usize, left));
-            anchors.push((*at as usize + 1, left + b.size.width.0));
-        }
-        anchors.push((units.len(), self.line_end(line, attachments).0));
-        let at = anchors.partition_point(|(u, _)| *u <= k);
-        let (u0, x0) = anchors[at.saturating_sub(1)];
-        if u0 == k || at >= anchors.len() {
-            return Points(x0);
-        }
-        let (u1, x1) = anchors[at];
-        let run = |end: usize| String::from_utf16_lossy(&units[u0..end]);
-        let whole = self.measure_text(&run(u1));
-        let share = if whole.0 > 0.0 {
-            self.measure_text(&run(k)).0 / whole.0
-        } else {
-            0.0
-        };
-        Points(x0 + (x1 - x0).max(0.0) * share)
     }
 
     /// The place at `p` (content box): an atom it is on, else the nearest
@@ -482,8 +512,9 @@ impl Geometry {
     /// not take a press from.
     pub(crate) fn hit_in(&self, p: Point<Points>, range: Option<(usize, usize)>) -> Option<Hit> {
         let within = |pos: usize| range.is_none_or(|(from, to)| pos >= from && pos < to);
-        for (id, pos) in &self.atoms {
-            if within(*pos)
+        for (id, &(pos, epoch)) in &self.atoms {
+            let pos = self.shifts.at(pos, epoch);
+            if within(pos)
                 && let (Some(origin), Some((_, frame))) = (self.origin(*id), self.frames.get(id))
             {
                 let b = Bounds::new(origin, frame.size);
@@ -492,14 +523,14 @@ impl Geometry {
                     && p.y >= b.origin.y
                     && p.y < b.origin.y + b.size.height
                 {
-                    return Some(Hit::Node(*pos));
+                    return Some(Hit::Node(pos));
                 }
             }
         }
         // The textblock nearest vertically (then horizontally).
-        let mut best: Option<(f32, f32, u64)> = None;
+        let mut best: Option<(f32, f32, u64, Option<Points>)> = None;
         for (id, text) in &self.texts {
-            if !within(text.start) {
+            if !within(self.start(text)) {
                 continue;
             }
             let Some((origin, geo)) = self.text_box(*id) else {
@@ -509,6 +540,16 @@ impl Geometry {
                 (Some(a), Some(b)) => (origin.y + a.y, origin.y + b.y + b.height),
                 _ => (origin.y, origin.y + geo.frame.size.height.max(px(1.0))),
             };
+            // A height-limited block can retain the layout of its hidden
+            // lines. Those lines must not take presses from the next block.
+            let clip_bottom = self
+                .frames
+                .get(&geo.owner.unwrap_or(*id))
+                .and_then(|(_, frame)| {
+                    let edge = origin.y - geo.frame.origin.y + frame.size.height;
+                    (edge > top && edge < bottom).then_some(edge)
+                });
+            let bottom = clip_bottom.unwrap_or(bottom);
             let dy = if p.y < top {
                 (top - p.y).0
             } else if p.y >= bottom {
@@ -524,30 +565,29 @@ impl Geometry {
             } else {
                 0.0
             };
-            if best.is_none_or(|(by, bx, _)| dy < by || (dy == by && dx < bx)) {
-                best = Some((dy, dx, *id));
+            if best.is_none_or(|(by, bx, _, _)| dy < by || (dy == by && dx < bx)) {
+                best = Some((dy, dx, *id, clip_bottom));
             }
         }
-        let (_, _, id) = best?;
+        let (_, _, id, clip_bottom) = best?;
         let (origin, geo) = self.text_box(id)?;
-        let local = Point::new(p.x - origin.x, p.y - origin.y);
+        let y = clip_bottom.map_or(p.y, |bottom| p.y.min(bottom - px(0.001)));
+        let local = Point::new(p.x - origin.x, y - origin.y);
         if geo.lines.is_empty() {
-            return Some(Hit::Text(geo.start, Affinity::Downstream));
+            return Some(Hit::Text(self.start(geo), Affinity::Downstream));
         }
-        let index = geo
-            .lines
-            .iter()
-            .position(|l| local.y < l.y + l.height)
-            .unwrap_or(geo.lines.len() - 1);
-        let line = &geo.lines[index];
-        let t = self.offset_in_line(geo, line, local.x - line.x);
-        // The end of a wrapped line shows on that line.
-        let affinity = if t == line.end && index + 1 < geo.lines.len() {
-            Affinity::Upstream
-        } else {
-            Affinity::Downstream
-        };
-        Some(Hit::Text(geo.start + geo.map.to_doc(t), affinity))
+        if let Some(g) = &geo.geometry {
+            let hit = g.hit_test(local);
+            return Some(Hit::Text(
+                self.start(geo) + geo.map.to_doc(hit.offset),
+                from_text_affinity(hit.affinity),
+            ));
+        }
+        let (offset, affinity) = fallback_hit(&geo.lines, local);
+        Some(Hit::Text(
+            self.start(geo) + geo.map.to_doc(offset),
+            affinity,
+        ))
     }
 
     /// The line `pos` shows on in its textblock, and how many lines the
@@ -555,7 +595,7 @@ impl Geometry {
     pub(crate) fn line_index(&self, pos: usize, affinity: Affinity) -> Option<(usize, usize)> {
         let id = self.text_at(pos)?;
         let geo = self.texts.get(&id)?;
-        let t = geo.map.to_text(pos - geo.start);
+        let t = self.text_offset(geo, pos);
         Some((line_of(&geo.lines, t, affinity)?, geo.lines.len()))
     }
 
@@ -563,7 +603,7 @@ impl Geometry {
     pub(crate) fn line_edge(&self, pos: usize, affinity: Affinity, end: bool) -> Option<usize> {
         let id = self.text_at(pos)?;
         let geo = self.texts.get(&id)?;
-        let t = geo.map.to_text(pos - geo.start);
+        let t = self.text_offset(geo, pos);
         let line = &geo.lines[line_of(&geo.lines, t, affinity)?];
         let edge = if end {
             // A wrapped line's end is the next one's start: before the
@@ -578,8 +618,97 @@ impl Geometry {
         } else {
             line.start
         };
-        Some(geo.start + geo.map.to_doc(edge))
+        Some(self.start(geo) + geo.map.to_doc(edge))
     }
+}
+
+/// The caret's box at text offset `t` of `geo`, whose text box is at
+/// `origin` in the content box.
+fn text_caret_rect(
+    origin: Point<Points>,
+    geo: &TextGeo,
+    t: u32,
+    affinity: Affinity,
+) -> Bounds<Points> {
+    let local = geo
+        .geometry
+        .as_ref()
+        .and_then(|g| g.caret_rect(TextPosition::new(t, to_text_affinity(affinity))))
+        .unwrap_or_else(|| fallback_caret_rect(geo, t, affinity));
+    Bounds::new(origin + local.origin, local.size)
+}
+
+/// Linear fallback caret box when a textblock has lines but no `TextGeometry`.
+fn fallback_caret_rect(geo: &TextGeo, offset: u32, affinity: Affinity) -> Bounds<Points> {
+    match line_of(&geo.lines, offset, affinity) {
+        Some(i) => {
+            let line = &geo.lines[i];
+            Bounds::new(
+                Point::new(fallback_x(line, offset), line.y),
+                Size::new(px(0.0), line.height),
+            )
+        }
+        None => Bounds::new(
+            Point::default(),
+            Size::new(px(0.0), geo.frame.size.height.max(px(1.0))),
+        ),
+    }
+}
+
+/// Linear fallback x on `line` for content offset `o`.
+fn fallback_x(line: &TextLine, o: u32) -> Points {
+    let count = line.end.saturating_sub(line.start);
+    if count == 0 {
+        return line.x;
+    }
+    let done = o.clamp(line.start, line.end) - line.start;
+    line.x + line.width * (done as f32 / count as f32)
+}
+
+/// Linear fallback range boxes when a textblock has lines but no `TextGeometry`.
+fn fallback_range_rects(
+    lines: &[TextLine],
+    range: std::ops::Range<u32>,
+    out: &mut Vec<Bounds<Points>>,
+) {
+    if range.start >= range.end {
+        return;
+    }
+    for line in lines {
+        if line.end <= range.start || line.start >= range.end {
+            continue;
+        }
+        let x0 = fallback_x(line, range.start.max(line.start));
+        let x1 = fallback_x(line, range.end.min(line.end));
+        if x1 > x0 {
+            out.push(Bounds::new(
+                Point::new(x0, line.y),
+                Size::new(x1 - x0, line.height),
+            ));
+        }
+    }
+}
+
+/// Linear fallback hit test when a textblock has lines but no `TextGeometry`.
+fn fallback_hit(lines: &[TextLine], local: Point<Points>) -> (u32, Affinity) {
+    let index = lines
+        .iter()
+        .position(|l| local.y < l.y + l.height)
+        .unwrap_or(lines.len() - 1);
+    let line = &lines[index];
+    let count = line.end.saturating_sub(line.start);
+    let share = if line.width > px(0.0) {
+        ((local.x - line.x) / line.width).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let offset = line.start + (share * count as f32).round() as u32;
+    let affinity = if offset == line.end && index + 1 < lines.len() {
+        Affinity::Upstream
+    } else {
+        Affinity::Downstream
+    };
+    (offset.min(line.end), affinity)
 }
 
 /// The line text offset `t` shows on.
@@ -624,6 +753,23 @@ mod tests {
         assert_eq!(geo.origin(1), Some(Point::new(px(0.0), px(40.0))));
     }
 
+    /// A node view's slot is measured in its block's box, a holder's offset
+    /// (a task item's checkbox before it) included: the holder's inset is
+    /// not added again on the way up.
+    #[test]
+    fn a_slot_in_its_block_takes_no_inset_of_the_block() {
+        let mut geo = Geometry::default();
+        let at =
+            |x: f32, y: f32| Bounds::new(Point::new(px(x), px(y)), Size::new(px(100.0), px(20.0)));
+        geo.frames.insert(1, (Some(DOC), at(0.0, 40.0)));
+        geo.insets.insert(1, Point::new(px(24.0), px(0.0)));
+        geo.frames.insert(slot_id(1), (Some(1), at(24.0, 0.0)));
+        assert_eq!(geo.origin(slot_id(1)), Some(Point::new(px(24.0), px(40.0))));
+        // The block moves: its slot goes with it.
+        geo.frames.insert(1, (Some(DOC), at(0.0, 10.0)));
+        assert_eq!(geo.origin(slot_id(1)), Some(Point::new(px(24.0), px(10.0))));
+    }
+
     /// The checkbox is in the item's box before its content: a press there
     /// is the checkbox's, wherever the item is in the document.
     #[test]
@@ -641,144 +787,48 @@ mod tests {
         assert!(!on(34.0, 50.0) && !on(9.0, 50.0) && !on(20.0, 70.0));
     }
 
-    /// "ab", an inline view 80 wide, "cd", in a font of 10 a character:
-    /// the view's character stands for its width, not a character's.
     #[test]
-    fn an_inline_view_is_as_wide_as_its_view_on_its_line() {
-        let mut geo = Geometry {
-            measure: Some(Rc::new(|_: &str, t: &str| {
-                px(10.0 * t.chars().count() as f32)
-            })),
-            ..Geometry::default()
+    fn height_limited_text_does_not_take_clicks_from_the_next_block() {
+        let mut geo = Geometry::default();
+        let frame = |x, y, width, height| {
+            Bounds::new(Point::new(px(x), px(y)), Size::new(px(width), px(height)))
         };
-        geo.frames.insert(
-            7,
-            (
-                Some(DOC),
-                Bounds::new(Point::default(), Size::new(px(400.0), px(20.0))),
-            ),
-        );
-        let run = |doc, doc_len, text, text_len| Run {
-            doc,
-            doc_len,
-            text,
-            text_len,
-            side: 0,
+        let line = |y| TextLine {
+            y: px(y),
+            height: px(20.0),
+            ..TextLine::default()
         };
-        geo.texts.insert(
-            7,
-            TextGeo {
-                start: 1,
-                map: InlineMap {
-                    runs: vec![run(0, 2, 0, 2), run(2, 1, 2, 1), run(3, 2, 3, 2)],
-                    size: 5,
-                    len: 5,
-                },
-                lines: vec![TextLine {
-                    text: "ab\u{FFFC}cd".into(),
-                    start: 0,
-                    end: 5,
-                    width: px(120.0),
-                    height: px(20.0),
-                    ..TextLine::default()
-                }],
-                frame: Bounds::new(Point::default(), Size::new(px(400.0), px(20.0))),
-                owner: None,
-                // The view is at position 3 (content offset 2), placed
-                // after `ab`.
-                widths: HashMap::from([(
-                    2,
-                    Bounds::new(Point::new(px(20.0), px(0.0)), Size::new(px(80.0), px(20.0))),
-                )]),
-            },
-        );
-        let x = |pos| {
-            geo.caret_rect(pos, Affinity::Downstream)
-                .map(|b| b.origin.x.0)
-        };
-        assert_eq!(x(1), Some(0.0));
-        assert_eq!(x(2), Some(10.0));
-        assert_eq!(x(3), Some(20.0), "before the view");
-        assert_eq!(x(4), Some(100.0), "after the view");
-        assert_eq!(x(5), Some(110.0));
-        let at = |x: f32| match geo.hit(Point::new(px(x), px(5.0))) {
-            Some(Hit::Text(pos, _)) => pos,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(at(19.0), 3);
-        assert_eq!(at(101.0), 4);
-        assert_eq!(at(108.0), 5);
-    }
 
-    #[test]
-    fn an_inline_view_stays_where_the_engine_placed_it() {
-        // An engine that reports the line as wide as its box (a test's):
-        // the view's own place still fixes the positions around it, so a
-        // point on it is not taken for the text before it.
-        let mut geo = Geometry {
-            measure: Some(Rc::new(|_: &str, t: &str| {
-                px(10.0 * t.chars().count() as f32)
-            })),
-            ..Geometry::default()
-        };
-        let run = |doc, doc_len, text, text_len| Run {
-            doc,
-            doc_len,
-            text,
-            text_len,
-            side: 0,
-        };
-        geo.frames.insert(
-            7,
-            (
-                Some(DOC),
-                Bounds::new(Point::default(), Size::new(px(358.0), px(17.0))),
-            ),
-        );
+        geo.frames
+            .insert(1, (Some(DOC), frame(0.0, 0.0, 120.0, 20.0)));
         geo.texts.insert(
-            7,
+            1,
             TextGeo {
                 start: 1,
-                map: InlineMap {
-                    runs: vec![run(0, 4, 0, 4), run(4, 1, 4, 1), run(5, 4, 5, 4)],
-                    size: 9,
-                    len: 9,
-                },
-                lines: vec![TextLine {
-                    text: "Buy \u{FFFC} now".into(),
-                    start: 0,
-                    end: 9,
-                    width: px(358.0),
-                    height: px(17.0),
-                    ..TextLine::default()
-                }],
-                frame: Bounds::new(Point::default(), Size::new(px(358.0), px(17.0))),
-                owner: None,
-                widths: HashMap::from([(
-                    4,
-                    Bounds::new(
-                        Point::new(px(31.0), px(0.0)),
-                        Size::new(px(105.0), px(17.0)),
-                    ),
-                )]),
+                frame: frame(0.0, 0.0, 120.0, 40.0),
+                lines: vec![line(0.0), line(20.0)],
+                ..TextGeo::default()
             },
         );
-        let x = |pos| {
-            geo.caret_rect(pos, Affinity::Downstream)
-                .map(|b| b.origin.x.0)
-        };
-        assert_eq!(x(5), Some(31.0), "before the view");
-        assert_eq!(x(6), Some(136.0), "after the view");
-        assert_eq!(
-            geo.range_rects(5, 6)
-                .first()
-                .map(|b| (b.origin.x.0, b.size.width.0)),
-            Some((31.0, 105.0))
+        geo.frames
+            .insert(2, (Some(DOC), frame(20.0, 25.0, 120.0, 20.0)));
+        geo.texts.insert(
+            2,
+            TextGeo {
+                start: 100,
+                frame: frame(0.0, 0.0, 120.0, 20.0),
+                lines: vec![line(0.0)],
+                ..TextGeo::default()
+            },
         );
-        match geo.hit(Point::new(px(60.0), px(8.0))) {
-            Some(Hit::Text(pos, _)) => assert!(pos == 5 || pos == 6, "{pos}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(
+            geo.hit(Point::new(px(10.0), px(30.0))),
+            Some(Hit::Text(100, _))
+        ));
+        assert!(matches!(
+            geo.hit(Point::new(px(10.0), px(10.0))),
+            Some(Hit::Text(1, _))
+        ));
     }
 
     fn map() -> InlineMap {

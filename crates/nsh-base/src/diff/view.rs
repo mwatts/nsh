@@ -8,7 +8,7 @@
 //! (and a few around them) are made.
 
 use nsh_core::{
-    element::{EventKind, EventPayload, Style},
+    element::{EventKind, EventPayload},
     prelude::*,
 };
 
@@ -20,7 +20,7 @@ use super::{
     layout::Row,
     review::HoverPart,
 };
-use crate::theme;
+use crate::{text_view::merge_styles, theme};
 
 /// Added lines' green.
 pub(crate) const ADDED: AdaptiveColor = AdaptiveColor::rgb(0x16a34a, 0x4ade80);
@@ -44,14 +44,9 @@ fn parts<E: Element>(el: E, props: DiffViewProps, list: Vec<DiffViewPart>) -> E 
         })
     })
     .inline_style(move || {
-        props.styles.with(|s| {
-            Style::from_decls(
-                styles
-                    .iter()
-                    .filter_map(|p| s.get(*p))
-                    .flat_map(|s| s.decls().iter().cloned()),
-            )
-        })
+        props
+            .styles
+            .with(|s| merge_styles(styles.iter().filter_map(|p| s.get(*p))))
     })
 }
 
@@ -107,16 +102,25 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                 .absolute()
                 .inset_0()
                 .on_scroll(move |e: &ScrollEvent| {
-                    scroll_dv.scroll_y.set(e.offset.y);
+                    let y = e.offset.y;
+                    scroll_dv.content_scroll_y.set(y);
                     scroll_dv.viewport.set(e.size);
                     // Lines scrolled into view far past the parse are guessed.
                     scroll_dv.schedule_highlight();
-                    scroll_dv.scrolled_to(e.offset.y);
+                    scroll_dv.scrolled_to(y);
                 })
                 .on_layout(move |b: &Bounds<Points>| layout_dv.viewport.set(b.size))
                 .child(
                     view()
+                        .flex_shrink_0()
+                        .h(move || super::controller::clamp_inset(props.content_inset.get()).top),
+                )
+                .child(
+                    view()
                         .relative()
+                        .flex_shrink_0()
+                        .ml(move || super::controller::clamp_inset(props.content_inset.get()).left)
+                        .mr(move || super::controller::clamp_inset(props.content_inset.get()).right)
                         .h(move || Length::from(height()))
                         .child(
                             when(
@@ -147,6 +151,11 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                         .child(hunk_actions(dv.clone(), rows))
                         .child(annotations(dv.clone()))
                         .child(add_controls(dv.clone())),
+                )
+                .child(
+                    view().flex_shrink_0().h(move || {
+                        super::controller::clamp_inset(props.content_inset.get()).bottom
+                    }),
                 ),
         )
 }
@@ -390,6 +399,16 @@ fn gutter_row(
                 .absolute()
                 .inset_0()
                 .bg(move || line_tint(props, tint).unwrap_or(AdaptiveColor::TRANSPARENT));
+            // A name per line for tests (`diff-line:new:2`): a line number's
+            // text is ambiguous when an old and a new line share it.
+            let named = match (column, tint) {
+                (_, Tint::Filler) => None,
+                (Column::Old, _) | (Column::Both, Tint::Deleted) => Some(("old", cell.number)),
+                _ => Some(("new", cell.number)),
+            };
+            if let Some((side, Some(number))) = named {
+                el = el.test_id(&format!("diff-line:{side}:{number}"));
+            }
             // The numbers and signs beside the first wrapped line.
             let lh = lh.clone();
             let mut first = view()
@@ -609,6 +628,15 @@ fn line_row(
                 props,
                 list,
             );
+            if tint != Tint::Filler && props.select_line_on_press.get() {
+                let dv = wrap.clone();
+                let side = column.side().unwrap_or(if tint == Tint::Deleted {
+                    DiffSide::Old
+                } else {
+                    DiffSide::New
+                });
+                el = el.on_press(move || dv.number_press(row, side));
+            }
             for (index, spans) in lines.into_iter().enumerate() {
                 let spans = spans
                     .into_iter()

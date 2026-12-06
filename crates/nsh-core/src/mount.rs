@@ -67,6 +67,15 @@ pub struct WebProps {
     /// The `baseUrl` prop, which [`Self::source`] holds while `html` is
     /// set.
     pub base_url: Option<Arc<str>>,
+    /// The one origin this web view may show besides `webview.hosts`
+    /// (`allowOrigin`, granted by `webview.runtimeOrigin`): a web view's
+    /// backend checks its navigations with
+    /// [`Access::allows_webview_with`](crate::access::Access::allows_webview_with).
+    pub allow_origin: Option<crate::access::WebOrigin>,
+    /// The hosts this web view may show, narrower than the app's grant
+    /// (`allowNavigation`; none: not narrowed). Checked with
+    /// [`Access::allows_webview_in`](crate::access::Access::allows_webview_in).
+    pub allow_navigation: Option<crate::access::WebHosts>,
     /// Script run after each page loads.
     pub injected_js: Option<Arc<str>>,
     /// Script run before each page's own scripts.
@@ -84,6 +93,9 @@ pub struct WebProps {
     /// HTTP cache and no saved form data). Read when the platform makes the
     /// web view: the core keeps it from changing afterwards.
     pub incognito: bool,
+    /// The person can pinch to zoom the page, past its viewport's scale
+    /// limits. Read when the platform makes the web view, as `incognito`.
+    pub zoomable: bool,
     /// The URL schemes the page loads from the app
     /// ([`crate::web_resource`]). Read when the platform makes the web
     /// view, as `incognito`.
@@ -101,6 +113,8 @@ impl Default for WebProps {
             source: WebSource::None,
             src: None,
             base_url: None,
+            allow_origin: None,
+            allow_navigation: None,
             injected_js: None,
             injected_js_before: None,
             user_agent: None,
@@ -108,6 +122,7 @@ impl Default for WebProps {
             javascript_enabled: true,
             back_forward_gestures: false,
             incognito: false,
+            zoomable: false,
             url_schemes: Vec::new(),
             defer_downloads: false,
         }
@@ -140,6 +155,9 @@ pub enum AudioSession {
 pub struct VideoProps {
     /// The video's URL (or `asset:/` URI).
     pub source: Option<Arc<str>>,
+    /// An image (URL or `asset:/` URI) shown while the video loads, until
+    /// its first frame is ready.
+    pub poster: Option<Arc<str>>,
     /// What its sound does to the rest of the device's audio.
     pub audio_session: AudioSession,
     /// Paused.
@@ -164,6 +182,7 @@ impl Default for VideoProps {
     fn default() -> Self {
         Self {
             source: None,
+            poster: None,
             audio_session: AudioSession::default(),
             paused: false,
             muted: false,
@@ -206,6 +225,11 @@ pub struct ScrollBehavior {
     /// A tap at the top of the window scrolls it to its top (iOS:
     /// `UIScrollView.scrollsToTop`).
     pub scrolls_to_top: bool,
+    /// A mouse wheel's notches glide (`smoothWheel`).
+    pub smooth_wheel: bool,
+    /// Points a mouse wheel's line scrolls; 0 for the platform's own
+    /// (`wheelLineHeight`).
+    pub wheel_line_height: Points,
     /// Room around the content.
     pub content_inset: EdgeInsets,
     /// How far the scroll indicator keeps from each edge of the view: its
@@ -253,6 +277,8 @@ impl Default for ScrollBehavior {
             enabled: true,
             bounces: true,
             scrolls_to_top: true,
+            smooth_wheel: false,
+            wheel_line_height: Points::ZERO,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),
             keyboard_taps: KeyboardTaps::Never,
@@ -372,20 +398,22 @@ fn nearest(points: &[f32], to: f32) -> Option<f32> {
         .min_by(|a, b| (a - to).abs().total_cmp(&(b - to).abs()))
 }
 
-/// A list cell that sticks to the start of the viewport (or the list's
-/// sticky offset from it): at scroll offset `offset` (along the main axis)
-/// it shows `clamp(offset - start, 0, end - start)` past where it is laid
-/// out.
+/// A sticky cell that sticks to the start of the viewport (or the list's
+/// sticky offset from it), or, when `end` is before `start`, to its end less
+/// the inset: at scroll offset `offset` (along the main axis) it shows
+/// `offset - start` past where it is laid out, clamped between 0 and
+/// `end - start`, or between `end - start` and 0.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StickyCell {
     /// The cell.
     pub cell: NodeId,
     /// The scroll offset from which it moves with the scroll: its position
-    /// in the content less the list's sticky offset.
+    /// in the content less the list's sticky offset, or its position plus
+    /// its size and inset less the viewport for an end inset.
     pub start: Points,
     /// The scroll offset at which the next sticky cell pushes it out (may be
-    /// infinite).
+    /// infinite), or where its containing block starts for an end inset.
     pub end: Points,
     /// An animated value added to the scroll offset: it sticks that much
     /// further from the viewport's start (below a header that moves), at
@@ -428,6 +456,9 @@ pub struct ScreenConfig {
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default).
+    pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
     /// Header background.
@@ -449,6 +480,10 @@ pub struct ScreenConfig {
     pub prevent_back: bool,
     /// Push / pop transition.
     pub animation: ScreenAnimation,
+    /// The view the page zooms from and back into (`ios={{ zoomTransition
+    /// }}`, iOS 18+): the shared element of that key showing outside the
+    /// page, as the core found it when it sent the options.
+    pub zoom_source: Option<NodeId>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -467,6 +502,9 @@ pub struct ScreenConfig {
     /// non-empty list wins over `right_system_item` / `right_symbol` and
     /// leaves `right`'s view out of the iOS bar. Empty is unset.
     pub right_items: Vec<crate::HeaderItem>,
+    /// As `right_items`, the leading bar buttons (`ios={{ headerLeftItems
+    /// }}`), over `left_system_item` / `left_symbol` and `left`'s view.
+    pub left_items: Vec<crate::HeaderItem>,
     /// Custom title view.
     pub title_view: Option<NodeId>,
     /// The app's header (`header`): on a platform without a native header
@@ -491,6 +529,7 @@ impl Default for ScreenConfig {
             title_align: HeaderTitleAlign::Left,
             header_background_on_scroll: false,
             hides_bottom_bar_when_pushed: false,
+            content_background: true,
             tint_color: None,
             background_color: None,
             title_color: None,
@@ -499,6 +538,7 @@ impl Default for ScreenConfig {
             gesture_enabled: true,
             prevent_back: false,
             animation: ScreenAnimation::Default,
+            zoom_source: None,
             left: None,
             right: None,
             right_system_item: None,
@@ -506,6 +546,7 @@ impl Default for ScreenConfig {
             left_system_item: None,
             left_symbol: None,
             right_items: Vec::new(),
+            left_items: Vec::new(),
             title_view: None,
             header_view: None,
             header_height: Points::ZERO,
@@ -633,8 +674,14 @@ pub struct InputConfig {
     pub submit_behavior: Option<SubmitBehavior>,
     /// What a paste does (`pasteBehavior`).
     pub paste_behavior: PasteBehavior,
+    /// The largest pasted file read, in bytes (`pasteMaxSize`): a larger
+    /// one goes to [`crate::PasteEvent::too_large`] unread. `None`: all.
+    pub paste_max_size: Option<u64>,
     /// Focus once on screen.
     pub auto_focus: bool,
+    /// Select the whole text when the input takes the focus
+    /// (`selectTextOnFocus`).
+    pub select_text_on_focus: bool,
     /// Selection highlight color (on iOS also the caret's, unless
     /// [`InputConfig::caret_color`] is set: UIKit tints both with one).
     pub selection_color: Option<Color>,
@@ -644,6 +691,8 @@ pub struct InputConfig {
     pub auto_fill: crate::ops::AutoFill,
     /// The text runs right to left.
     pub rtl: bool,
+    /// Active BCP 47 locale for platform glyph selection (such as CJK Han unification variants).
+    pub locale: Option<crate::platform::Locale>,
     /// No caret is drawn (`caret={false}`).
     pub caret_hidden: bool,
     /// `inputAccessoryViewID` as set.
@@ -653,10 +702,11 @@ pub struct InputConfig {
     /// A multiline input shows its scroll indicator (`scrollbar`; false
     /// while a built-in bar takes its place).
     pub scrollbar_visible: bool,
-    /// A built-in bar of the app's takes the indicator's place: the
+    /// A bar of the app's follows a multiline input's text (its built-in
+    /// bar, or one the app placed that watches it, `watch_scroll`): the
     /// platform reports how far the text scrolled
-    /// (`EngineControl::input_scroll`) and takes `Command::ScrollTo`.
-    pub replaced: bool,
+    /// (`EngineControl::input_scroll`). Off, it reports nothing.
+    pub report_scroll: bool,
 }
 
 impl InputConfig {
@@ -707,16 +757,19 @@ impl Default for InputConfig {
             blur_on_submit: true,
             submit_behavior: None,
             paste_behavior: PasteBehavior::Insert,
+            paste_max_size: None,
             auto_focus: false,
+            select_text_on_focus: false,
             selection_color: None,
             caret_color: None,
             auto_fill: crate::ops::AutoFill::Default,
             rtl: false,
+            locale: None,
             caret_hidden: false,
             accessory_id: None,
             accessory: None,
             scrollbar_visible: true,
-            replaced: false,
+            report_scroll: false,
         }
     }
 }
@@ -963,6 +1016,17 @@ pub enum MountItem {
         /// The program and its uniforms.
         layer: Option<Arc<crate::shader::ShaderLayer>>,
     },
+    /// The renderer of a GPU view (`None`: none, or a name no UI set
+    /// registered: it draws nothing), sent after its `Create` and when it
+    /// changes. Its own props come as [`MountItem::ComponentProps`] and
+    /// [`MountItem::ComponentPropSlots`], as a native component's
+    /// ([`crate::gpu`]).
+    GpuView {
+        /// The view.
+        id: NodeId,
+        /// What makes its renderer.
+        source: Option<crate::gpu::GpuSource>,
+    },
     /// A shader transition starts: its `value` changed. It comes first in
     /// its batch, so the platform takes the picture of what the view (the
     /// surface, for a screen transition) shows before the batch's other
@@ -1137,6 +1201,7 @@ impl MountItem {
             | M::ScrollContent { id, .. }
             | M::Canvas { id, .. }
             | M::Shader { id, .. }
+            | M::GpuView { id, .. }
             | M::ViewProps { id, .. }
             | M::Input { id, .. }
             | M::InputValue { id, .. }

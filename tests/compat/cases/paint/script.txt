@@ -218,10 +218,16 @@ style id:cursor-row-resize cursor row-resize
 style id:cursor-none cursor none
 style id:cursor-nwse-resize cursor nwse-resize
 style id:cursor-nesw-resize cursor nesw-resize
-style id:cursor-nw-resize cursor nwse-resize
-style id:cursor-se-resize cursor nwse-resize
-style id:cursor-ne-resize cursor nesw-resize
-style id:cursor-sw-resize cursor nesw-resize
+style id:cursor-nw-resize cursor nw-resize
+style id:cursor-se-resize cursor se-resize
+style id:cursor-ne-resize cursor ne-resize
+style id:cursor-sw-resize cursor sw-resize
+style id:cursor-ew-resize cursor ew-resize
+style id:cursor-ns-resize cursor ns-resize
+style id:cursor-n-resize cursor n-resize
+style id:cursor-e-resize cursor e-resize
+style id:cursor-s-resize cursor s-resize
+style id:cursor-w-resize cursor w-resize
 style id:cursor-class-nwse cursor nwse-resize
 style id:cursor-class-nesw cursor nesw-resize
 style id:cursor-dynamic cursor crosshair
@@ -268,6 +274,21 @@ style id:changed objectPosition left 50% top 0%
 tap id:flip
 style id:changed objectPosition left 50% top 100%
 covers [styles] objectPosition
+# paint-clip-path
+tap id:case-paint-clip-path
+expect Clip path
+style id:one clipPath inset(4 4 4 4 round 0 0 0 0)
+style id:two clipPath inset(10% 2 10% 2 round 0 0 0 0)
+style id:four clipPath inset(1 2 3 4 round 6 6 6 6)
+style id:corners clipPath inset(0 0 0 0 round 2 4 6 8)
+nostyle id:none clipPath
+nostyle id:unclipped clipPath
+style id:panel clipPath inset(0 0 100% 100% round 12 12 12 12)
+style id:panel transitionProperty clip-path
+style id:panel transitionDuration 420
+tap id:open
+style id:panel clipPath inset(0 0 0 0 round 12 12 12 12)
+covers [styles] clipPath
 # paint-motion
 tap id:case-paint-motion
 expect Motion
@@ -284,6 +305,12 @@ style id:shadow transitionProperty shadow
 style id:shadow transitionTimingFunction cubic-bezier(0.42, 0, 1, 1)
 style id:shape transitionProperty shape
 style id:shape transitionTimingFunction cubic-bezier(0, 0, 0.58, 1)
+# filter alone is accepted (sets a transition with CSS default 0 ms duration),
+# and combining it with the other 7 transition bits reaches TransitionProps::ALL
+# ("all") — distinguishing FILTER (bit 7) from both an unknown property and 0.
+style id:filter transitionDuration 0
+style id:filter-all-bits transitionProperty all
+style id:transition-class transitionDuration 150
 style id:none transitionProperty none
 style id:bezier transitionDuration 150
 style id:bezier transitionTimingFunction cubic-bezier(0.4, 0, 0.2, 1)
@@ -448,6 +475,16 @@ covers [styles] textDecorationThickness
 covers [styles] textUnderlineOffset
 covers [styles] textTransform
 covers [styles] writingDirection
+# paint-text-indent
+tap id:case-paint-text-indent
+expect Indented
+# "Indented" is 61.6 wide at the 14 point default font: the 12 point
+# indent makes the text 73.6 wide; `Margined` at 20 points has an em (20).
+frame id:indent 0 64 73.6 16.8
+frame id:indent-em 0 80.8 108 24
+# A box 100 wide leaves the first line 80 for its 107.8 of text: two lines.
+frame id:indent-wrap 0 104.8 100 33.6
+covers [styles] textIndent
 # state-styles
 tap id:case-state-styles
 expect Presses: 0
@@ -494,7 +531,12 @@ style id:field borderColor #ccccccff
 style id:target backgroundColor #888888ff
 style id:target opacity 0.4
 state id:target hovered
+style id:target borderWidth 0
 style id:target backgroundColor #888888ff
+state id:target focused
+style id:target borderWidth 0
+state id:target pressed
+style id:target borderWidth 0
 state id:target none
 tap id:target
 expect Outer: 1
@@ -505,20 +547,27 @@ tap id:toggle
 expect Disabled: false
 style id:target backgroundColor #00ff00ff
 style id:target opacity 1
+state id:target focused
+style id:target borderWidth 4
 state id:target hovered
+style id:target borderWidth 2
 style id:target backgroundColor #0000ffff
 state id:target hovered pressed
+style id:target borderWidth 8
 style id:target backgroundColor #ff0000ff
 state id:target none
 style id:target backgroundColor #00ff00ff
 tap id:target
 expect Presses: 2
 expect Outer: 1
-# Disabled once more: the state style comes back.
+# Disable it while its hover border is visible.
+state id:target hovered
+style id:target borderWidth 2
 tap id:toggle
 expect Disabled: true
 style id:target backgroundColor #888888ff
 style id:target opacity 0.4
+style id:target borderWidth 0
 covers [props] activeStyle
 covers [props] hoverStyle
 covers [props] focusStyle

@@ -39,6 +39,7 @@ use nsh_core::{
     BlendMode, Bounds, Color, Points, ViewKind,
     geometry::{Point, Size},
 };
+use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, RECT},
@@ -46,16 +47,19 @@ use windows::{
             Direct2D::{
                 Common::{
                     D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_F, D2D_SIZE_U,
-                    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-                    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
                 },
                 D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
                 D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
                 D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-                D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
+                D2D1_LAYER_OPTIONS1_IGNORE_ALPHA, D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND,
+                D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ,
+                D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1Brush,
+                ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
             },
+            DirectWrite::IDWriteRenderingParams,
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         },
     },
@@ -103,18 +107,25 @@ pub(crate) const INFINITE: D2D_RECT_F = D2D_RECT_F {
 /// What was pushed on the context, to pop it the same way (and push it
 /// again: [`DrawCx::flatten`]).
 enum Pushed {
-    /// A layer: its opacity, mask and content bounds, with the transform
-    /// it was pushed with.
+    /// A layer: its opacity, mask, opacity brush (`maskImage`), content
+    /// bounds and options, with the transform it was pushed with and
+    /// precomputed world-space mask bounds so [`DrawCx::clip_bounds`] never
+    /// calls COM `GetBounds` per child view.
     Layer {
         transform: Matrix3x2,
         opacity: f32,
         mask: Option<ID2D1Geometry>,
+        brush: Option<ID2D1Brush>,
+        world_bounds: Option<D2D_RECT_F>,
         bounds: D2D_RECT_F,
+        options: D2D1_LAYER_OPTIONS1,
     },
-    /// An axis-aligned clip, with the transform it was pushed with.
+    /// An axis-aligned clip, with the transform it was pushed with and its
+    /// precomputed world-space bounds.
     Clip {
         transform: Matrix3x2,
         rect: D2D_RECT_F,
+        world_bounds: D2D_RECT_F,
     },
 }
 
@@ -124,6 +135,8 @@ pub(crate) struct DrawCx<'a> {
     pub(crate) gfx: &'a Gfx,
     /// The context drawn with (the same as `gfx.dc`).
     pub(crate) dc: &'a ID2D1DeviceContext,
+    /// The context's DirectWrite settings, shared by command-list recordings.
+    pub(crate) text_params: Option<IDWriteRenderingParams>,
     /// The world transform of the view being drawn (its coordinates to
     /// the target's DIPs).
     pub(crate) transform: Mat4,
@@ -140,6 +153,9 @@ pub(crate) struct DrawCx<'a> {
     /// True when drawing offscreen (a snapshot): child windows are not
     /// moved.
     pub(crate) offscreen: bool,
+    /// Native window currently being drawn (main window or app window, or null
+    /// when drawing without a host window in tests).
+    pub(crate) owner: windows::Win32::Foundation::HWND,
     /// True when the context's target holds what lies behind the view
     /// being drawn (the window's pass, a snapshot), so blend modes and
     /// backdrop filters can read it ([`crate::decor`]); false in passes
@@ -154,6 +170,10 @@ pub(crate) struct DrawCx<'a> {
     /// The composed items (web views) reached in this pass, in paint
     /// order, with where they go.
     pub(crate) composed: Vec<Composed>,
+    /// The views with `windows={{ backdrop }}` a see-through window's pass
+    /// reached, in paint order, with where they go ([`crate::backdrop`]);
+    /// `None` in other passes.
+    pub(crate) backdrops: Option<Vec<Placement>>,
     /// The window's pass of a surface with a composition: what is drawn
     /// after a composed item goes into the next layer.
     pub(crate) split: Option<Split<'a>>,
@@ -178,6 +198,19 @@ pub(crate) struct DrawCx<'a> {
     /// The pass draws the window's frame: views record where they were
     /// painted (not in snapshots, which leave the screen as it is).
     pub(crate) records: bool,
+    /// The views whose `backdropFilter` this pass drew: they read what is
+    /// behind them, so a partial frame that meets one draws all of it
+    /// ([`crate::shader::backdrop_areas_in`]).
+    pub(crate) filter_readers: Vec<NshView>,
+    /// True when the active target uses `D2D1_ALPHA_MODE_IGNORE` (an opaque
+    /// window back buffer), so opaque geometric clip layers can initialize
+    /// from the background and draw text as on the window itself.
+    opaque_target: bool,
+    /// Number of currently open layers pushed with `D2D1_LAYER_OPTIONS1_NONE`
+    /// (opacity layers or layers on a premultiplied target). While non-zero,
+    /// nested clip layers must also keep alpha intact instead of setting
+    /// `IGNORE_ALPHA`.
+    translucent_layers: usize,
 }
 
 /// A composed item reached by a pass.
@@ -221,11 +254,17 @@ impl<'a> DrawCx<'a> {
         now: f64,
     ) -> windows::core::Result<Self> {
         let black = color_f(Color::BLACK);
-        // SAFETY: a COM call on the live context.
-        let brush = unsafe { dc.CreateSolidColorBrush(&black, None)? };
+        // SAFETY: COM calls on the live context.
+        let (brush, text_params) = unsafe {
+            (
+                dc.CreateSolidColorBrush(&black, None)?,
+                dc.GetTextRenderingParams().ok(),
+            )
+        };
         Ok(DrawCx {
             gfx,
             dc,
+            text_params,
             transform: Mat4::new(),
             scale,
             dark,
@@ -234,10 +273,12 @@ impl<'a> DrawCx<'a> {
             pushed: Vec::new(),
             drawn: Vec::new(),
             offscreen: false,
+            owner: windows::Win32::Foundation::HWND::default(),
             backdrop: true,
             alpha: 1.0,
             fade: 1.0,
             composed: Vec::new(),
+            backdrops: None,
             split: None,
             clip_base: None,
             window: None,
@@ -245,6 +286,9 @@ impl<'a> DrawCx<'a> {
             clip_skip: 0,
             group_area: None,
             records: false,
+            filter_readers: Vec::new(),
+            opaque_target: false,
+            translucent_layers: 0,
         })
     }
 
@@ -262,6 +306,7 @@ impl<'a> DrawCx<'a> {
     {
         let mut cx = DrawCx::with_dc(self.gfx, dc, scale, self.dark, self.now)?;
         cx.offscreen = self.offscreen;
+        cx.owner = self.owner;
         cx.backdrop = false;
         cx.alpha = self.alpha;
         cx.clip_base = Some(self.clip_bounds());
@@ -289,18 +334,11 @@ impl<'a> DrawCx<'a> {
         let mut r = self.clip_base.unwrap_or(INFINITE);
         for p in self.pushed.iter().skip(self.clip_skip) {
             let b = match p {
-                Pushed::Clip { transform, rect } => crate::compose::map_bounds(transform, rect),
+                Pushed::Clip { world_bounds, .. } => *world_bounds,
                 Pushed::Layer {
-                    transform,
-                    mask: Some(mask),
+                    world_bounds: Some(b),
                     ..
-                } => {
-                    // SAFETY: a COM call on a live geometry.
-                    match unsafe { mask.GetBounds(Some(transform)) } {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    }
-                }
+                } => *b,
                 Pushed::Layer { .. } => continue,
             };
             r = crate::compose::intersect(r, b);
@@ -312,6 +350,21 @@ impl<'a> DrawCx<'a> {
     /// drawn here: records where it goes, and what follows goes into the
     /// next layer.
     fn compose(&mut self, item: &Rc<dyn Hosted>, m: Mat4, size: (f32, f32), radii: [f32; 4]) {
+        let Some(at) = self.placement(m, size, radii) else {
+            return;
+        };
+        self.composed.push(Composed {
+            item: item.clone(),
+            at,
+        });
+        if let Some(split) = &mut self.split {
+            split.pending = true;
+        }
+    }
+
+    /// Where something of `size` points with `radii`, at `m`, goes in the
+    /// window (pixels), or `None` when it is empty or clipped away.
+    fn placement(&self, m: Mat4, size: (f32, f32), radii: [f32; 4]) -> Option<Placement> {
         let s = self.scale;
         let t = m.to_3x2();
         // The page's pixels are the view's points times the scale: the
@@ -342,21 +395,15 @@ impl<'a> DrawCx<'a> {
             || size_px.1 <= 0
             || crate::compose::is_empty(&crate::compose::intersect(bounds, clip))
         {
-            return;
+            return None;
         }
-        self.composed.push(Composed {
-            item: item.clone(),
-            at: Placement {
-                matrix,
-                size: size_px,
-                clip,
-                radii: radii.map(|r| r * s),
-                alpha: self.alpha,
-            },
-        });
-        if let Some(split) = &mut self.split {
-            split.pending = true;
-        }
+        Some(Placement {
+            matrix,
+            size: size_px,
+            clip,
+            radii: radii.map(|r| r * s),
+            alpha: self.alpha,
+        })
     }
 
     /// Something is about to be drawn: after a composed item, the pass
@@ -381,6 +428,18 @@ impl<'a> DrawCx<'a> {
             }
         };
         split.layers.push(self.composed.len());
+        // Composition layers above a WebView are premultiplied transparent
+        // surfaces, so any open opaque clip layers must switch to preserving
+        // alpha before `flatten` re-pushes them on the new target.
+        self.opaque_target = false;
+        for p in &mut self.pushed {
+            if let Pushed::Layer { options, .. } = p
+                && *options != D2D1_LAYER_OPTIONS1_NONE
+            {
+                *options = D2D1_LAYER_OPTIONS1_NONE;
+                self.translucent_layers += 1;
+            }
+        }
         let ended = self.flatten(|dc| {
             // SAFETY: COM calls on the live context between its pushes:
             // the draw into the previous target ends, one into the layer
@@ -448,48 +507,113 @@ impl<'a> DrawCx<'a> {
 
     /// Draws what follows at `opacity`.
     pub(crate) fn push_opacity(&mut self, opacity: f32) {
-        self.push_layer(opacity, None, INFINITE);
+        self.push_layer(opacity, None, None, INFINITE, true);
     }
 
     /// Draws what follows at `opacity`, all of it inside `bounds` (current
     /// coordinates): Direct2D sizes the layer's surface to them, where an
     /// unbounded layer takes the whole clip (the window's, often).
     pub(crate) fn push_opacity_within(&mut self, opacity: f32, bounds: D2D_RECT_F) {
-        self.push_layer(opacity, None, bounds);
+        self.push_layer(opacity, None, None, bounds, true);
     }
 
-    /// Clips what follows to `geometry` (in the current coordinates).
-    pub(crate) fn push_clip_geometry(&mut self, geometry: &ID2D1Geometry) {
-        self.push_layer(1.0, Some(geometry.clone()), INFINITE);
+    /// Clips what follows to `geometry` (in the current coordinates), its
+    /// content inside `bounds` (the same coordinates): the layer's
+    /// surface, and an opaque clip's background copy, covers them only.
+    pub(crate) fn push_clip_geometry(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, true);
     }
 
-    /// Pushes a layer of `opacity` masked by `mask`, its content inside
-    /// `bounds` (current coordinates).
-    fn push_layer(&mut self, opacity: f32, mask: Option<ID2D1Geometry>, bounds: D2D_RECT_F) {
-        self.push_layer_raw(opacity, mask.as_ref(), &bounds);
+    /// Clips what follows to `geometry` as [`Self::push_clip_geometry`],
+    /// for clipped drawing that holds no text (fills, borders, images):
+    /// the background copy that keeps text as on the window buys nothing then.
+    pub(crate) fn push_clip_shapes(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, false);
+    }
+
+    /// Draws what follows with its alpha multiplied by `brush`'s (in the
+    /// current coordinates), clipped to `geometry` when given, its content
+    /// inside `bounds`: a view's `maskImage`.
+    pub(crate) fn push_mask(
+        &mut self,
+        brush: &ID2D1Brush,
+        geometry: Option<ID2D1Geometry>,
+        bounds: D2D_RECT_F,
+    ) {
+        self.push_layer(1.0, geometry, Some(brush.clone()), bounds, true);
+    }
+
+    /// Pushes a layer of `opacity` masked by `mask` and by the alpha of
+    /// `brush`, its content inside `bounds` (current coordinates); `text`
+    /// whether the content may hold text worth keeping as on the window.
+    fn push_layer(
+        &mut self,
+        opacity: f32,
+        mask: Option<ID2D1Geometry>,
+        brush: Option<ID2D1Brush>,
+        bounds: D2D_RECT_F,
+        text: bool,
+    ) {
+        // On an opaque target with no open alpha-preserving layers, an opaque
+        // geometric clip layer (rounded corners, multi-rect partial frames) can
+        // initialize from the background and ignore alpha so Direct2D draws
+        // text as on the window, not with its alpha-layer text antialiasing.
+        // A layer with an opacity brush fades what it holds: never opaque.
+        let opaque_clip = text
+            && opacity >= 1.0
+            && mask.is_some()
+            && brush.is_none()
+            && self.opaque_target
+            && self.translucent_layers == 0;
+        let options = if opaque_clip {
+            D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND | D2D1_LAYER_OPTIONS1_IGNORE_ALPHA
+        } else {
+            self.translucent_layers += 1;
+            D2D1_LAYER_OPTIONS1_NONE
+        };
+        self.push_layer_raw(opacity, mask.as_ref(), brush.as_ref(), &bounds, options);
+        let transform = self.dc_transform();
+        let world_bounds = mask.as_ref().and_then(|m| {
+            // SAFETY: a COM call on a live geometry, computed once per push.
+            unsafe { m.GetBounds(Some(&transform)) }.ok()
+        });
         self.pushed.push(Pushed::Layer {
-            transform: self.dc_transform(),
+            transform,
             opacity,
             mask,
+            brush,
+            world_bounds,
             bounds,
+            options,
         });
     }
 
-    fn push_layer_raw(&self, opacity: f32, mask: Option<&ID2D1Geometry>, bounds: &D2D_RECT_F) {
+    fn push_layer_raw(
+        &self,
+        opacity: f32,
+        mask: Option<&ID2D1Geometry>,
+        brush: Option<&ID2D1Brush>,
+        bounds: &D2D_RECT_F,
+        options: D2D1_LAYER_OPTIONS1,
+    ) {
         let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: *bounds,
             geometricMask: std::mem::ManuallyDrop::new(mask.cloned()),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
             opacity,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            opacityBrush: std::mem::ManuallyDrop::new(brush.cloned()),
+            layerOptions: options,
         };
         // SAFETY: valid parameters; popped by `pop`.
         unsafe { self.dc.PushLayer(&params, None) };
-        // The parameters own a reference to the mask: release it.
-        // SAFETY: the field is not used afterwards.
-        unsafe { std::mem::ManuallyDrop::drop(&mut params.geometricMask) };
+        // The parameters own a reference to the mask and the brush: release
+        // them.
+        // SAFETY: the fields are not used afterwards.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+        }
     }
 
     /// The context's current transform.
@@ -522,13 +646,18 @@ impl<'a> DrawCx<'a> {
                     transform,
                     opacity,
                     mask,
+                    brush,
                     bounds,
+                    options,
+                    ..
                 } => {
                     // SAFETY: a COM call on the live context.
                     unsafe { self.dc.SetTransform(transform) };
-                    self.push_layer_raw(*opacity, mask.as_ref(), bounds);
+                    self.push_layer_raw(*opacity, mask.as_ref(), brush.as_ref(), bounds, *options);
                 }
-                Pushed::Clip { transform, rect } => {
+                Pushed::Clip {
+                    transform, rect, ..
+                } => {
                     // SAFETY: COM calls on the live context; popped by
                     // `pop`.
                     unsafe {
@@ -558,12 +687,15 @@ impl<'a> DrawCx<'a> {
                 self.dc
                     .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED)
             };
+            let transform = self.dc_transform();
+            let world_bounds = crate::compose::map_bounds(&transform, &rect);
             self.pushed.push(Pushed::Clip {
-                transform: self.dc_transform(),
+                transform,
                 rect,
+                world_bounds,
             });
         } else if let Some(g) = self.rounded_geometry(crate::geom::rect(x, y, w, h), [0.0; 4]) {
-            self.push_clip_geometry(&g);
+            self.push_clip_geometry(&g, rect_f(x, y, w, h));
         } else {
             self.push_opacity(1.0);
         }
@@ -572,6 +704,17 @@ impl<'a> DrawCx<'a> {
     /// Clips what follows to the rounded rectangle `rect` with `radii`
     /// (clockwise from the top left).
     pub(crate) fn push_clip_rounded(&mut self, rect: Bounds<Points>, radii: [f32; 4]) {
+        self.clip_rounded(rect, radii, true);
+    }
+
+    /// [`Self::push_clip_rounded`] for content without text
+    /// ([`Self::push_clip_shapes`]).
+    pub(crate) fn push_clip_rounded_shapes(&mut self, rect: Bounds<Points>, radii: [f32; 4]) {
+        self.clip_rounded(rect, radii, false);
+    }
+
+    /// [`Self::push_clip_rounded`], `text` as in [`Self::push_clip_shapes`].
+    fn clip_rounded(&mut self, rect: Bounds<Points>, radii: [f32; 4], text: bool) {
         if radii.iter().all(|r| *r <= 0.0) {
             return self.push_clip_rect(
                 rect.origin.x.0,
@@ -580,8 +723,15 @@ impl<'a> DrawCx<'a> {
                 rect.size.height.0,
             );
         }
+        let bounds = rect_f(
+            rect.origin.x.0,
+            rect.origin.y.0,
+            rect.size.width.0,
+            rect.size.height.0,
+        );
         match self.rounded_geometry(rect, radii) {
-            Some(g) => self.push_clip_geometry(&g),
+            Some(g) if text => self.push_clip_geometry(&g, bounds),
+            Some(g) => self.push_clip_shapes(&g, bounds),
             None => self.push_clip_rect(
                 rect.origin.x.0,
                 rect.origin.y.0,
@@ -594,8 +744,13 @@ impl<'a> DrawCx<'a> {
     /// Pops the last push.
     pub(crate) fn pop(&mut self) {
         match self.pushed.pop() {
-            // SAFETY: matches the push.
-            Some(Pushed::Layer { .. }) => unsafe { self.dc.PopLayer() },
+            Some(Pushed::Layer { options, .. }) => {
+                if options == D2D1_LAYER_OPTIONS1_NONE {
+                    self.translucent_layers = self.translucent_layers.saturating_sub(1);
+                }
+                // SAFETY: matches the push.
+                unsafe { self.dc.PopLayer() };
+            }
             // SAFETY: as above.
             Some(Pushed::Clip { .. }) => unsafe { self.dc.PopAxisAlignedClip() },
             None => log::error!("render: pop without push"),
@@ -611,6 +766,247 @@ impl<'a> DrawCx<'a> {
     ) -> Option<ID2D1Geometry> {
         rounded_geometry(self.gfx, rect, radii)
     }
+}
+
+/// Maximum cached rounded-rectangle geometries per UI thread.
+const MAX_GEOMETRY_CACHE: usize = 512;
+
+/// Number of second-chance random probes before evicting a cached slot.
+const GEOMETRY_EVICT_PROBES: usize = 4;
+
+/// Deterministic non-zero xorshift32 seed for bounded cache eviction.
+const GEOMETRY_CACHE_RNG_SEED: u32 = 0x9E37_79B9;
+
+struct GeometryEntry {
+    key: [u32; 8],
+    geometry: ID2D1Geometry,
+    used: bool,
+}
+
+struct GeometryCache {
+    generation: u64,
+    index: FxHashMap<[u32; 8], usize>,
+    entries: Vec<GeometryEntry>,
+    rng: u32,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl GeometryCache {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            index: FxHashMap::default(),
+            entries: Vec::new(),
+            rng: GEOMETRY_CACHE_RNG_SEED,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn clear_entries(&mut self) {
+        self.index.clear();
+        self.entries.clear();
+    }
+
+    fn next_slot(&mut self) -> usize {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (x as usize) % self.entries.len()
+    }
+
+    fn get(&mut self, generation: u64, key: &[u32; 8]) -> Option<ID2D1Geometry> {
+        if self.generation != generation {
+            self.clear_entries();
+            self.generation = generation;
+        }
+        if let Some(&slot) = self.index.get(key) {
+            let entry = &mut self.entries[slot];
+            entry.used = true;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            Some(entry.geometry.clone())
+        } else {
+            #[cfg(test)]
+            {
+                self.misses += 1;
+            }
+            None
+        }
+    }
+
+    fn insert(&mut self, generation: u64, key: [u32; 8], geometry: ID2D1Geometry) {
+        if self.generation != generation {
+            self.clear_entries();
+            self.generation = generation;
+        }
+        if let Some(&slot) = self.index.get(&key) {
+            self.entries[slot].geometry = geometry;
+            self.entries[slot].used = true;
+            return;
+        }
+        if self.entries.len() < MAX_GEOMETRY_CACHE {
+            let slot = self.entries.len();
+            self.entries.push(GeometryEntry {
+                key,
+                geometry,
+                used: false,
+            });
+            self.index.insert(key, slot);
+            return;
+        }
+        // Bounded second-chance random eviction: protects recently reused
+        // shapes (`used == true`) while avoiding the 0% cyclic-scan thrashing
+        // cliff of clear-all / pure LRU at `MAX_GEOMETRY_CACHE + 1`.
+        let mut victim = self.next_slot();
+        for _ in 0..GEOMETRY_EVICT_PROBES {
+            if !self.entries[victim].used {
+                break;
+            }
+            self.entries[victim].used = false;
+            victim = self.next_slot();
+        }
+        let evicted = self.entries[victim].key;
+        self.index.remove(&evicted);
+        self.entries[victim] = GeometryEntry {
+            key,
+            geometry,
+            used: false,
+        };
+        self.index.insert(key, victim);
+    }
+}
+
+thread_local! {
+    static ROUNDED_GEOMETRIES: RefCell<GeometryCache> = RefCell::new(GeometryCache::new());
+}
+
+/// Drops all cached rounded-rectangle geometries (on device loss).
+pub(crate) fn clear_geometry_cache() {
+    let _ = ROUNDED_GEOMETRIES.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.index.clear();
+        cache.index.shrink_to_fit();
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+        cache.rng = GEOMETRY_CACHE_RNG_SEED;
+        #[cfg(test)]
+        {
+            cache.hits = 0;
+            cache.misses = 0;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn rounded_geometry_cache_len() -> usize {
+    ROUNDED_GEOMETRIES.with(|cell| {
+        let cache = cell.borrow();
+        debug_assert_eq!(cache.index.len(), cache.entries.len());
+        cache.entries.len()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn rounded_geometry_cache_stats() -> (u64, u64) {
+    ROUNDED_GEOMETRIES.with(|cell| {
+        let cache = cell.borrow();
+        (cache.hits, cache.misses)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_rounded_geometry_cache_stats() {
+    ROUNDED_GEOMETRIES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.hits = 0;
+        cache.misses = 0;
+    });
+}
+
+fn norm_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn build_rounded_geometry(
+    gfx: &Gfx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: [f32; 4],
+) -> Option<ID2D1Geometry> {
+    if r[0] == r[1] && r[1] == r[2] && r[2] == r[3] {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect_f(x, y, w, h),
+            radiusX: r[0],
+            radiusY: r[0],
+        };
+        // SAFETY: COM calls on the live factory.
+        unsafe { gfx.factory.CreateRoundedRectangleGeometry(&rr) }
+            .ok()
+            .and_then(|g| g.cast().ok())
+    } else {
+        // SAFETY: COM calls on live objects; the sink is closed before use.
+        unsafe {
+            let path = gfx.factory.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            let p = |px: f32, py: f32| windows_numerics::Vector2 { X: px, Y: py };
+            let arc = |to: windows_numerics::Vector2, radius: f32| D2D1_ARC_SEGMENT {
+                point: to,
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            };
+            sink.BeginFigure(p(x + r[0], y), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(p(x + w - r[1], y));
+            if r[1] > 0.0 {
+                sink.AddArc(&arc(p(x + w, y + r[1]), r[1]));
+            }
+            sink.AddLine(p(x + w, y + h - r[2]));
+            if r[2] > 0.0 {
+                sink.AddArc(&arc(p(x + w - r[2], y + h), r[2]));
+            }
+            sink.AddLine(p(x + r[3], y + h));
+            if r[3] > 0.0 {
+                sink.AddArc(&arc(p(x, y + h - r[3]), r[3]));
+            }
+            sink.AddLine(p(x, y + r[0]));
+            if r[0] > 0.0 {
+                sink.AddArc(&arc(p(x + r[0], y), r[0]));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            path.cast().ok()
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn draw_into_for_test(
+    surface: &Rc<Surface>,
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    scale: f32,
+) -> windows::core::Result<()> {
+    draw_into(surface, gfx, target, scale, false, None, None, None).map(|_| ())
 }
 
 /// The rounded rectangle `rect` with corner radii clockwise from the top
@@ -632,60 +1028,42 @@ pub(crate) fn rounded_geometry(
         },
     } = rect;
     let r = crate::geom::fit_radii(w, h, radii);
-    if r[0] == r[1] && r[1] == r[2] && r[2] == r[3] {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: rect_f(x, y, w, h),
-            radiusX: r[0],
-            radiusY: r[0],
-        };
-        // SAFETY: COM calls on the live factory.
-        return unsafe { gfx.factory.CreateRoundedRectangleGeometry(&rr) }
-            .ok()
-            .and_then(|g| g.cast().ok());
+    let key = [
+        norm_bits(x),
+        norm_bits(y),
+        norm_bits(w),
+        norm_bits(h),
+        norm_bits(r[0]),
+        norm_bits(r[1]),
+        norm_bits(r[2]),
+        norm_bits(r[3]),
+    ];
+    let generation = crate::gfx::generation();
+    if let Some(cached) = ROUNDED_GEOMETRIES.with(|cell| cell.borrow_mut().get(generation, &key)) {
+        return Some(cached);
     }
-    // SAFETY: COM calls on live objects; the sink is closed before use.
-    unsafe {
-        let path = gfx.factory.CreatePathGeometry().ok()?;
-        let sink = path.Open().ok()?;
-        let p = |px: f32, py: f32| windows_numerics::Vector2 { X: px, Y: py };
-        let arc = |to: windows_numerics::Vector2, radius: f32| D2D1_ARC_SEGMENT {
-            point: to,
-            size: D2D_SIZE_F {
-                width: radius,
-                height: radius,
-            },
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: D2D1_ARC_SIZE_SMALL,
-        };
-        sink.BeginFigure(p(x + r[0], y), D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLine(p(x + w - r[1], y));
-        if r[1] > 0.0 {
-            sink.AddArc(&arc(p(x + w, y + r[1]), r[1]));
-        }
-        sink.AddLine(p(x + w, y + h - r[2]));
-        if r[2] > 0.0 {
-            sink.AddArc(&arc(p(x + w - r[2], y + h), r[2]));
-        }
-        sink.AddLine(p(x + r[3], y + h));
-        if r[3] > 0.0 {
-            sink.AddArc(&arc(p(x, y + h - r[3]), r[3]));
-        }
-        sink.AddLine(p(x, y + r[0]));
-        if r[0] > 0.0 {
-            sink.AddArc(&arc(p(x + r[0], y), r[0]));
-        }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close().ok()?;
-        path.cast().ok()
-    }
+    let geometry = build_rounded_geometry(gfx, x, y, w, h, r)?;
+    ROUNDED_GEOMETRIES.with(|cell| {
+        cell.borrow_mut().insert(generation, key, geometry.clone());
+    });
+    Some(geometry)
 }
 
 /// Draws `view` and its subtree; `parent` is the world transform of the
 /// parent's coordinates and `origin` where the view goes in them.
-pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, origin: (f32, f32)) {
+pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place: Mat4) {
+    draw_view_inner(cx, view, parent, place, false);
+}
+
+fn draw_view_inner(
+    cx: &mut DrawCx<'_>,
+    view: &NshView,
+    parent: Mat4,
+    place: Mat4,
+    flatten_self: bool,
+) {
     let state = view.state();
-    let opacity = state.opacity();
+    let opacity = if flatten_self { 1.0 } else { state.opacity() };
     if state.style.hidden || state.concealed || opacity <= 0.0 || draws_nothing(view, &state) {
         drop(state);
         if cx.records {
@@ -693,12 +1071,16 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, origi
         }
         return;
     }
-    let mut local = Mat4::new().translate(origin.0, origin.1);
-    if let Some(t) = state.transform() {
-        local = Mat4::mul(&t, &local);
-    }
+    let local = if flatten_self {
+        place
+    } else {
+        match state.transform() {
+            Some(t) => Mat4::mul(&t, &place),
+            None => place,
+        }
+    };
     let world = Mat4::mul(&local, &parent);
-    if crate::decor::backface_away(&state, &world) {
+    if !flatten_self && crate::decor::backface_away(&state, &world) {
         drop(state);
         if cx.records {
             view.forget_painted();
@@ -737,8 +1119,11 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, origi
     // is left out whole; otherwise only the children are drawn, each
     // culled the same way, so a long list in a box that does not clip
     // draws only its rows in sight.
-    if cx.window.is_some() && painted.is_none() && state.natives.is_empty() {
+    // A mask clips the subtree to the view's box, as `overflow: hidden` does.
+    let masked = crate::decor::masked(&state);
+    if cx.window.is_some() && painted.is_none() && !state.has_unclipped_natives() {
         if state.clips()
+            || masked
             || crate::shader::effect(&state)
             || view.with_children(<[NshView]>::is_empty)
         {
@@ -758,11 +1143,20 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, origi
     // it (it clips, or has no children) draws nothing there.
     if let Some(damage) = &cx.damage
         && !damage.iter().any(|d| intersects(&own, d))
-        && state.natives.is_empty()
-        && (state.clips() || view.with_children(<[NshView]>::is_empty))
+        && !state.has_unclipped_natives()
+        && (state.clips() || masked || view.with_children(<[NshView]>::is_empty))
     {
         return;
     }
+    // The mask's brush; a mask that lets nothing through hides it all.
+    let mask = if masked {
+        match crate::decor::mask_brush(cx, &state) {
+            Some(brush) => Some((brush, state.frame.size)),
+            None => return,
+        }
+    } else {
+        None
+    };
     // Drawn above a web view reached before it, if any.
     cx.realize();
     let layered = crate::decor::layered(&state);
@@ -773,6 +1167,9 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, origi
     // view paints a single shape, fading that shape's color is the same
     // and needs no layer.
     let faded = opacity < 1.0 && !layered && paints_one_shape(view, &state);
+    // `clipPath`: everything below is drawn inside it, the view's shadows,
+    // border and children included.
+    let clip_path = state.style.clip_path().map(|c| c.resolve(state.frame.size));
     drop(state);
     cx.set_transform(world);
     let grouped = opacity < 1.0 && !faded;
@@ -781,6 +1178,16 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, origi
             Some(area) => cx.push_opacity_within(opacity, area),
             None => cx.push_opacity(opacity),
         }
+    }
+    // Masked after the filters (drawn inside it), as CSS does: the brush's
+    // alpha fades all the view draws, and what overflows its box is cut.
+    if let Some((brush, size)) = &mask {
+        let (w, h) = (size.width.0, size.height.0);
+        let geometry = cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), [0.0; 4]);
+        cx.push_mask(brush, geometry, rect_f(0.0, 0.0, w, h));
+    }
+    if let Some((rect, radii)) = clip_path {
+        cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
     }
     let (alpha, fade) = (cx.alpha, cx.fade);
     cx.alpha *= opacity;
@@ -802,6 +1209,12 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, origi
     }
     cx.alpha = alpha;
     cx.fade = fade;
+    if clip_path.is_some() {
+        cx.pop();
+    }
+    if mask.is_some() {
+        cx.pop();
+    }
     if grouped {
         cx.pop();
     }
@@ -825,7 +1238,7 @@ fn own_paint_needed(cx: &DrawCx<'_>, own: &D2D_RECT_F, state: &ViewState, layere
         return true;
     };
     damage.iter().any(|d| intersects(own, d))
-        || !state.natives.is_empty()
+        || state.has_unclipped_natives()
         || layered
         || state.shader.is_some()
 }
@@ -933,11 +1346,19 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
         right: w + o,
         bottom: h + o,
     };
-    if state.clips() {
+    // A mask cuts what overflows the box, as a clip does.
+    if state.clips() || crate::decor::masked(&state) {
         return Some(area);
     }
-    if !state.natives.is_empty() {
+    if state.has_unclipped_natives() {
         return None;
+    }
+    for native in &state.natives {
+        let r = native.rect;
+        area = crate::view::union(
+            &area,
+            &rect_f(r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0),
+        );
     }
     view.with_children(|children| {
         for child in children {
@@ -946,12 +1367,7 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
                 if s.style.hidden || s.concealed || s.opacity() <= 0.0 || draws_nothing(child, &s) {
                     continue;
                 }
-                let origin = state.child_origin(s.frame, s.shift);
-                let mut local = Mat4::new().translate(origin.0, origin.1);
-                if let Some(t) = s.transform() {
-                    local = Mat4::mul(&t, &local);
-                }
-                local
+                state.child_matrix(&s)
             };
             if !local.is_affine() {
                 return None;
@@ -982,7 +1398,15 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
     crate::shader::take_backdrop(cx, view);
     let state = view.state();
     if paint_own {
-        crate::decor::draw_backdrop(cx, &state);
+        if state.style.windows_backdrop.is_some() && cx.backdrops.is_some() {
+            let size = (state.frame.size.width.0, state.frame.size.height.0);
+            if let Some(at) = cx.placement(world, size, state.radii())
+                && let Some(backdrops) = &mut cx.backdrops
+            {
+                backdrops.push(at);
+            }
+        }
+        crate::decor::draw_backdrop(cx, view, &state);
         crate::decor::draw_background(cx, &state);
         crate::shader::draw(cx, &state);
     }
@@ -1026,7 +1450,7 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
         let m = Mat4::new()
             .translate(r.origin.x.0, r.origin.y.0)
             .then(&world);
-        if native.item.composed() {
+        if native.item.composed_in(cx.owner) {
             let radii = {
                 let s = view.state();
                 if s.clips() { s.radii() } else { [0.0; 4] }
@@ -1074,11 +1498,20 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
 fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     view.with_children(|children| {
         for child in children {
-            let origin = {
+            let place = {
                 let s = child.state();
-                view.state().child_origin(s.frame, s.shift)
+                // An overlay shown beyond its root view is its popup
+                // window's to draw, not its window's ([`crate::popup`]):
+                // where the window drew it before is drawn again without it
+                // (`Damage::view`), and nothing of it is recorded there now.
+                if s.props.beyond_root && cx.records {
+                    drop(s);
+                    child.forget_painted();
+                    continue;
+                }
+                view.state().child_place(s.frame, s.shift)
             };
-            draw_view(cx, child, world, origin);
+            draw_view(cx, child, world, place);
         }
     });
 }
@@ -1147,12 +1580,13 @@ fn draw_projected(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, opacity: f32
         return;
     };
     // The subtree as if untransformed, at the bitmap's origin, drawn by
-    // another context: layers pushed on this one stay as they are.
+    // another context: layers pushed on this one stay as they are. Flattening
+    // is applied only to this render traversal so the live view tree's
+    // projected transform stays intact for `view.to_window()` / IME queries.
     let base = Mat4::new().translate(-area.origin.x.0, -area.origin.y.0);
-    let mut flat = view.clone();
     let composed = cx.composed.len();
     let drawn = crate::decor::layer::draw_into(cx, &image, scale, true, |inner| {
-        draw_flat(inner, &mut flat, base);
+        draw_view_inner(inner, view, base, Mat4::new(), true);
     });
     // Web views in it were placed in the bitmap's coordinates, not the
     // window's: they are not shown (a visual takes no perspective).
@@ -1182,48 +1616,30 @@ fn draw_projected(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, opacity: f32
     cx.set_transform(saved);
 }
 
-/// Draws `view` with its transform replaced by `base` (the inside of
-/// [`draw_projected`]), at full opacity.
-fn draw_flat(cx: &mut DrawCx<'_>, view: &mut NshView, base: Mat4) {
-    let (saved_style_transform, saved_opacity, saved_anim) = {
-        let mut s = view.state_mut();
-        let t = std::mem::take(&mut s.style.transform);
-        let o = std::mem::replace(&mut s.style.opacity, 1.0);
-        // Only the animated opacity and transform: animated colors and
-        // shadows still draw.
-        let a = s.anim;
-        s.anim.opacity = None;
-        s.anim.transform = Default::default();
-        (t, o, a)
-    };
-    let saved_live = view.state_mut().live.take();
-    let saved_fade = std::mem::replace(&mut view.state_mut().fade, 1.0);
-    draw_view(cx, view, base, (0.0, 0.0));
-    let mut s = view.state_mut();
-    s.style.transform = saved_style_transform;
-    s.style.opacity = saved_opacity;
-    s.anim = saved_anim;
-    s.live = saved_live;
-    s.fade = saved_fade;
-}
-
 /// Draws with `f` into `target` (a target bitmap of `scale` pixels per
 /// point, cleared first) outside the window's pass: a shader transition's
 /// picture of its children before a batch changes them. False when drawing
 /// failed.
 pub(crate) fn draw_offscreen(
     surface: &Rc<Surface>,
+    owner: windows::Win32::Foundation::HWND,
     target: &ID2D1Image,
     scale: f32,
     f: impl FnOnce(&mut DrawCx<'_>),
 ) -> bool {
     let Ok(gfx) = gfx::get() else { return false };
+    let params_hwnd = if owner.is_invalid() {
+        surface.hwnd()
+    } else {
+        owner
+    };
     crate::decor::layer::with_context(&gfx, |dc| {
         // SAFETY: COM calls on a context nobody else draws with; `EndDraw`
         // follows `BeginDraw`.
         unsafe {
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
+            dc.SetTextRenderingParams(crate::text::rendering_params(params_hwnd).as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&color_f(Color::TRANSPARENT)));
@@ -1232,6 +1648,7 @@ pub(crate) fn draw_offscreen(
             Ok(mut cx) => {
                 // Nothing behind it to read, no window to place items in.
                 cx.offscreen = true;
+                cx.owner = owner;
                 cx.backdrop = false;
                 f(&mut cx);
             }
@@ -1445,8 +1862,15 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
     // What changed, in pixels (`None`: everything). A window with a
     // composition draws its layers whole.
     let damage = surface.take_damage();
+    // So does one that shows backdrops: a frame finds where they go by
+    // drawing their views.
+    let backdrops = surface
+        .base
+        .borrow()
+        .as_ref()
+        .is_some_and(|b| b.has_backdrops());
     let changed = damage
-        .filter(|_| composition.is_none())
+        .filter(|_| composition.is_none() && !backdrops)
         .map(|rects| merged(pixel_rects(&rects, scale, size)));
     // All of it outside the window (an animation scrolled away): the window
     // already shows this frame, and drawing it whole would cost every frame.
@@ -1454,24 +1878,23 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         return false;
     }
     let changed = changed.filter(|rects| !rects.is_empty());
-    // What the back buffer, two presents old, needs drawn again, with
-    // the whole area of each shader reading what is behind it that this
-    // meets: what it reads is then all this frame's.
+    // Expand `changed` with any backdrop readers in the main root intersecting
+    // it so `Present1` presents changed blur/backdrop pixels outside the raw
+    // damage rects too, then expand `redraw` so backdrop readers never sample
+    // their own earlier output.
+    let readers = changed.is_some().then(|| {
+        let areas = crate::shader::backdrop_areas_in(surface, &surface.root);
+        pixel_rects(&areas, scale, size)
+    });
+    let changed = changed.map(|rects| {
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(rects, readers)
+    });
     let redraw = chain.to_draw(changed.as_deref()).map(|rects| {
-        let readers = crate::shader::backdrop_areas(surface);
-        with_backdrops(merged(rects), &pixel_rects(&readers, scale, size))
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(merged(rects), readers)
     });
-    let areas: Option<Vec<D2D_RECT_F>> = redraw.as_ref().map(|rects| {
-        rects
-            .iter()
-            .map(|r| D2D_RECT_F {
-                left: r.left as f32 / scale,
-                top: r.top as f32 / scale,
-                right: r.right as f32 / scale,
-                bottom: r.bottom as f32 / scale,
-            })
-            .collect()
-    });
+    let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let fps = surface.fps();
     let started = fps.as_ref().map(|_| std::time::Instant::now());
     let drawn = draw_into(
@@ -1503,11 +1926,18 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
                 return false;
             }
             if let (Some(fps), Some(painted)) = (&fps, painted) {
-                fps.painted(painted, shown.elapsed());
+                fps.painted(
+                    painted,
+                    shown.elapsed(),
+                    drawn_share(redraw.as_deref(), size),
+                );
             }
             drop(swap);
             surface.items_placed(drawn.items, redraw.as_deref());
             surface.composed_placed(composition.as_deref(), drawn.composed, &drawn.layers);
+            if let Some(base) = surface.base.borrow().as_deref() {
+                base.backdrops_placed(&drawn.backdrops);
+            }
         }
         Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
             drop(swap);
@@ -1521,6 +1951,35 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         }
     }
     false
+}
+
+/// The share of the window's `size` (pixels) a frame drew: 1 for a whole
+/// frame (`None`), else the area of its rectangles (merged; overlaps, if
+/// any, counted twice, at most the whole).
+/// Pixel rectangles in DIPs.
+fn dip_rects(rects: &[RECT], scale: f32) -> Vec<D2D_RECT_F> {
+    rects
+        .iter()
+        .map(|r| D2D_RECT_F {
+            left: r.left as f32 / scale,
+            top: r.top as f32 / scale,
+            right: r.right as f32 / scale,
+            bottom: r.bottom as f32 / scale,
+        })
+        .collect()
+}
+
+fn drawn_share(redraw: Option<&[RECT]>, size: (u32, u32)) -> f32 {
+    let Some(rects) = redraw else { return 1.0 };
+    let window = f64::from(size.0) * f64::from(size.1);
+    if window <= 0.0 {
+        return 0.0;
+    }
+    let drawn: f64 = rects
+        .iter()
+        .map(|r| f64::from(r.right - r.left) * f64::from(r.bottom - r.top))
+        .sum();
+    (drawn / window).min(1.0) as f32
 }
 
 /// Clears `areas` (DIPs, on pixels) of the target to `background`, each
@@ -1537,6 +1996,16 @@ fn clear_areas(dc: &ID2D1DeviceContext, areas: &[D2D_RECT_F], background: &D2D1_
             dc.PopAxisAlignedClip();
         }
     }
+}
+
+/// The smallest rectangle covering every one of `rects` (non-empty).
+fn union_rect(rects: &[D2D_RECT_F]) -> D2D_RECT_F {
+    rects[1..].iter().fold(rects[0], |u, r| D2D_RECT_F {
+        left: u.left.min(r.left),
+        top: u.top.min(r.top),
+        right: u.right.max(r.right),
+        bottom: u.bottom.max(r.bottom),
+    })
 }
 
 /// The union of `rects` as one geometry.
@@ -1680,17 +2149,23 @@ fn device_lost(surface: &Rc<Surface>) {
         c.device_lost();
     }
     gfx::lost();
+    // The popups of overlays shown beyond their windows showed frames of the lost device: drawn
+    // again with the frame `invalidate` asks for (their swap chains are
+    // stale now, made anew).
+    crate::popup::device_lost(surface);
     surface.invalidate();
 }
 
 /// What a pass drew besides pixels.
-struct Drawn {
+pub(crate) struct Drawn {
     /// The hosted items drawn and their window rectangles.
     items: Vec<(Rc<dyn Hosted>, RECT)>,
     /// The composed items (web views) and where they go.
     composed: Vec<Composed>,
     /// The layers drawn: how many composed items are below each.
     layers: Vec<usize>,
+    /// Where the backdrop views drawn go.
+    backdrops: Vec<Placement>,
 }
 
 /// A window of the app's own as its frame draws it
@@ -1706,7 +2181,7 @@ pub(crate) struct WindowFrame<'a> {
     /// its own swap chain).
     pub(crate) composition: Option<&'a Composition>,
     /// Its swap chain, and the scale of the chain's target.
-    pub(crate) swap: &'a mut Option<gfx::SwapChain>,
+    pub(crate) swap: &'a RefCell<Option<gfx::SwapChain>>,
     pub(crate) target_scale: &'a std::cell::Cell<f32>,
     /// Its client area in pixels, and its pixels per point.
     pub(crate) size: (u32, u32),
@@ -1714,9 +2189,11 @@ pub(crate) struct WindowFrame<'a> {
     /// The hosted items and the composed items its last frame drew.
     pub(crate) placed: &'a RefCell<Vec<(Rc<dyn Hosted>, RECT)>>,
     pub(crate) composed: &'a RefCell<Vec<Rc<dyn Hosted>>>,
+    /// What changed since its last frame.
+    pub(crate) damage: &'a crate::surface::Damage,
 }
 
-/// Draws a window of the app's own whole, then presents it: its web
+/// Draws what changed in a window of the app's own, then presents it: its web
 /// views between the layers of its composition, its hosted items' own
 /// windows placed where their views were drawn.
 ///
@@ -1734,11 +2211,13 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         scale,
         placed,
         composed,
+        damage,
     } = frame;
     let Ok(gfx) = gfx::get() else { return false };
     if size.0 == 0 || size.1 == 0 {
         return false;
     }
+    let mut swap = swap.borrow_mut();
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
@@ -1755,13 +2234,8 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         return false;
     };
     let resized = chain.size != (size.0.max(1), size.1.max(1));
-    if let Err(err) = chain.resize(&gfx, size) {
-        log::error!("cannot resize a window's swap chain: {err}");
-        *swap = None;
-        return false;
-    }
-    // As the main window's ([`frame`]): resized, it draws once its frame in
-    // flight is shown; otherwise it waits until its swap chain has room.
+    // Wait for the previous frame before replacing its buffers. If the
+    // compositor is busy, the old buffers stay available while we defer.
     let ready = if resized {
         chain.wait_ready()
     } else {
@@ -1769,6 +2243,11 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
     };
     if !ready {
         return true;
+    }
+    if let Err(err) = chain.resize(&gfx, size) {
+        log::error!("cannot resize a window's swap chain: {err}");
+        *swap = None;
+        return false;
     }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
         chain.drop_target();
@@ -1780,48 +2259,311 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
             return false;
         }
     };
+    // What changed, in pixels (`None`: everything), as the main window's
+    // ([`frame`]): a window with web views or backdrops draws whole.
+    let backdrops = base.is_some_and(Composition::has_backdrops);
+    let changed = damage
+        .take_for(root)
+        .filter(|_| !resized && composition.is_none() && !backdrops)
+        .map(|rects| merged(pixel_rects(&rects, scale, size)));
+    if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
+        return false;
+    }
+    let changed = changed.filter(|rects| !rects.is_empty());
+    let readers = changed.is_some().then(|| {
+        let areas = crate::shader::backdrop_areas_in(surface, root);
+        pixel_rects(&areas, scale, size)
+    });
+    let changed = changed.map(|rects| {
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(rects, readers)
+    });
+    let redraw = chain.to_draw(changed.as_deref()).map(|rects| {
+        let readers = readers.as_deref().unwrap_or(&[]);
+        with_backdrops(merged(rects), readers)
+    });
+    let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let window = Some((root, size));
-    match draw_into(
+    let fps = surface.fps();
+    let started = fps.as_ref().map(|_| std::time::Instant::now());
+    let drawn = draw_into(
         surface,
         &gfx,
         &target,
         scale,
         false,
         composition,
-        None,
+        areas.as_deref(),
         window,
-    ) {
+    );
+    let painted = started.map(|s| s.elapsed());
+    match drawn {
         Ok(drawn) => {
             if let Some(c) = composition
                 && let Err(err) = c.present(drawn.layers.len())
             {
                 log::warn!("present failed: {err}");
                 *swap = None;
+                drop(swap);
                 device_lost(surface);
                 return false;
             }
-            if let Err(err) = chain.present(None) {
+            let shown = std::time::Instant::now();
+            if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 *swap = None;
+                drop(swap);
                 device_lost(surface);
                 return false;
             }
-            crate::surface::items_placed(placed, drawn.items, None);
-            crate::surface::composed_placed(composed, composition, drawn.composed, &drawn.layers);
+            if let (Some(fps), Some(painted)) = (&fps, painted) {
+                fps.painted(
+                    painted,
+                    shown.elapsed(),
+                    drawn_share(redraw.as_deref(), size),
+                );
+            }
+            drop(swap);
+            crate::surface::items_placed(hwnd, placed, drawn.items, redraw.as_deref());
+            crate::surface::composed_placed(
+                hwnd,
+                composed,
+                composition,
+                drawn.composed,
+                &drawn.layers,
+            );
+            if let Some(base) = base {
+                base.backdrops_placed(&drawn.backdrops);
+            }
         }
         Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
             *swap = None;
+            drop(swap);
             device_lost(surface);
         }
-        Err(err) => log::error!("drawing a window failed: {err}"),
+        Err(err) => {
+            log::error!("drawing a window failed: {err}");
+            // The back buffer holds what is not known: drawn whole next.
+            drop(swap);
+            damage.whole();
+        }
     }
     false
+}
+
+/// RAII guard for a Direct2D `SetTarget` + `BeginDraw` session: ensures
+/// `EndDraw` and `SetTarget(None)` always run on early error returns so the
+/// swap chain's back buffer is never left pinned to `gfx.dc`.
+struct DrawSession<'a> {
+    dc: &'a ID2D1DeviceContext,
+    gfx: &'a Gfx,
+    active: bool,
+}
+
+impl<'a> DrawSession<'a> {
+    fn begin(
+        gfx: &'a Gfx,
+        target: &ID2D1Bitmap1,
+        scale: f32,
+        hwnd: windows::Win32::Foundation::HWND,
+        clear: Option<&D2D1_COLOR_F>,
+    ) -> (Self, bool) {
+        let dc = &gfx.dc;
+        // SAFETY: COM calls on the live context and target; `finish` or `Drop`
+        // always pairs `BeginDraw` with `EndDraw` and unsets the target.
+        let opaque = unsafe {
+            dc.SetTarget(target);
+            dc.SetDpi(96.0 * scale, 96.0 * scale);
+            dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
+            dc.BeginDraw();
+            dc.SetTransform(&Matrix3x2::identity());
+            if let Some(bg) = clear {
+                dc.Clear(Some(bg));
+            }
+            target.GetPixelFormat().alphaMode == D2D1_ALPHA_MODE_IGNORE
+        };
+        (
+            Self {
+                dc,
+                gfx,
+                active: true,
+            },
+            opaque,
+        )
+    }
+
+    fn finish(mut self) -> windows::core::Result<()> {
+        self.active = false;
+        // SAFETY: closes the `BeginDraw` from `begin` and unsets the target so
+        // swap chains can be resized later.
+        let result = unsafe { self.dc.EndDraw(None, None) };
+        crate::shader::signal_drawn(self.gfx);
+        // SAFETY: as above.
+        unsafe { self.dc.SetTarget(None) };
+        result
+    }
+}
+
+impl Drop for DrawSession<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            // SAFETY: closes the open `BeginDraw` and unsets the target on
+            // early returns so `gfx.dc` is not left mid-draw or pinning a back
+            // buffer.
+            unsafe {
+                let _ = self.dc.EndDraw(None, None);
+                self.dc.SetTarget(None);
+            }
+        }
+    }
+}
+
+/// The popup window of an overlay shown beyond its window, as its frame
+/// draws it ([`crate::popup`]).
+pub(crate) struct PopupFrame<'a> {
+    /// The overlay's view, in its window's tree.
+    pub(crate) view: &'a NshView,
+    /// Its popup window.
+    pub(crate) hwnd: windows::Win32::Foundation::HWND,
+    /// The window's composition, its swap chain at the bottom: see-through
+    /// where the overlay draws nothing.
+    pub(crate) base: &'a Composition,
+    /// Its swap chain, and the scale of the chain's target.
+    pub(crate) swap: &'a mut Option<gfx::SwapChain>,
+    pub(crate) target_scale: &'a std::cell::Cell<f32>,
+    /// The window's size in pixels, and its pixels per point.
+    pub(crate) size: (u32, u32),
+    pub(crate) scale: f32,
+    /// Where the view's frame starts in the window, in points from its top
+    /// left: the room left for what it draws outside its frame.
+    pub(crate) inset: (f32, f32),
+}
+
+/// What became of a popup's frame ([`popup_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopupDrawn {
+    /// Drawn and presented.
+    Shown,
+    /// The swap chain has no room yet: it asks for `WM_NSH_PAINT` once it
+    /// has, as the main window's ([`frame`]).
+    Deferred,
+    /// Nothing was presented (no device, a lost one, a failed call): the
+    /// next frame tries again.
+    Failed,
+}
+
+/// Draws an overlay shown beyond its window whole into its popup window,
+/// then presents it.
+/// Its views keep what their window's pass recorded of them (this pass
+/// records nothing): their window leaves them out.
+pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> PopupDrawn {
+    let PopupFrame {
+        view,
+        hwnd,
+        base,
+        swap,
+        target_scale,
+        size,
+        scale,
+        inset,
+    } = frame;
+    let Ok(gfx) = gfx::get() else {
+        return PopupDrawn::Failed;
+    };
+    if swap.as_ref().is_some_and(|s| s.stale()) {
+        *swap = None;
+    }
+    if swap.is_none() {
+        match gfx::SwapChain::new(&gfx, hwnd, size, Some(base)) {
+            Ok(s) => *swap = Some(s),
+            Err(err) => {
+                log::error!("cannot create an overlay window's swap chain: {err}");
+                return PopupDrawn::Failed;
+            }
+        }
+    }
+    let Some(chain) = swap.as_mut() else {
+        return PopupDrawn::Failed;
+    };
+    if !chain.ready() {
+        return PopupDrawn::Deferred;
+    }
+    if let Err(err) = chain.resize(&gfx, size) {
+        log::error!("cannot resize an overlay window's swap chain: {err}");
+        *swap = None;
+        return PopupDrawn::Failed;
+    }
+    if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
+        chain.drop_target();
+    }
+    let target = match chain.target(&gfx, scale) {
+        Ok(t) => t,
+        Err(err) => {
+            log::error!("cannot get an overlay window's back buffer: {err}");
+            return PopupDrawn::Failed;
+        }
+    };
+    match draw_popup(surface, &gfx, &target, hwnd, view, (scale, size), inset) {
+        Ok(()) => match chain.present(None) {
+            Ok(()) => PopupDrawn::Shown,
+            Err(err) => {
+                log::warn!("present failed: {err}");
+                *swap = None;
+                device_lost(surface);
+                PopupDrawn::Failed
+            }
+        },
+        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+            *swap = None;
+            device_lost(surface);
+            PopupDrawn::Failed
+        }
+        Err(err) => {
+            log::error!("drawing an overlay's window failed: {err}");
+            PopupDrawn::Failed
+        }
+    }
+}
+
+/// Draws `view` and its subtree into `target`, cleared to transparent, with
+/// its frame's top left at `inset` (points).
+fn draw_popup(
+    surface: &Rc<Surface>,
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    hwnd: windows::Win32::Foundation::HWND,
+    view: &NshView,
+    (scale, size): (f32, (u32, u32)),
+    inset: (f32, f32),
+) -> windows::core::Result<()> {
+    let _frame = crate::decor::begin_frame();
+    let (session, _) =
+        DrawSession::begin(gfx, target, scale, hwnd, Some(&color_f(Color::TRANSPARENT)));
+    let drawn =
+        DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()).map(|mut cx| {
+            // Views outside the window are left out, as in a window's pass.
+            cx.window = Some(rect_f(
+                0.0,
+                0.0,
+                size.0 as f32 / scale,
+                size.1 as f32 / scale,
+            ));
+            draw_view(
+                &mut cx,
+                view,
+                Mat4::new(),
+                Mat4::new().translate(inset.0, inset.1),
+            );
+        });
+    let ended = session.finish();
+    drawn.and(ended)
 }
 
 /// Draws the tree into `target` (its DPI set for `scale`), and into the
 /// layers of `composition` above its web views.
 #[allow(clippy::too_many_arguments)]
-fn draw_into(
+pub(crate) fn draw_into(
     surface: &Rc<Surface>,
     gfx: &Gfx,
     target: &ID2D1Bitmap1,
@@ -1848,29 +2590,25 @@ fn draw_into(
         Some(root) => crate::app_window::hwnd_of(surface, root.id()).unwrap_or_default(),
         None => surface.hwnd(),
     };
-    // SAFETY: COM calls on the live context and target; `EndDraw` always
-    // follows `BeginDraw`.
-    unsafe {
-        dc.SetTarget(target);
-        dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.BeginDraw();
-        dc.SetTransform(&Matrix3x2::identity());
-        if areas.is_none() {
-            dc.Clear(Some(&background));
-        }
-    }
-    let mut cx = match DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()) {
-        Ok(cx) => cx,
-        Err(err) => {
-            // SAFETY: closes the `BeginDraw` above.
-            let _ = unsafe { dc.EndDraw(None, None) };
-            return Err(err);
-        }
-    };
+    let (session, opaque_target) = DrawSession::begin(
+        gfx,
+        target,
+        scale,
+        hwnd,
+        areas.is_none().then_some(&background),
+    );
+    let mut cx = DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now())?;
     cx.offscreen = offscreen;
-    // A window of the app's own draws its root alone; where its views were
-    // painted is not the main window's.
-    cx.records = !offscreen && window.is_none();
+    cx.owner = hwnd;
+    cx.opaque_target = opaque_target;
+    // Views record where the window's frame painted them (a window of the
+    // app's own draws its root alone, whose views are its own).
+    cx.records = !offscreen;
+    // A see-through window (it clears to transparent) shows the system's
+    // blur under its backdrop views.
+    if !offscreen && background.a <= 0.0 && crate::backdrop::supported() {
+        cx.backdrops = Some(Vec::new());
+    }
     let (w, h) = match window {
         Some(root) => {
             let size = root.state().frame.size;
@@ -1889,7 +2627,7 @@ fn draw_into(
     let root = window.unwrap_or(&surface.root).clone();
     match areas {
         None => {
-            draw_view(&mut cx, &root, Mat4::new(), (0.0, 0.0));
+            draw_view(&mut cx, &root, Mat4::new(), Mat4::new());
             // The caption buttons, last: in the topmost layer, above web
             // views.
             crate::chrome::draw(surface, hwnd, dc, scale, w);
@@ -1911,21 +2649,17 @@ fn draw_into(
             clear_areas(dc, areas, &background);
             match areas {
                 [a] => cx.push_clip_rect(a.left, a.top, a.right - a.left, a.bottom - a.top),
-                _ => match rects_geometry(gfx, areas) {
-                    Ok(group) => cx.push_clip_geometry(&group),
-                    Err(err) => {
-                        // SAFETY: closes the `BeginDraw` above.
-                        let _ = unsafe { dc.EndDraw(None, None) };
-                        return Err(err);
-                    }
-                },
+                _ => {
+                    let group = rects_geometry(gfx, areas)?;
+                    cx.push_clip_geometry(&group, union_rect(areas));
+                }
             }
             cx.clip_skip = 1;
             // SAFETY: a COM call between BeginDraw and EndDraw: clears what
             // the clip leaves.
             unsafe { dc.Clear(Some(&background)) };
             cx.damage = Some(areas.to_vec());
-            draw_view(&mut cx, &root, Mat4::new(), (0.0, 0.0));
+            draw_view(&mut cx, &root, Mat4::new(), Mat4::new());
             crate::chrome::draw(surface, hwnd, dc, scale, w);
             cx.damage = None;
             cx.clip_skip = 0;
@@ -1935,17 +2669,27 @@ fn draw_into(
     }
     let items = std::mem::take(&mut cx.drawn);
     let composed = std::mem::take(&mut cx.composed);
+    let backdrops = cx.backdrops.take().unwrap_or_default();
+    if !cx.filter_readers.is_empty() {
+        let mut readers = surface.backdrop_readers.borrow_mut();
+        readers.retain(crate::view::WeakView::is_alive);
+        for view in cx.filter_readers.drain(..) {
+            if !readers.iter().any(|r| r.ptr_eq(&view)) {
+                readers.push(view.downgrade());
+            }
+        }
+    } else if !offscreen && !surface.backdrop_readers.borrow().is_empty() {
+        surface
+            .backdrop_readers
+            .borrow_mut()
+            .retain(crate::view::WeakView::is_alive);
+    }
     let (layers, error) = match cx.split.take() {
         Some(s) => (s.layers, s.error),
         None => (Vec::new(), None),
     };
     drop(cx);
-    // SAFETY: closes the last `BeginDraw` (above, or a layer's); the target
-    // is unset so that the swap chains can be resized later.
-    let result = unsafe { dc.EndDraw(None, None) };
-    crate::shader::signal_drawn(gfx);
-    // SAFETY: as above.
-    unsafe { dc.SetTarget(None) };
+    let result = session.finish();
     if let Some(err) = error {
         return Err(err);
     }
@@ -1953,6 +2697,7 @@ fn draw_into(
         items,
         composed,
         layers,
+        backdrops,
     })
 }
 
@@ -2013,6 +2758,8 @@ mod tests {
 
     use super::*;
     use crate::geom::rect;
+
+    mod capture;
 
     thread_local! {
         /// How many views the passes on this thread drew ([`draw_content`]).
@@ -2308,7 +3055,7 @@ mod tests {
             gfx.dc.Clear(Some(&color_f(Color(0xff00_00ff))));
             if old_way {
                 let mut cx = DrawCx::new(gfx, 1.0, false, 0.0).unwrap();
-                cx.push_clip_geometry(&rects_geometry(gfx, areas).unwrap());
+                cx.push_clip_geometry(&rects_geometry(gfx, areas).unwrap(), union_rect(areas));
                 gfx.dc.Clear(Some(&transparent));
                 cx.pop();
             } else {
@@ -2433,6 +3180,61 @@ mod tests {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
+    /// A see-through window's pass finds its `windows={{ backdrop }}`
+    /// views and where they go; an opaque window's draws the same view
+    /// with none ([`crate::backdrop`]).
+    #[test]
+    fn a_see_through_windows_pass_finds_its_backdrop_views() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (240, 140);
+        let backdrops = |transparent| {
+            let app = crate::app::AppView::new(
+                None,
+                crate::app::AppOptions {
+                    size: (240, 140),
+                    transparent,
+                    skip_taskbar: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let surface = app.surface().clone();
+            surface.resized(size, 1.0);
+            let card = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(10.0, 20.0, 100.0, 50.0),
+            );
+            {
+                let mut s = card.state_mut();
+                s.style.background_color = Color(0xffff_ff40);
+                s.style.border_radius = Points(12.0);
+                s.style.windows_backdrop = Some(nsh_core::WindowsBackdrop::default());
+            }
+            let back = target(&gfx, size);
+            let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+            // SAFETY: the test's own window.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+            drawn.backdrops
+        };
+        assert!(backdrops(false).is_empty());
+        let shown = backdrops(true);
+        if !crate::backdrop::supported() {
+            // Before Windows 11 there is no blur to place.
+            assert!(shown.is_empty());
+            return;
+        }
+        assert_eq!(shown.len(), 1);
+        let at = shown[0];
+        assert_eq!(at.size, (100, 50));
+        assert_eq!((at.matrix.M31, at.matrix.M32), (10.0, 20.0));
+        assert_eq!(at.radii, [12.0; 4]);
+        assert_eq!(at.alpha, 1.0);
+    }
+
     /// A uniform background fill draws a rounded rectangle and makes no
     /// geometry; corners that differ make one.
     #[test]
@@ -2470,6 +3272,62 @@ mod tests {
         crate::decor::probe::reset();
         draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
         assert_eq!(crate::decor::probe::geometries(), 1);
+    }
+
+    /// A `maskImage` fades the view along its gradient and cuts a child
+    /// that overflows the view's box.
+    #[test]
+    fn a_mask_image_fades_the_view_and_cuts_its_overflow() {
+        use nsh_core::{ColorStop, Gradient, GradientKind, geometry::deg};
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        let size = (120, 40);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let root = surface.root.clone();
+        let masked = view(Some(&root), 2, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
+        {
+            let mut s = masked.state_mut();
+            s.style.background_color = Color(0xff0000ff);
+            let stop = |color| ColorStop {
+                color,
+                position: None,
+            };
+            let g = Gradient {
+                kind: GradientKind::Linear { angle: deg(90.0) },
+                stops: vec![stop(Color(0x000000ff)), stop(Color(0x00000000))],
+                repeating: false,
+            };
+            s.style.effects = Some(std::sync::Arc::new(Effects {
+                mask_images: vec![g],
+                ..Effects::default()
+            }));
+        }
+        let child = view(
+            Some(&masked),
+            4,
+            ViewKind::View,
+            rect(80.0, 0.0, 40.0, 40.0),
+        );
+        child.state_mut().style.background_color = Color(0x0000ffff);
+        let into = target(&gfx, size);
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+        let pixels = read(&gfx, &into, size);
+        // BGRA over the surface's white: red shows as a low green channel.
+        let px = |x: u32| {
+            let i = ((20 * size.0 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        assert!(px(2)[1] < 16, "red at the start: {:?}", px(2));
+        assert!(
+            (100..160).contains(&px(50)[1]),
+            "half at the middle: {:?}",
+            px(50)
+        );
+        assert!(px(98)[1] > 240, "clear at the end: {:?}", px(98));
+        assert_eq!(px(110), [255; 3], "the overflowing child is cut");
     }
 
     /// Damage that meets a parent's own decoration repaints it and the
@@ -2916,7 +3774,7 @@ mod tests {
         let size = (280, 150);
         let surface = Surface::new(Default::default());
         // Without a GPU the shader reads nothing; the fixture cannot run.
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);
@@ -2962,7 +3820,7 @@ mod tests {
 
         // A deeper reader below an off-damage parent: both must be read.
         let surface = Surface::new(Default::default());
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);
@@ -3564,6 +4422,616 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// An opaque target bitmap (`D2D1_ALPHA_MODE_IGNORE`), matching a regular
+    /// window's swap chain back buffer.
+    fn opaque_target(gfx: &Gfx, size: (u32, u32)) -> ID2D1Bitmap1 {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let size = D2D_SIZE_U {
+            width: size.0,
+            height: size.1,
+        };
+        // SAFETY: a COM call on the live context.
+        unsafe { gfx.dc.CreateBitmap(size, None, 0, &props) }.unwrap()
+    }
+
+    fn read_opaque(gfx: &Gfx, bitmap: &ID2D1Bitmap1, size: (u32, u32)) -> Vec<u8> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        // SAFETY: COM calls on live bitmaps; the mapped memory is copied
+        // before `Unmap`.
+        unsafe {
+            let cpu = gfx
+                .dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: size.0,
+                        height: size.1,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .unwrap();
+            cpu.CopyFromBitmap(None, bitmap, None).unwrap();
+            let mapped = cpu.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let mut out = Vec::with_capacity((size.0 * size.1 * 4) as usize);
+            for row in 0..size.1 {
+                let start = mapped.bits.add((row * mapped.pitch) as usize);
+                out.extend_from_slice(std::slice::from_raw_parts(start, (size.0 * 4) as usize));
+            }
+            cpu.Unmap().unwrap();
+            out
+        }
+    }
+
+    /// Text inside an opaque rounded-clip container (`overflow: hidden` +
+    /// `borderRadius`) renders identically to unclipped text in its interior,
+    /// grayscale-antialiased with no color fringes.
+    #[test]
+    fn rounded_clip_on_opaque_target_matches_unclipped_text() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (260, 80);
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            color: Color::BLACK,
+            ..Default::default()
+        };
+        let label = "Grayscale inside rounded card";
+        let text = std::sync::Arc::new(AttributedText {
+            text: label.into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: label.encode_utf16().count() as u32,
+                style,
+            }],
+            ..Default::default()
+        });
+        let prepared = engine.prepare(&text);
+        let measured = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, measured);
+        let white = Color::rgba(255, 255, 255, 255);
+
+        let make_scene = |rounded_clip: bool| {
+            let surface = Surface::new(Default::default());
+            surface.resized(size, 1.0);
+            let card = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(8.0, 8.0, 244.0, 64.0),
+            );
+            {
+                let mut s = card.state_mut();
+                s.style.background_color = white;
+                if rounded_clip {
+                    s.style.overflow_hidden = true;
+                    s.style.border_radius = Points(12.0);
+                }
+            }
+            let tv = view(
+                Some(&card),
+                4,
+                ViewKind::Text,
+                rect(16.0, 18.0, measured.width.0, measured.height.0),
+            );
+            crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+            let into = opaque_target(&gfx, size);
+            draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+            read_opaque(&gfx, &into, size)
+        };
+
+        let unclipped = make_scene(false);
+        let clipped = make_scene(true);
+        // Compare the text interior (well inside the 12px rounded corners).
+        let mut diffs = 0usize;
+        let mut ink = 0usize;
+        let mut fringe = 0usize;
+        for y in 24..54 {
+            for x in 24..220 {
+                let i = ((y * size.0 + x) * 4) as usize;
+                let a = &unclipped[i..i + 3];
+                let b = &clipped[i..i + 3];
+                if a != b {
+                    diffs += 1;
+                }
+                if b[0] < 245 || b[1] < 245 || b[2] < 245 {
+                    ink += 1;
+                    if (i32::from(b[0]) - i32::from(b[1])).abs() > 4
+                        || (i32::from(b[1]) - i32::from(b[2])).abs() > 4
+                    {
+                        fringe += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(diffs, 0, "rounded clip altered interior text pixels");
+        assert!(ink > 0, "expected rendered text pixels");
+        assert_eq!(fringe, 0, "expected grayscale text inside rounded clip");
+    }
+
+    /// A multi-rect partial frame on an opaque target (which clips through
+    /// `push_clip_geometry`) renders text identically to a whole frame,
+    /// avoiding text flickering when several areas redraw.
+    #[test]
+    fn multi_rect_partial_frame_matches_whole_frame_for_text_on_opaque_target() {
+        use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (260, 100);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let panel = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 260.0, 100.0),
+        );
+        panel.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            color: Color::BLACK,
+            ..Default::default()
+        };
+        let label = "Partial frame text fidelity";
+        let text = std::sync::Arc::new(AttributedText {
+            text: label.into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: label.encode_utf16().count() as u32,
+                style,
+            }],
+            ..Default::default()
+        });
+        let prepared = engine.prepare(&text);
+        let measured = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, measured);
+        let tv = view(
+            Some(&panel),
+            4,
+            ViewKind::Text,
+            rect(12.0, 12.0, measured.width.0, measured.height.0),
+        );
+        crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+
+        let whole = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &whole, 1.0, false, None, None, None).unwrap();
+
+        let partial = opaque_target(&gfx, size);
+        draw_into(&surface, &gfx, &partial, 1.0, false, None, None, None).unwrap();
+        let areas = [
+            rect_f(0.0, 0.0, 240.0, 44.0),
+            rect_f(10.0, 60.0, 60.0, 24.0),
+        ];
+        draw_into(
+            &surface,
+            &gfx,
+            &partial,
+            1.0,
+            false,
+            None,
+            Some(&areas),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_opaque(&gfx, &whole, size),
+            read_opaque(&gfx, &partial, size)
+        );
+    }
+
+    #[test]
+    fn rounded_geometry_cache_reuses_and_clears_on_device_loss() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_geometry_cache();
+        let box_rect = rect(0.0, 0.0, 120.0, 40.0);
+        let a = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
+        let b = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
+        assert_eq!(a.as_raw(), b.as_raw());
+        assert_eq!(rounded_geometry_cache_len(), 1);
+        let c = rounded_geometry(&gfx, box_rect, [8.0, 4.0, 8.0, 4.0]).unwrap();
+        assert_ne!(a.as_raw(), c.as_raw());
+        assert_eq!(rounded_geometry_cache_len(), 2);
+        gfx::lost();
+        assert_eq!(rounded_geometry_cache_len(), 0);
+    }
+
+    /// Cycling `MAX_GEOMETRY_CACHE + 1` (513) unique rounded shapes must not
+    /// suffer clear-all / pure-LRU 0% thrashing while remaining strictly
+    /// bounded at `MAX_GEOMETRY_CACHE`.
+    #[test]
+    fn rounded_geometry_cache_avoids_thrashing_at_513_cycle() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let shapes: Vec<(Bounds<Points>, [f32; 4])> = (0..=MAX_GEOMETRY_CACHE)
+            .map(|i| (rect(0.0, 0.0, 80.0 + i as f32, 32.0), [8.0; 4]))
+            .collect();
+        clear_geometry_cache();
+        // Warmup round fills cache to capacity.
+        for &(b, r) in &shapes {
+            assert!(rounded_geometry(&gfx, b, r).is_some());
+        }
+        assert_eq!(rounded_geometry_cache_len(), MAX_GEOMETRY_CACHE);
+        reset_rounded_geometry_cache_stats();
+        for _ in 0..8 {
+            for &(b, r) in &shapes {
+                assert!(rounded_geometry(&gfx, b, r).is_some());
+            }
+        }
+        assert_eq!(rounded_geometry_cache_len(), MAX_GEOMETRY_CACHE);
+        let (hits, misses) = rounded_geometry_cache_stats();
+        let total = hits + misses;
+        let hit_rate = hits as f64 / total.max(1) as f64;
+        assert!(
+            hit_rate >= 0.95,
+            "expected >=95% hit rate on 513-item cycle, got {:.2}% (hits={hits}, misses={misses})",
+            hit_rate * 100.0
+        );
+        clear_geometry_cache();
+    }
+
+    /// Microbenchmark comparing the bounded rounded-rectangle `ID2D1Geometry`
+    /// cache across steady-state 256 shapes, cycling 513 shapes
+    /// (`MAX_GEOMETRY_CACHE + 1`), hot+cold mixed workloads, and uncached
+    /// creation for both uniform-radius and mixed-radius boxes.
+    #[test]
+    #[ignore = "microbenchmark; run with cargo test --release -p nsh-platform-windows --lib bench_rounded_geometry_cache_256_vs_513_cycle -- --ignored --nocapture"]
+    fn bench_rounded_geometry_cache_256_vs_513_cycle() {
+        use std::{hint::black_box, time::Instant};
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+
+        let make_shapes = |count: usize, mixed: bool| -> Vec<(Bounds<Points>, [f32; 4])> {
+            (0..count)
+                .map(|i| {
+                    let w = 80.0 + (i as f32) * 0.5;
+                    let h = 28.0 + ((i % 37) as f32);
+                    let radii = if mixed {
+                        [8.0, 4.0, 12.0, 6.0]
+                    } else {
+                        [8.0; 4]
+                    };
+                    (rect(0.0, 0.0, w, h), radii)
+                })
+                .collect()
+        };
+
+        const ROUNDS: usize = 50;
+
+        for (label, mixed) in [
+            ("uniform_radii (CreateRoundedRectangleGeometry)", false),
+            ("mixed_radii (CreatePathGeometry)", true),
+        ] {
+            eprintln!("\n=== Rounded Geometry Benchmark: {label} ===");
+
+            let shapes_256 = make_shapes(256, mixed);
+            clear_geometry_cache();
+            for &(b, r) in &shapes_256 {
+                black_box(rounded_geometry(&gfx, b, r).unwrap());
+            }
+            reset_rounded_geometry_cache_stats();
+            let t0 = Instant::now();
+            for _ in 0..ROUNDS {
+                for &(b, r) in &shapes_256 {
+                    black_box(rounded_geometry(&gfx, b, r).unwrap());
+                }
+            }
+            let elapsed_256 = t0.elapsed();
+            let (h256, m256) = rounded_geometry_cache_stats();
+            let ops_256 = (ROUNDS * shapes_256.len()) as f64;
+            eprintln!(
+                "  steady_256 : {:>8.2} ms | {:>7.1} ns/op | hits={h256} misses={m256} ({:.2}% hit) | len={}",
+                elapsed_256.as_secs_f64() * 1e3,
+                elapsed_256.as_nanos() as f64 / ops_256,
+                (h256 as f64 / (h256 + m256).max(1) as f64) * 100.0,
+                rounded_geometry_cache_len(),
+            );
+
+            let shapes_513 = make_shapes(MAX_GEOMETRY_CACHE + 1, mixed);
+            clear_geometry_cache();
+            for &(b, r) in &shapes_513 {
+                black_box(rounded_geometry(&gfx, b, r).unwrap());
+            }
+            reset_rounded_geometry_cache_stats();
+            let t1 = Instant::now();
+            for _ in 0..ROUNDS {
+                for &(b, r) in &shapes_513 {
+                    black_box(rounded_geometry(&gfx, b, r).unwrap());
+                }
+            }
+            let elapsed_513 = t1.elapsed();
+            let (h513, m513) = rounded_geometry_cache_stats();
+            let ops_513 = (ROUNDS * shapes_513.len()) as f64;
+            eprintln!(
+                "  cycle_513  : {:>8.2} ms | {:>7.1} ns/op | hits={h513} misses={m513} ({:.2}% hit) | len={}",
+                elapsed_513.as_secs_f64() * 1e3,
+                elapsed_513.as_nanos() as f64 / ops_513,
+                (h513 as f64 / (h513 + m513).max(1) as f64) * 100.0,
+                rounded_geometry_cache_len(),
+            );
+
+            let hot_128 = make_shapes(128, mixed);
+            clear_geometry_cache();
+            for &(b, r) in &hot_128 {
+                black_box(rounded_geometry(&gfx, b, r).unwrap());
+            }
+            reset_rounded_geometry_cache_stats();
+            let t2 = Instant::now();
+            let mut cold_id = 10_000usize;
+            for _ in 0..ROUNDS {
+                for &(b, r) in &hot_128 {
+                    black_box(rounded_geometry(&gfx, b, r).unwrap());
+                }
+                for _ in 0..64 {
+                    let b = rect(0.0, 0.0, 100.0 + (cold_id as f32) * 0.25, 32.0);
+                    let r = if mixed {
+                        [8.0, 4.0, 12.0, 6.0]
+                    } else {
+                        [8.0; 4]
+                    };
+                    cold_id += 1;
+                    black_box(rounded_geometry(&gfx, b, r).unwrap());
+                }
+            }
+            let elapsed_mix = t2.elapsed();
+            let (hmix, mmix) = rounded_geometry_cache_stats();
+            let ops_mix = (ROUNDS * (128 + 64)) as f64;
+            eprintln!(
+                "  hot128+cold: {:>8.2} ms | {:>7.1} ns/op | hits={hmix} misses={mmix} ({:.2}% hit) | len={}",
+                elapsed_mix.as_secs_f64() * 1e3,
+                elapsed_mix.as_nanos() as f64 / ops_mix,
+                (hmix as f64 / (hmix + mmix).max(1) as f64) * 100.0,
+                rounded_geometry_cache_len(),
+            );
+
+            let t3 = Instant::now();
+            for _ in 0..ROUNDS {
+                for &(b, radii) in &shapes_513 {
+                    let r = crate::geom::fit_radii(b.size.width.0, b.size.height.0, radii);
+                    black_box(
+                        build_rounded_geometry(
+                            &gfx,
+                            b.origin.x.0,
+                            b.origin.y.0,
+                            b.size.width.0,
+                            b.size.height.0,
+                            r,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            let elapsed_uncached = t3.elapsed();
+            eprintln!(
+                "  uncached   : {:>8.2} ms | {:>7.1} ns/op | (no cache)",
+                elapsed_uncached.as_secs_f64() * 1e3,
+                elapsed_uncached.as_nanos() as f64 / ops_513,
+            );
+        }
+        clear_geometry_cache();
+    }
+
+    #[test]
+    fn offscreen_clipped_input_is_culled_without_drawing() {
+        use std::cell::Cell;
+
+        struct CountingHosted {
+            draws: Rc<Cell<u32>>,
+        }
+        impl Hosted for CountingHosted {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {
+                self.draws.set(self.draws.get() + 1);
+            }
+            fn clips_to_bounds(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((200, 100), 1.0);
+        let offscreen = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Input,
+            rect(0.0, 500.0, 160.0, 32.0),
+        );
+        let draws = Rc::new(Cell::new(0));
+        offscreen.state_mut().natives.push(crate::view::Native {
+            item: Rc::new(CountingHosted {
+                draws: draws.clone(),
+            }),
+            rect: rect(0.0, 0.0, 160.0, 32.0),
+        });
+        let target = target_bitmap(&gfx.dc, (200, 100), 1.0).unwrap();
+        draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
+        assert_eq!(
+            draws.get(),
+            0,
+            "offscreen clipped hosted item must be culled"
+        );
+
+        // Moving it into the viewport draws it once.
+        offscreen.state_mut().frame.origin.y = Points(20.0);
+        draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
+        assert_eq!(draws.get(), 1);
+    }
+
+    #[test]
+    fn two_window_move_clears_source_pixels_when_destination_paints_first() {
+        use nsh_core::{
+            Command, MountItem, ROOT_ID,
+            desktop::{DesktopCommand, OpenWindow, WindowAttributes, WindowKind, WindowOptions},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        surface.root.state_mut().style.background_color = Color(0xffff_ffff);
+
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new("win-b".to_string());
+        opts.options.kind = WindowKind::Normal;
+        opts.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 800,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 800,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 800,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ] {
+                m.apply(&surface, &item);
+            }
+            m.end_batch(&surface);
+        }
+        let root_b = surface.view(800).unwrap();
+        root_b.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        root_b.state_mut().style.background_color = Color(0xffff_ffff);
+
+        let box_view = view(
+            Some(&surface.root),
+            801,
+            ViewKind::View,
+            rect(10.0, 10.0, 60.0, 60.0),
+        );
+        box_view.state_mut().style.background_color = Color(0xff00_00ff);
+
+        let gfx = gfx::get().unwrap();
+        let back_a = target(&gfx, (200, 200));
+        let back_b = target(&gfx, (200, 200));
+
+        // Initial full paint of both Window A and Window B.
+        let _ = surface.take_damage();
+        draw_into(&surface, &gfx, &back_a, 1.0, false, None, None, None).unwrap();
+        draw_into(
+            &surface,
+            &gfx,
+            &back_b,
+            1.0,
+            false,
+            None,
+            None,
+            Some((&root_b, (200, 200))),
+        )
+        .unwrap();
+        let pixel_at = |bmp: &ID2D1Bitmap1, x: usize, y: usize| -> [u8; 4] {
+            let data = read(&gfx, bmp, (200, 200));
+            let off = (y * 200 + x) * 4;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+        assert_eq!(pixel_at(&back_a, 30, 30), [0, 0, 255, 255]);
+
+        // Move view from Window A to Window B at a disjoint position and paint
+        // Window B FIRST (updating `box_view.painted` to Window B's coords).
+        box_view.unparent();
+        box_view.state_mut().frame = rect(110.0, 110.0, 60.0, 60.0);
+        box_view.insert_before(&root_b, None);
+        draw_into(
+            &surface,
+            &gfx,
+            &back_b,
+            1.0,
+            false,
+            None,
+            None,
+            Some((&root_b, (200, 200))),
+        )
+        .unwrap();
+        assert_eq!(pixel_at(&back_b, 130, 130), [0, 0, 255, 255]);
+
+        // Window A drains its per-root damage and performs a partial redraw:
+        // its old (10..70, 10..70) rect must be cleared to white (no red ghost).
+        let dmg_a = surface
+            .take_damage()
+            .expect("source window retains detached old painted area");
+        draw_into(
+            &surface,
+            &gfx,
+            &back_a,
+            1.0,
+            false,
+            None,
+            Some(&dmg_a),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pixel_at(&back_a, 30, 30),
+            [255, 255, 255, 255],
+            "source window must clear old pixels after cross-window move even when destination paints first"
+        );
+    }
+
+    #[test]
+    fn draw_session_unsets_target_and_ends_draw_on_early_drop() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let target = target_bitmap(&gfx.dc, (32, 32), 1.0).unwrap();
+        {
+            let (_session, _) = DrawSession::begin(
+                &gfx,
+                &target,
+                1.0,
+                windows::Win32::Foundation::HWND::default(),
+                None,
+            );
+            // Dropped early without `finish()`, simulating an error return.
+        }
+        // SAFETY: querying the target and opening a fresh draw pair on `gfx.dc`.
+        unsafe {
+            assert!(
+                gfx.dc.GetTarget().is_err(),
+                "early DrawSession drop must unset gfx.dc target"
+            );
+            gfx.dc.SetTarget(&target);
+            gfx.dc.BeginDraw();
+            let res = gfx.dc.EndDraw(None, None);
+            gfx.dc.SetTarget(None);
+            assert!(res.is_ok(), "gfx.dc must not remain in BeginDraw: {res:?}");
         }
     }
 }

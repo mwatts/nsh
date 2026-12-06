@@ -4,7 +4,10 @@
 //! `Prop::Keymap`) and reports a match with the root's `KeyCommand` event.
 //! The core makes that table of JS's bindings and the views', and runs a
 //! view's handler itself; the others go to JS. Views' binding ids start at
-//! [`FIRST_ID`], above any JS gives, so the two never meet.
+//! [`FIRST_ID`], above any JS gives, so the two never meet. A view's
+//! binding of typed characters ([`super::on_key_char`]) is in the table's
+//! own list ([`crate::keymap::Keymap::find_typed`]); the platform reports
+//! it with its id and the text.
 
 use std::rc::Rc;
 
@@ -24,10 +27,16 @@ pub(crate) struct ViewKey {
     /// it; `None` outside one (the window is then where its owner's
     /// component is: [`ViewKeys::bindings`]).
     pub(crate) window: Option<super::ElementRef>,
+    /// It is the app's (`KeyScope::App`): every window's, wherever it is
+    /// bound; `window` is not resolved.
+    pub(crate) app: bool,
     /// The owner it was bound under.
     pub(crate) owner: super::Owner,
     pub(crate) text: Rc<str>,
     pub(crate) handler: KeyHandler,
+    /// It takes typed characters ([`super::on_key_char`]), not its
+    /// keystroke; its handler gets the text typed.
+    pub(crate) typed: bool,
 }
 
 /// The views' bindings, oldest first (the newest that may fire wins).
@@ -44,13 +53,16 @@ pub(crate) struct ViewKeys {
 
 impl ViewKeys {
     /// Adds a binding; its id.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add(
         &mut self,
         make: impl FnOnce(u32) -> KeyBinding,
         text: Rc<str>,
         handler: KeyHandler,
         window: Option<super::ElementRef>,
+        app: bool,
         owner: super::Owner,
+        typed: bool,
     ) -> u32 {
         let id = FIRST_ID + self.next;
         self.next += 1;
@@ -59,7 +71,9 @@ impl ViewKeys {
             text,
             handler,
             window,
+            app,
             owner,
+            typed,
         });
         self.changed = true;
         id
@@ -78,16 +92,22 @@ impl ViewKeys {
     /// [`Self::unplaced`] set). One bound outside a window's own context
     /// is in the window `window_of` gives for its owner: a component JS
     /// placed in a window of its own sees no such context, yet its keys
-    /// are that window's.
+    /// are that window's. One made in the app root (its owner resolves to
+    /// no window) is app-wide, as a binding made there in JS is.
+    /// Those of typed characters ([`ViewKey::typed`]) come second.
     pub(crate) fn bindings(
         &mut self,
         mut window_of: impl FnMut(super::Owner) -> crate::NodeId,
-    ) -> Vec<KeyBinding> {
+    ) -> (Vec<KeyBinding>, Vec<KeyBinding>) {
         let mut unplaced = false;
-        let bindings = self
+        let bindings: Vec<(bool, KeyBinding)> = self
             .list
             .iter()
             .filter_map(|k| {
+                let typed = k.typed;
+                if k.app {
+                    return Some((typed, k.binding));
+                }
                 let window = match k.window {
                     None => window_of(k.owner),
                     Some(element) => match element.node() {
@@ -98,11 +118,18 @@ impl ViewKeys {
                         }
                     },
                 };
-                Some(k.binding.in_window(window))
+                if window == crate::ROOT_ID {
+                    return Some((typed, k.binding));
+                }
+                Some((typed, k.binding.in_window(window)))
             })
             .collect();
         self.unplaced = unplaced;
-        bindings
+        let (typed, keys): (Vec<_>, Vec<_>) = bindings.into_iter().partition(|(t, _)| *t);
+        (
+            keys.into_iter().map(|(_, b)| b).collect(),
+            typed.into_iter().map(|(_, b)| b).collect(),
+        )
     }
 
     /// Binding `id`'s keystroke as written and its handler.

@@ -121,6 +121,21 @@ pub enum AppSource {
     DevServer(String),
 }
 
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -176,10 +191,11 @@ pub struct AppOptions {
     /// runs, so the Dock never shows an accessory app.
     /// [`background`](Self::background) takes precedence.
     pub activation_policy: ActivationPolicy,
-    /// Hides the standalone window on close while retaining its engine.
-    /// Reopening from the Dock shows the same window (an accessory app,
-    /// which has no Dock icon, shows it itself: from its tray, say). Quit
-    /// still stops the app. Only used by [`run_app`]; defaults to false.
+    /// Hides the standalone window on close while retaining its engine. In
+    /// window model v2 the host never shows; a Dock reopen reaches the app's
+    /// `reopen` listeners, which open or focus the window they want (an
+    /// accessory app, which has no Dock icon, does it from its tray, say).
+    /// Quit still stops the app. Only used by [`run_app`]; defaults to false.
     pub keep_alive_on_close: bool,
     /// The native components apps can use (`nsh/native`); shared by the
     /// views made with these options. See [`AppView::register_component`].
@@ -476,12 +492,11 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.root_context(),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
             picker: None,
-            speech: None,
             audio: None,
             // The app's windows of its own are this backend's.
             windows: None,
@@ -499,6 +514,18 @@ impl AppView {
         self.surface.native.set_app(&config.app);
         crate::native::warm_web_later(&self.surface);
         self.surface.start(config);
+    }
+
+    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
+    /// as it does a Rust app, rather than in an implicit `main` window of its
+    /// own (#3514). The app's `<Window>`s still open windows.
+    fn root_context(&self) -> nsh_core::element::EngineContext {
+        let context = nsh_core::element::EngineContext::default();
+        #[cfg(feature = "js")]
+        if !self.surface.standalone.get() {
+            return nsh_engine::with_inline_root(context);
+        }
+        context
     }
 
     /// Where `asset:/` URIs resolve from now on.
@@ -539,6 +566,23 @@ impl AppView {
         if let Some(hud) = &*self.fps.borrow() {
             hud.update();
         }
+    }
+
+    /// A test hook, only with the `dev` feature: how many views the surface
+    /// tracks for hover and how many for native gestures, by node id. The
+    /// native checks read it to see what a deleted view leaves behind
+    /// (`tests/native/deleted_tracking.rs`).
+    #[cfg(feature = "dev")]
+    pub fn input_tracking(&self) -> (usize, usize) {
+        crate::input::tracked_counts(&self.surface)
+    }
+
+    /// A test hook, only with the `dev` feature: whether the surface's display
+    /// link is currently running (not paused). Used by native checks to verify
+    /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
+    #[cfg(feature = "dev")]
+    pub fn display_link_running(&self) -> bool {
+        self.surface.display_link_running()
     }
 
     /// What the performance monitor measured, while it shows
@@ -610,11 +654,10 @@ fn initial_environment() -> Environment {
         os: Os::MacOs,
         idiom: Idiom::Desktop,
         screen_color: true,
+        // `setString:forType:` says whether the pasteboard took the write.
+        clipboard_write_result: true,
         canvas_render: true,
-        // `NSSharingServicePicker` (`crate::share`).
-        share: true,
         file_requests: true,
-        speech: true,
         notifications: true,
         audio: true,
         web_input: true,
@@ -678,15 +721,16 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
         window.orderFrontRegardless();
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         // The window that would be key: its state says it has the
         // keyboard, which the test agent's keys go to.
         crate::window::became_key(surface, window);
     } else {
         window.makeKeyAndOrderFront(None);
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         NSApplication::sharedApplication(surface.mtm).activate();
     }
+    crate::box_none::shown(window);
 }
 
 /// The window of the standalone app whose surface is `surface`, while a
@@ -713,8 +757,6 @@ pub(crate) fn dev_app_came(surface: &Surface, visible: bool) {
     if visible {
         show_launched(&window, surface, background);
         crate::window::main_shown(surface);
-    } else {
-        log::info!("the main window starts hidden (nsh.json window.defaultVisible: false)");
     }
 }
 
@@ -838,26 +880,30 @@ define_class!(
                     url_scheme(url.to_string());
                 }
             }
-            // A link opened while the app runs brings it forward.
+            // A link opened while the app runs brings it forward. The host
+            // stays hidden: the app's `reopen` listeners open or focus the
+            // window they want.
             app.activate();
-            let shown = RUNNING.with(|running| {
+            let surface = RUNNING.with(|running| {
                 running
                     .borrow()
                     .as_ref()
-                    .map(|running| (running.window.clone(), running.view.clone()))
+                    .map(|running| running.view.surface().clone())
             });
-            if let Some((window, view)) = shown {
-                if window.isMiniaturized() {
-                    window.deminiaturize(None);
-                }
-                window.makeKeyAndOrderFront(None);
-                // Hidden since launch: it opens in its mode.
-                crate::window::main_shown(view.surface());
+            if let Some(surface) = surface {
+                surface.event(
+                    nsh_core::ROOT_ID,
+                    nsh_core::EventKind::Window,
+                    nsh_core::EventPayload::Window(Box::new(
+                        nsh_core::desktop::WindowEvent::Reopen,
+                    )),
+                );
             }
         }
 
         // An address continued from another device (Handoff,
-        // `AppOptions::handoff`): a link like the others.
+        // `AppOptions::handoff`), or a Universal Link: a link like the
+        // others, which the core checks.
         #[unsafe(method(application:continueUserActivity:restorationHandler:))]
         fn continue_user_activity(
             &self,
@@ -865,7 +911,9 @@ define_class!(
             activity: &objc2_foundation::NSUserActivity,
             _restoration: &block2::DynBlock<dyn Fn(std::ptr::NonNull<AnyObject>)>,
         ) -> bool {
-            match nsh_platform_apple::handoff::continued_url(activity) {
+            match nsh_platform_apple::handoff::continued_url(activity)
+                .or_else(|| nsh_platform_apple::handoff::web_link(activity))
+            {
                 Some(url) => {
                     url_scheme(url);
                     true
@@ -903,13 +951,16 @@ define_class!(
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
-            if let Some((window, surface)) = running {
-                if window.isMiniaturized() {
-                    window.deminiaturize(None);
-                }
-                window.makeKeyAndOrderFront(None);
-                // One hidden at launch shows in the mode it opens in.
-                crate::window::main_shown(&surface);
+            if let Some((_window, surface)) = running {
+                // The app opens or focuses the window it wants: there is no
+                // privileged main window to show.
+                surface.event(
+                    nsh_core::ROOT_ID,
+                    nsh_core::EventKind::Window,
+                    nsh_core::EventPayload::Window(Box::new(
+                        nsh_core::desktop::WindowEvent::Reopen,
+                    )),
+                );
             }
             false
         }
@@ -954,6 +1005,28 @@ define_class!(
             true
         }
 
+        // No notification says so: only the delegate hears that a full
+        // screen transition failed (`crate::window_state`).
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn did_fail_to_enter_full_screen(&self, window: &NSWindow) {
+            if let Some(surface) = running_surface(window) {
+                crate::window_state::failed_to_enter_full_screen(
+                    &surface,
+                    crate::window_state::Target::Main,
+                );
+            }
+        }
+
+        #[unsafe(method(windowDidFailToExitFullScreen:))]
+        fn did_fail_to_exit_full_screen(&self, window: &NSWindow) {
+            if let Some(surface) = running_surface(window) {
+                crate::window_state::failed_to_leave_full_screen(
+                    &surface,
+                    crate::window_state::Target::Main,
+                );
+            }
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             stop_running();
@@ -967,6 +1040,17 @@ define_class!(
         }
     }
 );
+
+/// The surface of the standalone app's main window, when it is `window`.
+fn running_surface(window: &NSWindow) -> Option<Rc<Surface>> {
+    RUNNING.with(|running| {
+        running
+            .borrow()
+            .as_ref()
+            .filter(|running| &*running.window == window)
+            .map(|running| running.view.surface().clone())
+    })
+}
 
 /// Closes the standalone app's main window (surface `key`'s) without
 /// asking the app again: hidden with [`AppOptions::keep_alive_on_close`],
@@ -1263,7 +1347,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(activation_policy(&options));
+    let policy = activation_policy(&options);
+    app.setActivationPolicy(policy);
+    crate::window::set_activation_policy(policy);
     if let Some(icon) = &options.icon {
         set_app_icon(&app, icon);
     }
@@ -1274,6 +1360,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
 
     // nsh.json `window`: known before the window is made, so its first
     // frame has it.
+    let dev_host = source.is_dev_server();
     #[cfg(feature = "dev")]
     let dev_server = match &source {
         AppSource::DevServer(url) => Some(url.clone()),
@@ -1366,13 +1453,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     #[cfg(feature = "dev")]
     let pending = pending.or(dev_server.map(AppSource::DevServer));
     PENDING.with(|p| *p.borrow_mut() = pending);
-    // nsh.json `window.defaultVisible: false`: the window is made and the
-    // app runs in it, unseen, until it shows it (a tray app).
+    // The host never shows: the app opens the windows it declares.
     let shown = !held && launch.visible_at_launch();
     if shown {
         show_launched(&window, view.surface(), options.background);
-    } else if !held {
-        log::info!("the main window starts hidden (nsh.json window.defaultVisible: false)");
     }
     let view_surface = view.surface().clone();
     RUNNING.with(|r| {
@@ -1404,7 +1488,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -1461,7 +1545,7 @@ mod tests {
     use objc2_app_kit::NSApplicationActivationPolicy;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    use super::{ActivationPolicy, AppOptions, activation_policy, secondary};
+    use super::{ActivationPolicy, AppOptions, AppSource, Bundle, activation_policy, secondary};
 
     /// The app's policy, unless it runs in the background, which never
     /// activates it.
@@ -1503,5 +1587,12 @@ mod tests {
         assert_eq!(secondary(&[primary, built_in]), Some(1));
         assert_eq!(secondary(&[primary, primary, built_in]), Some(2));
         assert_eq!(secondary(&[primary, primary]), None);
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }

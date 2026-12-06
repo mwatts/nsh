@@ -75,6 +75,10 @@ pub struct NativeUse {
     /// `globalThis`, `self`, `window` or `global`, or destructures one of
     /// them with a computed key or a rest element.
     pub global_crypto: bool,
+    /// It may use the global `WebSocket`: it spells the name, or reaches
+    /// the globals by a computed key, the same way as `global_crypto`.
+    /// The global needs the `websocket` module's native side.
+    pub global_websocket: bool,
     /// It loads a module whose specifier is computed (`import(name)`),
     /// which may be any native module, whole.
     pub computed_import: bool,
@@ -93,6 +97,11 @@ pub struct NativeUse {
     /// `<WebView>` passes to `nsh:rt`'s `element`, in a string or a
     /// template. Linux's runner leaves WebKitGTK out without one (#2377).
     pub web_view: bool,
+    /// It may make a video view: it spells `video`, the tag the compiled
+    /// `<Video>` passes to `nsh:rt`'s `element`, in a string or a template.
+    /// Windows' runner leaves Media Foundation out when the app makes
+    /// none and imports neither `Sound` nor `AudioPlayer`.
+    pub video: bool,
 }
 
 impl NativeUse {
@@ -101,20 +110,53 @@ impl NativeUse {
     pub fn add(&mut self, code: &str, is_native: impl Fn(&str) -> bool) {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+        self.add_program(&parsed.program, &is_native);
+    }
+
+    /// Like [`Self::add`], while also validating JS and regular-expression
+    /// syntax of emitted entry and lazy chunks so builds that skip QuickJS
+    /// bytecode compilation (such as web packages) still reject unparseable
+    /// output.
+    #[cfg(feature = "bundle")]
+    pub(crate) fn add_checked(
+        &mut self,
+        name: &str,
+        code: &str,
+        is_native: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, code, SourceType::mjs())
+            .with_options(oxc::parser::ParseOptions {
+                parse_regular_expression: true,
+                ..oxc::parser::ParseOptions::default()
+            })
+            .parse();
+        if let Some(err) = parsed.diagnostics.into_iter().next() {
+            return Err(format!("{name}: {err}"));
+        }
+        self.add_program(&parsed.program, &is_native);
+        Ok(())
+    }
+
+    fn add_program(
+        &mut self,
+        program: &oxc::ast::ast::Program<'_>,
+        is_native: &impl Fn(&str) -> bool,
+    ) {
         // Fills in the ids of the bindings and references namespaces are
         // told apart by.
         let scoping = SemanticBuilder::new()
-            .build(&parsed.program)
+            .build(program)
             .semantic
             .into_scoping();
         let mut finder = Finder {
-            namespaces: Namespace::of(&parsed.program, &is_native),
+            namespaces: Namespace::of(program, is_native),
             uses: self,
-            is_native: &is_native,
+            is_native,
             scoping: &scoping,
             eval: false,
         };
-        finder.visit_program(&parsed.program);
+        finder.visit_program(program);
         let Finder {
             namespaces,
             eval,
@@ -145,9 +187,12 @@ impl NativeUse {
             }
         }
         self.global_crypto |= other.global_crypto;
+        self.global_websocket |= other.global_websocket;
         self.computed_import |= other.computed_import;
         self.shader |= other.shader;
         self.scrollbar_theme |= other.scrollbar_theme;
+        self.web_view |= other.web_view;
+        self.video |= other.video;
     }
 
     fn import(&mut self, specifier: &str) -> &mut Imported {
@@ -253,6 +298,9 @@ impl<F> Finder<'_, F> {
         if value == "webview" {
             self.uses.web_view = true;
         }
+        if value == "video" {
+            self.uses.video = true;
+        }
     }
 
     /// A name spelled in the code: one of `crypto`'s globals may be reached
@@ -260,6 +308,9 @@ impl<F> Finder<'_, F> {
     fn spelled(&mut self, name: &str) {
         if nsh_core::js::CRYPTO_GLOBALS.contains(&name) {
             self.uses.global_crypto = true;
+        }
+        if name == "WebSocket" {
+            self.uses.global_websocket = true;
         }
     }
 
@@ -496,6 +547,7 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
         // A string's name is judged where it is spelled.
         if is_global_object(&it.object) && !matches!(it.expression, Expression::StringLiteral(_)) {
             self.uses.global_crypto = true;
+            self.uses.global_websocket = true;
         }
         // A namespace's member by a name the code spells; by a computed
         // one, the walk visits the namespace itself (whole).
@@ -519,6 +571,7 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
                     .any(|property| property.computed && !is_literal_key(&property.key)))
         {
             self.uses.global_crypto = true;
+            self.uses.global_websocket = true;
         }
         walk::walk_variable_declarator(self, it);
     }
@@ -536,6 +589,7 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
                 }))
         {
             self.uses.global_crypto = true;
+            self.uses.global_websocket = true;
         }
         walk::walk_assignment_expression(self, it);
     }
@@ -834,6 +888,18 @@ mod tests {
             uses(r#"import "nsh/base";"#).imports.get("nsh/base"),
             Some(&names(&[]))
         );
+    }
+
+    #[test]
+    fn a_video_tag_counts_as_a_video() {
+        assert!(uses("_$element(\"video\", {});").video);
+        assert!(uses("u(`video`);").video);
+        assert!(!uses("const video = view;").video);
+        assert!(!uses("_$element(\"view\", { class: \"aspect-video\" });").video);
+        let mut merged = uses("_$element(\"view\");");
+        merged.merge(&uses("_$element(\"video\");"));
+        merged.merge(&uses("_$element(\"webview\");"));
+        assert!(merged.video && merged.web_view);
     }
 
     #[test]

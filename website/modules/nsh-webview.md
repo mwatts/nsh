@@ -28,6 +28,7 @@ interface WebViewProps extends Omit<ViewProps, "children" | "ios" | "android" | 
 
 ```tsx
 import { mount, signal, Text, View, WebView, type WebViewNavigation, type WebViewRef } from "nsh";
+import { Window } from "nsh/desktop";
 
 function Browser() {
   const nav = signal<WebViewNavigation | null>(null);
@@ -44,7 +45,11 @@ function Browser() {
   );
 }
 
-mount(Browser);
+mount(() => (
+  <Window id="main">
+    <Browser />
+  </Window>
+));
 ```
 
 ## Props
@@ -56,12 +61,14 @@ mount(Browser);
 | `src` | `string` | | The URL of the page to show. |
 | `html` | `string` | | Inline HTML, shown instead of `src`. |
 | `baseUrl` | `string` | | What `html`'s relative links resolve against. It needs the same grant as a page there (`webview.hosts`); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
+| `allowOrigin` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. |
 | `userAgent` | `string` | platform's | The user agent string. |
-| `scrollable` | `boolean` | `true` | The user can scroll the page. |
+| `scrollable` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. |
 | `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
 | `incognito` | `boolean` | `false` | The pages' website data (cookies, storage, the cache) lives only as long as the web view, apart from the app's; on Android the web view loads without the HTTP cache and saves no form data ([website data](../docs/web-view-and-video.md#website-data)). Read when the web view is made. |
+| `zoomable` | `boolean` | `false` | The person can pinch to zoom the page, also past its viewport's scale limits: built-in zoom without on-screen buttons on Android, the viewport's limits ignored on iOS, magnification on macOS. Off keeps each platform's own behavior (Android and macOS do not zoom, iOS zooms as far as the viewport allows, Windows zooms). Read when the web view is made. |
 | `ios` | `{ allowsBackForwardNavigationGestures?: boolean }` | | iOS only: swipe from the edges to go back and forward. |
 | `desktop` | `{ allowsBackForwardNavigationGestures?: boolean }` | | macOS: two-finger trackpad swipes go back and forward; Windows: touchscreen swipes; Linux: touchpad swipes. |
 | `android` | `{ downloads?: { scope?: string[] } }` | | Android HTTP(S) GET request scope for download decisions; see [download destinations](../elements/web-view.md#download-destinations-in-rust). |
@@ -166,7 +173,7 @@ Security Policy applies to the script. `injectJavaScript(script)` runs a script
 without waiting for it.
 
 `WebView.evaluateAvailable()` resolves whether this platform evaluates scripts
-in web views: iOS, Android and macOS do. A failure rejects with an `Error`
+in web views: iOS, Android, macOS, Windows (WebView2) and Linux (WebKitGTK) do. A failure rejects with an `Error`
 carrying one of these codes; wrong arguments reject with a `TypeError` or
 `RangeError`.
 

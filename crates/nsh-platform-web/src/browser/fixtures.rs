@@ -58,6 +58,22 @@ pub(super) fn registry() -> nsh_core::element::Registry {
     registry
 }
 
+/// `JsHost::new_signal` on the running app's host, as a `Signal` or `Memo`
+/// a Rust function returns gets it: `[accessor, writer]` for the number 1.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_new_signal() -> u32 {
+    use nsh_core::element::JsHost;
+
+    use super::{bindings, values::Value};
+    let host = super::REACTIVE.with(|slot| slot.borrow().as_ref().unwrap().bindings.clone());
+    let (read, write) = host
+        .new_signal(bindings::raw(Value::number(1.0).into_raw()))
+        .unwrap();
+    Value::array([Value(read.0[0] as u32), Value(write.0[0] as u32)])
+        .unwrap()
+        .into_raw()
+}
+
 /// Exercise the Rust-to-browser event conversion with the actual value bridge.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_browser_test_mouse_events() -> u32 {
@@ -148,6 +164,9 @@ pub(crate) extern "C" fn nsh_browser_test_touch_events() -> u32 {
                         pressure,
                         tilt_x,
                         tilt_y,
+                        coalesced: Vec::new(),
+                        eraser: false,
+                        barrel: false,
                     }],
                     activated: None,
                     modifiers: Modifiers::default(),
@@ -156,6 +175,23 @@ pub(crate) extern "C" fn nsh_browser_test_touch_events() -> u32 {
             .unwrap()
         });
     Value::array(events).unwrap().into_raw()
+}
+
+/// A key's payload carries the native JS host's fields, `timestamp`
+/// included.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_key_event() -> u32 {
+    use nsh_core::{EventPayload, KeyEvent};
+
+    use super::{bindings::Bindings, events};
+    let host = Bindings::new();
+    let mut event = KeyEvent::default();
+    event.key = "Enter".into();
+    event.code = "Enter".into();
+    event.timestamp = 1234.5;
+    events::payload(&host, &EventPayload::Key(event))
+        .unwrap()
+        .into_raw()
 }
 
 /// A video's `onLoad` keeps the `{ duration, size }` of the native JS host.

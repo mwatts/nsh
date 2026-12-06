@@ -4,12 +4,15 @@
 // generated from the Rust code into `.nsh/types/rust-exports/native.d.ts`.
 // On the desktops the crate also registers a native component, `Meter`.
 import { type JSX, mount, nativeComponent, Scroll, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
 import { Button as BaseButton } from "nsh/base";
 import { Account, Gauge, Ledger } from "rust-exports/native";
 
 // Each object owns an instance kept in Rust.
 const savings = new Account("Savings", 120);
 const checking = Account.parse("Checking: 40");
+// State Rust owns, read through an accessor: `copies()` is tracked like a signal, and only Rust writes it.
+const copies = await Ledger.copies();
 
 /**
  * The crate's native meter (`native/src/meter.rs`, `#[native_components]`): a bar filled to `value`, a
@@ -89,6 +92,7 @@ function App() {
       <Scroll contentStyle={{ padding: 16, gap: 16 }}>
         <Card title="Ledger · a module">
           <Line>{`Formatted at once: ${Ledger.format(1234.5)}`}</Line>
+          <Line>{`Copies so far: ${copies().count}`}</Line>
           <Line muted>{copied()}</Line>
           <Line muted>{rate() ? `Rate: ${rate() * 100}%` : "Rate not fetched"}</Line>
           <View style={{ flexDirection: "row", gap: 8 }}>
@@ -166,4 +170,4 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main">{App}</Window>);

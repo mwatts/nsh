@@ -16,17 +16,25 @@
 //! The rule, per box:
 //!
 //! - **left out** ([`LeftOut`]): what a terminal cannot show at an icon's
-//!   size (icon-sized images, videos, web views, shaders and canvases,
-//!   [`ICON`]) is laid out as `display: none`, taking no Cells and no
-//!   spacing; larger ones keep their box, blank (a canvas drawn in
-//!   braille), so what is around them stays apart; and so are a view with nothing in it smaller than a row
+//!   size (icon-sized videos, web views, shaders and canvases, [`ICON`])
+//!   is laid out as `display: none`, taking no Cells and no spacing;
+//!   larger ones keep their box, blank (a canvas drawn in braille), so
+//!   what is around them stays apart; an image keeps its box, as the
+//!   terminal draws pictures (an avatar's portrait), unless it is a
+//!   glyph-sized icon ([`PICTURE_ICON`]), which half blocks show only as
+//!   a blot of color;
+//!   and so are a view with nothing in it smaller than a row
 //!   both ways (a status dot, a swatch: a hued dot pinned on a box or
 //!   leading a text in a row is one Cell, [`pin`]) and a view whose content is all
 //!   left out (an icon's tile), which would be blank Cells, unless it is
 //!   larger than an icon with a fill the user handles, an animated fill
 //!   or a ring's outline; a control
 //!   whose content is all left out (an icon button) is its accessibility
-//!   label in one row, left out without one;
+//!   label in one row (a popup trigger's name and arrow, `More ▾`, or the
+//!   arrow alone flush against words that name it, [`arrow_only`]), left
+//!   out without one; the platform draws a label
+//!   on that control only (`ViewStyle::shows_label`), never on a control
+//!   whose content is nothing (an empty press target pinned over a card);
 //! - **block**: a border is one Cell on each side that has one, only on a
 //!   card: a container (a box holding views with content that are not
 //!   only texts: spacers and bars do not count) padded 12pt or more above
@@ -38,7 +46,8 @@
 //!   more) never have one. A filled container ([`Surface`]: a fill above
 //!   3% alpha unlike the nearest opaque fill around it, or the page) is a
 //!   surface instead, at every color depth (the layout is the same whether
-//!   the terminal shows the fill as a band or not): a face is a line or a fill, never both, so it has no
+//!   the terminal shows the fill as a band or not), by the fill it rests
+//!   with (a hover's or a press's fill moves nothing, `resting_fill`): a face is a line or a fill, never both, so it has no
 //!   border; a row of padding above and below from 12pt, two columns each
 //!   side from 12pt and one from 4pt; a popup's panel (an anchored
 //!   overlay's first face, [`popup_panel`]) a column each side from 4pt
@@ -48,7 +57,7 @@
 //!   card), so its text starts where the frame's other content does. Horizontal padding and margins are one
 //!   Cell from 8pt, two from 24pt (at most one on a control or a box of
 //!   text), one from 4pt against a parent's border with no padding of the
-//!   parent's there ([`framing`]: a tree's list in its box); vertical padding a row from 24pt (none on a control or a box
+//!   parent's there ([`framing`]: a tree's list in its box); vertical padding a row from 12pt (none on a control or a box
 //!   of text);
 //! - **split** along `flexDirection` (reversed for the `-reverse` ones):
 //!   `flexGrow` is ratatui's `Fill(grow)`, every other child its content's
@@ -56,8 +65,14 @@
 //!   `Length`, its minimum and maximum `Min` and `Max`; a `flexBasis` is
 //!   a `Length` along the main axis either way. An explicit height
 //!   counts only on boxes without content (charts, spacers), on scroll
-//!   views (as a maximum) and on a clip of no height (a closed reveal);
-//!   a box with content is its content's height.
+//!   views (as a maximum), on a box holding a scroll view that grows into
+//!   what is left (a picker's grid under its search field) and on a clip
+//!   of no height (a closed reveal);
+//!   a box with content is its content's height, up to its maximum,
+//!   which holds on every box (a text field past it scrolls its text, a
+//!   text is clipped). A box without content
+//!   or an image with one side and an `aspectRatio` takes the other side
+//!   from it in points (a photo filling its tile's width).
 //!   When the children of a row do not fit, the gaps give first (down to
 //!   a column), then icon controls shown as labels (down to three
 //!   columns, then out), then those with `flexShrink` down to their
@@ -70,8 +85,8 @@
 //! - **spacing**: a gap between children is one column from above 0, two
 //!   from 24pt, in a row, margins added; in a column the gap and the
 //!   margins between two children collapse into one blank row when any is
-//!   16pt or more, and into none inside a bordered box (a card), whose
-//!   border already sets its content apart;
+//!   16pt or more, 12pt inside a bordered box (a card), so a card's
+//!   rows do not run line against line;
 //! - **flex**: `justifyContent` is ratatui's `Flex` (start, center, end,
 //!   space between, around, evenly) over the space left; across,
 //!   `alignItems` / `alignSelf` stretch (the default) or place the child at
@@ -88,7 +103,8 @@
 //!   are placed;
 //! - **scroll views** lay their content out unbounded along their axis;
 //! - **dividers** the user drags ([`Splitter`]: a `col-resize` or
-//!   `row-resize` cursor) are one Cell across their axis, never left out;
+//!   `row-resize` cursor) are one Cell across their axis, never left out,
+//!   and never shown as their accessibility label;
 //! - **screens and modals** fill what the core sizes them to, their
 //!   header's padding taken as given (the nearest row); a **native
 //!   component** takes its explicit size, where the platform draws a
@@ -217,8 +233,18 @@ pub(crate) struct Role {
     /// A control: a control's accessibility role, presses, a text input.
     pub(crate) control: bool,
     /// A control's accessibility label, in columns (0 without one): an
-    /// icon button shows it in place of its icon.
+    /// icon button shows it in place of its icon. A popup trigger's is its
+    /// name and its arrow (`Merge options ▾`), or the arrow alone without
+    /// a name.
     pub(crate) label: u16,
+    /// The label's first word, in columns (the whole label when it is
+    /// one word): a label short of room keeps this before it is cut. A
+    /// popup trigger's keeps its arrow after it.
+    pub(crate) word: u16,
+    /// A popup trigger (its `expanded` set, `hasPopup`): shown as its
+    /// label, it is its arrow alone where words it is flush against say
+    /// what it opens ([`arrow_only`]).
+    pub(crate) popup: bool,
     /// A text or a text input: a box holding only such is a box of text.
     pub(crate) text: bool,
     /// A scroll view or a list: its content is laid out unbounded along
@@ -280,6 +306,19 @@ pub(crate) struct Role {
     pub(crate) indicator: Indicator,
 }
 
+/// How a control laid out as its label ([`Kind::labelled`]) shows it
+/// ([`Tree::set_labelled`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Labelled {
+    /// It is not laid out as its label.
+    #[default]
+    No,
+    /// Its label (a popup trigger's name and arrow).
+    Label,
+    /// A popup trigger's arrow alone ([`arrow_only`]).
+    Arrow,
+}
+
 /// A scroll view's indicator ([`Role::indicator`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) enum Indicator {
@@ -299,17 +338,26 @@ pub(crate) enum LeftOut {
     /// It is shown.
     #[default]
     No,
-    /// An image, a video, a web view, a shader or a canvas: left out when
+    /// An image: shown as media that keeps its box (the terminal draws the
+    /// picture in it), unless it is a glyph-sized icon ([`PICTURE_ICON`]):
+    /// two columns by one row of half blocks show no glyph, only a blot of
+    /// color in front of a label, so it is left out.
+    Picture,
+    /// A video, a web view, a shader or a canvas: left out when
     /// it is icon-sized ([`ICON`]); larger, it keeps its box (a canvas
     /// drawn in braille, the others blank), so the labels around it do not
     /// close up over the place it takes.
     IfIcon,
 }
 
-/// The largest explicit width and height of an image, a video, a web view,
-/// a shader or a canvas a terminal takes for an icon and leaves out, in
-/// points.
+/// The largest explicit width and height of a video, a web view, a shader
+/// or a canvas a terminal takes for an icon and leaves out, in points.
 const ICON: f32 = 48.0;
+
+/// The largest explicit width and height of an image a terminal takes for
+/// an icon and leaves out, in points: at most about two columns by one row
+/// (a 16pt or 20pt glyph), smaller than an avatar's portrait.
+const PICTURE_ICON: f32 = 20.0;
 
 /// A tolerance for `f32` sums that stand for whole Cells or an exact half.
 const EPSILON: f32 = 1.0e-4;
@@ -318,11 +366,15 @@ const EPSILON: f32 = 1.0e-4;
 pub(crate) fn left_out(style: &Style, left_out: LeftOut) -> bool {
     match left_out {
         LeftOut::No => false,
-        LeftOut::IfIcon => {
-            let icon = |d: Dimension| length(d.into_raw()).is_some_and(|v| v <= ICON);
-            icon(style.size.width) && icon(style.size.height)
-        }
+        LeftOut::Picture => icon_sized(style, PICTURE_ICON),
+        LeftOut::IfIcon => icon_sized(style, ICON),
     }
+}
+
+/// Whether `style` has an explicit width and height of at most `max` points.
+fn icon_sized(style: &Style, max: f32) -> bool {
+    let icon = |d: Dimension| length(d.into_raw()).is_some_and(|v| v <= max);
+    icon(style.size.width) && icon(style.size.height)
 }
 
 /// The tree [`compute`] lays out: the core's layout tree, its children
@@ -352,6 +404,10 @@ pub(crate) trait Tree {
     fn insets(&self, node: NodeId) -> Insets;
     /// Records [`Tree::insets`].
     fn set_insets(&mut self, node: NodeId, insets: Insets);
+    /// Records whether its last full layout laid it out as its label
+    /// ([`Kind::labelled`]), and how: the painter draws that label there,
+    /// and only there.
+    fn set_labelled(&mut self, node: NodeId, labelled: Labelled);
     /// The background behind `node`: the nearest opaque fill of a box
     /// around it ([`Role::fill`]), `None` for the page's.
     fn backdrop(&self, node: NodeId) -> Option<Color>;
@@ -397,16 +453,17 @@ fn space_x(points: f32) -> i32 {
     }
 }
 
-/// Vertical padding of `points`: a row from 24pt.
+/// Vertical padding of `points`: a row from 12pt.
 fn space_y(points: f32) -> i32 {
-    i32::from(points >= 24.0 - EPSILON)
+    i32::from(points >= 12.0 - EPSILON)
 }
 
 /// Vertical spacing between siblings (a gap, a margin) of `points`: a
-/// row from 16pt, none inside a bordered box (`framed`), where the border
-/// already sets the content apart.
+/// row from 16pt, and from 12pt inside a bordered box (`framed`), where a
+/// card's content would otherwise run line against line.
 fn space_between(points: f32, framed: bool) -> i32 {
-    i32::from(!framed && points >= 16.0 - EPSILON)
+    let from = if framed { 12.0 } else { 16.0 };
+    i32::from(points >= from - EPSILON)
 }
 
 /// A gap of `points` between children in a row: a column from above 0,
@@ -571,6 +628,59 @@ fn icon_control(tree: &impl Tree, node: NodeId) -> bool {
     tree.role(node).control && count > 0 && (0..count).all(|i| blank(tree, tree.child(node, i)))
 }
 
+/// Whether popup trigger `node`, shown as its label, shows its arrow
+/// alone: in a row of no gap, through the wrappers holding only it (a
+/// menu's trigger in its view), the box next to it on either side (past
+/// bare dividers) holds words. A split button's main action says what its
+/// other half opens; anywhere else (alone, among a toolbar's icons, apart
+/// from the words in its row) only the trigger's name says so.
+fn arrow_only(tree: &impl Tree, node: NodeId) -> bool {
+    if !tree.role(node).popup {
+        return false;
+    }
+    let in_flow = |n: NodeId| !hidden(tree, n) && !tree.style(n).position.is_out_of_flow();
+    let mut at = node;
+    while let Some(parent) = tree.parent(at) {
+        if tree.role(parent).root {
+            return false;
+        }
+        let flow: Vec<NodeId> = (0..tree.child_count(parent))
+            .map(|i| tree.child(parent, i))
+            .filter(|&c| in_flow(c))
+            .collect();
+        if flow.len() == 1 {
+            at = parent;
+            continue;
+        }
+        let s = tree.style(parent);
+        let row = matches!(
+            s.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        ) && s.display != Display::Block;
+        if !row || length(s.gap.width.into_raw()) != Some(0.0) {
+            return false;
+        }
+        let Some(i) = flow.iter().position(|&c| c == at) else {
+            return false;
+        };
+        let words = |c: Option<&NodeId>| c.is_some_and(|&c| holds_words(tree, c));
+        return words(flow[..i].iter().rev().find(|&&c| !bare(tree, c)))
+            || words(flow[i + 1..].iter().find(|&&c| !bare(tree, c)));
+    }
+    false
+}
+
+/// The columns of `node`'s label and of its first word ([`Role::label`],
+/// [`Role::word`]): a popup trigger's arrow alone ([`arrow_only`]) is one.
+fn label_cols(tree: &impl Tree, node: NodeId) -> (u16, u16) {
+    let role = tree.role(node);
+    if arrow_only(tree, node) {
+        (1, 1)
+    } else {
+        (role.label, role.word)
+    }
+}
+
 /// Whether nothing of `node` would show: it is out of the layout, or a
 /// view that is no control whose content is all blank (an icon's layer,
 /// one that grows to center it too, as a menu trigger's chevron).
@@ -617,6 +727,23 @@ fn unlabelled_icon(tree: &impl Tree, node: NodeId) -> bool {
 /// A view with nothing in it (no children, nothing measured, no canvas).
 fn bare(tree: &impl Tree, node: NodeId) -> bool {
     tree.child_count(node) == 0 && !tree.measures(node) && tree.role(node).left_out == LeftOut::No
+}
+
+/// A view whose content is all absolute layers (an avatar holding its
+/// picture): it has no rows of its own, so it fills what it is in.
+fn overlaid(tree: &impl Tree, node: NodeId) -> bool {
+    let mut shown = false;
+    for i in 0..tree.child_count(node) {
+        let child = tree.child(node, i);
+        if hidden(tree, child) {
+            continue;
+        }
+        if !tree.style(child).position.is_out_of_flow() {
+            return false;
+        }
+        shown = true;
+    }
+    shown
 }
 
 /// A view with children, all of them out of the layout (an icon's layer).
@@ -759,9 +886,15 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
     let mut visible = false;
     let mut in_flow = false;
     let mut boxes = false;
-    // Every box in flow is one that keeps its box blank or draws itself
-    // and states no height (an image filling a card): it gives no rows.
+    // Every box in flow is one that keeps its box blank or draws itself,
+    // or holds only absolute layers (an avatar's picture once its initials
+    // went), and states no height or aspect ratio (an image filling a
+    // card): it gives no rows.
     let mut fillers = true;
+    // A scroll view in flow that grows into what is left and states no
+    // height (an emoji picker's grid under its search field): it has no
+    // rows of its content, so the box's explicit height is what it fills.
+    let mut growing_scroll = false;
     for i in 0..count {
         let child = tree.child(node, i);
         if hidden(tree, child) {
@@ -770,15 +903,21 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
         visible = true;
         if !tree.style(child).position.is_out_of_flow() {
             in_flow = true;
-            fillers &= tree.role(child).sized
+            growing_scroll |= tree.role(child).scroll
+                && tree.style(child).flex_grow > 0.0
                 && length(tree.style(child).size.height.into_raw()).is_none();
+            fillers &= (tree.role(child).sized || overlaid(tree, child))
+                && length(tree.style(child).size.height.into_raw()).is_none()
+                && tree.style(child).aspect_ratio.is_none();
         }
         // Texts, bare views (spacers, bars) and views whose content is all
         // left out (an icon's circle) make no box of it.
         boxes |= !tree.role(child).text && !bare(tree, child) && !hollow(tree, child);
     }
     let measures = count == 0 && tree.measures(node);
-    let labelled = role.label > 0 && icon_control(tree, node);
+    // A divider the user drags is its one Cell across, whatever it is
+    // named: its label would not fit in it.
+    let labelled = role.label > 0 && role.splitter == Splitter::No && icon_control(tree, node);
     let empty = !visible && !measures && !labelled;
     // An absolutely placed line of no width with a height (a chart's
     // anchor down the room around a tick): its height is the room its
@@ -802,12 +941,14 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
         // cells, a row of them) has no rows of content to size it: its
         // explicit height is what its children are placed in.
         // So does one whose content in flow only fills it (a photo's card
-        // around its image): what it holds is as tall as it is.
+        // around its image): what it holds is as tall as it is; and one
+        // holding a scroll view that grows into what is left.
         honors_height: empty
             || anchor
             || shut
             || (visible && !in_flow)
             || (in_flow && fillers)
+            || growing_scroll
             || role.scroll
             || role.root
             || role.fills
@@ -881,7 +1022,21 @@ fn own_insets(
         // 12pt, one from 4pt; a popup's panel (an anchored overlay's first
         // face) a column each side from 4pt and no rows, its band all the
         // frame it needs.
-        let border = Sides::default();
+        // A filled box framed on every side around a text field (a
+        // composer: its field, its send button) keeps its line: without
+        // it the field is a lone underlined line and its buttons float
+        // beside it, nothing showing they are one input.
+        let border = if kind.container && framed_field(tree, node) {
+            let has = |v: LengthPercentage| i32::from(lp(v, parent_width) > 0.0);
+            Sides {
+                l: has(s.border.left),
+                r: has(s.border.right),
+                t: has(s.border.top),
+                b: has(s.border.bottom),
+            }
+        } else {
+            Sides::default()
+        };
         let popup = popup_panel(tree, node);
         let px = |v: LengthPercentage| {
             let p = lp(v, parent_width);
@@ -1101,18 +1256,22 @@ fn reach(
     }
     // What it keeps of the panel's padding: none when what it holds are
     // bands or controls of their own, which reach the line in turn, or rows
-    // of a list, which keep it themselves.
-    let of_bands = rows || {
-        let count = tree.child_count(node);
-        count > 0
-            && (0..count).all(|i| {
-                let c = tree.child(node, i);
-                let r = tree.role(c);
-                r.control
-                    || (kind(tree, c).container
-                        && surface(r, tree.backdrop(c).unwrap_or(grid.page)).is_some())
-            })
-    };
+    // of a list, which keep it themselves. A scroll view keeps it around
+    // its controls (a menu's items): the walk up from them stops at it, so
+    // they reach across its padding instead, as they do under a group's
+    // title.
+    let of_bands = rows
+        || (!role.scroll && {
+            let count = tree.child_count(node);
+            count > 0
+                && (0..count).all(|i| {
+                    let c = tree.child(node, i);
+                    let r = tree.role(c);
+                    r.control
+                        || (kind(tree, c).container
+                            && surface(r, tree.backdrop(c).unwrap_or(grid.page)).is_some())
+                })
+        });
     let keeps = |p: i32| if of_bands { 0 } else { p };
     // Picks one side's pair out of a box's (horizontal, vertical) insets.
     type Pick = fn(((i32, i32), (i32, i32))) -> (i32, i32);
@@ -1294,6 +1453,27 @@ fn ring(tree: &impl Tree, node: NodeId, kind: Kind, parent_width: Option<f32>) -
 /// Below this many columns a box of an explicit width is small
 /// ([`compute`]): it takes its content's words when they are wider.
 const SMALL_BOX: i32 = 6;
+
+/// How deep [`framed_field`] looks for a text field.
+const FIELD_DEPTH: usize = 4;
+
+/// Whether `node` is framed on every side and holds a text field within
+/// [`FIELD_DEPTH`] levels (a composer around its field), and is not a
+/// field itself.
+fn framed_field(tree: &impl Tree, node: NodeId) -> bool {
+    fn holds(tree: &impl Tree, node: NodeId, depth: usize) -> bool {
+        (0..tree.child_count(node)).any(|i| {
+            let child = tree.child(node, i);
+            tree.role(child).input || (depth > 1 && holds(tree, child, depth - 1))
+        })
+    }
+    let b = tree.style(node).border;
+    !tree.role(node).input
+        && [b.left, b.right, b.top, b.bottom]
+            .iter()
+            .all(|&v| length(v.into_raw()).is_some_and(|v| v > 0.0))
+        && holds(tree, node, FIELD_DEPTH)
+}
 
 /// A corner radius that rounds any box fully (`rounded-full` is 9999).
 const FULLY_ROUND: f32 = 1000.0;
@@ -1645,9 +1825,36 @@ pub(crate) fn compute(
     } else {
         eh.map(|h| clamp(h, min_h, max_h))
     });
+    // An empty box or a picture of one side and an aspect ratio (a photo
+    // filling its tile's width, measured by its natural size once loaded)
+    // has the other side from it, in points: a Cell is twice as tall as it
+    // is wide, so its rows are not its columns.
+    let mut fixed_w = fixed_w;
+    if (k.empty || (k.measures && role.left_out == LeftOut::Picture))
+        && let Some(ratio) = tree
+            .style(node)
+            .aspect_ratio
+            .filter(|r| r.is_finite() && *r > 0.0)
+    {
+        match (fixed_w, fixed_h) {
+            (Some(w), None) => fixed_h = Some(clamp(grid.rows(grid.x(w) / ratio), min_h, max_h)),
+            (None, Some(h)) => fixed_w = Some(clamp(grid.cols(grid.y(h) * ratio), min_w, max_w)),
+            _ => {}
+        }
+    }
     let inner = |v: Option<i32>, i: i32| v.map(|v| (v - i).max(0));
-    if inputs.run_mode == RunMode::PerformLayout && (k.measures || k.empty || k.labelled) {
-        tree.set_insets(node, Insets { border, padding });
+    if inputs.run_mode == RunMode::PerformLayout {
+        tree.set_labelled(
+            node,
+            match (k.labelled, arrow_only(tree, node)) {
+                (false, _) => Labelled::No,
+                (true, false) => Labelled::Label,
+                (true, true) => Labelled::Arrow,
+            },
+        );
+        if k.measures || k.empty || k.labelled {
+            tree.set_insets(node, Insets { border, padding });
+        }
     }
     if role.splitter != Splitter::No
         && (0..tree.child_count(node)).all(|i| hidden(tree, tree.child(node, i)))
@@ -1678,7 +1885,9 @@ pub(crate) fn compute(
     if k.labelled {
         let size = Cells {
             // Its explicit width was its icon's.
-            w: known_w.unwrap_or_else(|| clamp(i32::from(role.label) + inset.x(), None, max_w)),
+            w: known_w.unwrap_or_else(|| {
+                clamp(i32::from(label_cols(tree, node).0) + inset.x(), None, max_w)
+            }),
             h: 1 + inset.y(),
         };
         if inputs.run_mode == RunMode::PerformLayout {
@@ -1712,9 +1921,11 @@ pub(crate) fn compute(
             w: grid.up_cols(out.size.width),
             h: grid.up_rows(out.size.height),
         };
+        // Its maximum holds as on any box: a field's text past it scrolls
+        // in the field (a composer's draft), a text's is clipped.
         let size = Cells {
             w: fixed_w.unwrap_or_else(|| clamp(content.w + inset.x(), min_w, max_w)),
-            h: fixed_h.unwrap_or(content.h + inset.y()),
+            h: fixed_h.unwrap_or_else(|| clamp(content.h + inset.y(), min_h, max_h)),
         };
         return LayoutOutput::from_outer_size(grid.size(size));
     }
@@ -2030,15 +2241,24 @@ pub(crate) fn compute(
         }
     }
     tree.set_framed(outer_framed);
+    // From the padding box's origin to the children's ends, as Taffy's: a
+    // scroll container's trailing padding follows its content (CSS's
+    // scrollable overflow), which is what the core scrolls over.
+    let end = if role.scroll {
+        padding
+    } else {
+        Sides::default()
+    };
     let overflow = Rect {
         left: 0.0,
         top: 0.0,
-        // From the padding box's origin to the children's ends, as
-        // Taffy's (the core adds the trailing padding).
-        right: grid.x(padding.l + content.w),
-        bottom: grid.y(padding.t + content.h),
+        right: grid.x(padding.l + content.w + end.r),
+        bottom: grid.y(padding.t + content.h + end.b),
     };
-    LayoutOutput::from_sizes(grid.size(size), overflow)
+    LayoutOutput::from_sizes(
+        grid.size(size),
+        taffy::ScrollableOverflow::new(overflow, taffy::Point { x: false, y: false }),
+    )
 }
 
 /// How a container splits its children.
@@ -2116,6 +2336,10 @@ struct Item {
     /// anything else. They give their columns before anything else but
     /// the gaps: down to three a label (cut short), then out.
     labels: i32,
+    /// Its labels' first words and a column between them
+    /// ([`labels_short`]): its labels give down to this before they are
+    /// cut to three columns.
+    short: i32,
     /// A negative margin pulls it over its sibling (stacked avatars): in a
     /// row it keeps a column from it instead.
     overlaps: bool,
@@ -2232,8 +2456,9 @@ fn min_content_cols(
 }
 
 /// Gives `over` columns of a row back from its gaps (down to one column)
-/// and then its icon controls shown as labels (down to three columns,
-/// cut short, then out, the last first); returns what is still over.
+/// and then its icon controls shown as labels (down to their first words,
+/// the widest first, then three columns, cut short, then out, the last
+/// first); returns what is still over.
 fn give_gaps_and_labels(items: &mut [Item], before: &mut [i32], mut over: i32) -> i32 {
     while over > 0 {
         let pick = (1..before.len())
@@ -2245,6 +2470,20 @@ fn give_gaps_and_labels(items: &mut [Item], before: &mut [i32], mut over: i32) -
     }
     // Three columns a label, and a column between a group's.
     let least = |i: &Item| i.labels * 3 + (i.labels - 1).max(0);
+    // A label keeps its first word while another has more to give
+    // (`Edit` of `Edit folder`), so each still says what it does.
+    let word = |i: &Item| i.short.max(least(i));
+    while over > 0 {
+        let pick = items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.labels > 0 && i.main > word(i))
+            .max_by_key(|(_, i)| i.main - word(i))
+            .map(|(n, _)| n);
+        let Some(pick) = pick else { break };
+        items[pick].main -= 1;
+        over -= 1;
+    }
     while over > 0 {
         let pick = items
             .iter()
@@ -2330,6 +2569,27 @@ fn labels_held(tree: &impl Tree, node: NodeId) -> i32 {
         }
     }
     if n > 1 && !row { 0 } else { n }
+}
+
+/// The columns `node`'s labels ([`labels_held`]) take showing only their
+/// first words, a column between two: what they give down to first.
+fn labels_short(tree: &impl Tree, node: NodeId) -> i32 {
+    if kind(tree, node).labelled {
+        return i32::from(label_cols(tree, node).1);
+    }
+    let mut cols = 0;
+    let mut n = 0;
+    for i in 0..tree.child_count(node) {
+        let child = tree.child(node, i);
+        if hidden(tree, child) || tree.style(child).position.is_out_of_flow() {
+            continue;
+        }
+        if labels_held(tree, child) > 0 {
+            cols += labels_short(tree, child);
+            n += 1;
+        }
+    }
+    cols + (n - 1).max(0)
 }
 
 /// The longest words of `node`'s children ([`min_content_cols`]): the
@@ -2458,6 +2718,7 @@ fn arrange_flex(
                 content: !k.empty || tree.role(node).splitter != Splitter::No,
                 floor: 0,
                 labels: labels_held(tree, node),
+                short: labels_short(tree, node),
                 control: tree.role(node).control,
                 filled: surface(tree.role(node), tree.backdrop(node).unwrap_or(grid.page))
                     .is_some(),
@@ -2664,7 +2925,15 @@ fn split_line(
                     } else {
                         2
                     };
-                    let need = apart - prev.edges.1 - item.edges.0;
+                    // Two filled controls (a row of buttons) keep two
+                    // blank columns between their bands, as Bubbles'
+                    // buttons do, so they read as two and not one strip;
+                    // their padding is inside the band.
+                    let need = if apart == 2 && item.filled && prev.filled {
+                        2
+                    } else {
+                        apart - prev.edges.1 - item.edges.0
+                    };
                     base.max(i32::from(pulled))
                         .max(if words { need } else { 0 })
                 } else {
@@ -3193,7 +3462,7 @@ fn blank_edges(
     // chevron in its square) has blank columns around it.
     let wide = k.labelled
         && dim(tree.style(node).size.width, parent_w)
-            .is_some_and(|w| grid.cols(w) > i32::from(role.label) + l + r);
+            .is_some_and(|w| grid.cols(w) > i32::from(label_cols(tree, node).0) + l + r);
     // A mark's slot (a trigger's `▾`, a field's `×`: a control of no fill
     // and no words three Cells or more wide, its mark in the middle) has
     // its own blank column each side, so slots side by side touch.
@@ -3567,6 +3836,32 @@ fn arrange_grid(
     }
 }
 
+/// The terminal columns `text` takes: two for a wide (East Asian or emoji)
+/// character, one for any other.
+pub(crate) fn columns(text: &str) -> usize {
+    text.chars()
+        .map(|c| {
+            let c = c as u32;
+            let wide = matches!(c,
+                0x1100..=0x115F
+                | 0x2E80..=0x303E
+                | 0x3041..=0x33FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xA000..=0xA4CF
+                | 0xAC00..=0xD7A3
+                | 0xF900..=0xFAFF
+                | 0xFE30..=0xFE4F
+                | 0xFF00..=0xFF60
+                | 0xFFE0..=0xFFE6
+                | 0x1F300..=0x1F64F
+                | 0x1F900..=0x1F9FF
+                | 0x20000..=0x3FFFD);
+            1 + usize::from(wide)
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3582,7 +3877,9 @@ mod tests {
     #[test]
     fn spacing_is_coarse() {
         assert_eq!([4.0, 8.0, 16.0, 24.0, 32.0].map(space_x), [0, 1, 1, 2, 2]);
-        assert_eq!([8.0, 12.0, 16.0, 24.0, 48.0].map(space_y), [0, 0, 0, 1, 1]);
+        assert_eq!([8.0, 12.0, 16.0, 24.0, 48.0].map(space_y), [0, 1, 1, 1, 1]);
         assert_eq!([0.0, 4.0, 24.0].map(gap_x), [0, 1, 2]);
+        assert_eq!([8.0, 12.0, 16.0].map(|p| space_between(p, true)), [0, 1, 1]);
+        assert_eq!([12.0, 16.0].map(|p| space_between(p, false)), [0, 1]);
     }
 }

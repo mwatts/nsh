@@ -1,5 +1,5 @@
 //! Text layout for the web: line breaking runs here, widths come from the
-//! browser (`CanvasRenderingContext2D.measureText`, the `nsh.measure_text`
+//! browser (a hidden run measured in the DOM, the `nsh.measure_text`
 //! import), and the DOM draws the result run by run at the positions laid
 //! out here, so what was measured is what is drawn (the browser never
 //! wraps a run itself).
@@ -11,7 +11,7 @@
 //! UAX #14, enough for app text.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 
 pub(crate) use self::css::{css_font, font_variant_numeric};
 use self::{
-    css::{emoji_excess, figure_width, measured_by_char},
+    css::{figure_width, measured_by_char},
     hit::Stop,
 };
 use crate::ffi;
@@ -45,12 +45,6 @@ type WidthKey = (Arc<str>, Option<Arc<str>>, String);
 pub(crate) struct WebTextEngine {
     /// Width of `(font, font-variant-numeric, text)`.
     widths: RefCell<FxHashMap<WidthKey, f32>>,
-    /// How much wider the DOM draws an emoji cluster in a font than canvas
-    /// measures it.
-    emoji: RefCell<FxHashMap<(Arc<str>, String), f32>>,
-    /// Whether a width since the caches were cleared has an emoji's excess:
-    /// those are stale once the pixel ratio changes.
-    emoji_measured: Cell<bool>,
     /// Ascent and descent of a font.
     metrics: RefCell<FxHashMap<Arc<str>, (f32, f32)>>,
     /// The x height of a font (attachments in the middle of a line).
@@ -62,11 +56,9 @@ pub(crate) struct WebTextEngine {
 
 impl WebTextEngine {
     /// Forgets the measurements: a font finished loading, so what was
-    /// measured with a fallback font is stale.
+    /// measured with a fallback font is stale, or the pixel ratio changed.
     pub(crate) fn clear_caches(&self) {
         self.widths.borrow_mut().clear();
-        self.emoji.borrow_mut().clear();
-        self.emoji_measured.set(false);
         self.metrics.borrow_mut().clear();
         self.x_heights.borrow_mut().clear();
         // Their pieces' widths are stale too.
@@ -94,7 +86,7 @@ impl WebTextEngine {
         // A figure is measured by its characters and pairs, each once: a
         // live value lays the page out for no new one, and its strings, new
         // on every update, stay out of the cache.
-        if numeric.is_some() && text.chars().nth(1).is_some() && measured_by_char(text) {
+        if text.chars().nth(1).is_some() && measured_by_char(text) {
             return figure_width(text, |part| self.measured(font, numeric, part));
         }
         self.measured(font, numeric, text)
@@ -107,13 +99,8 @@ impl WebTextEngine {
             return w;
         }
         let w = match numeric {
-            // Canvas cannot measure numeric variants: tabular digits are
-            // wider than the proportional ones it measures.
             Some(numeric) => ffi::measure_numeric_text(font, numeric, text),
-            None => {
-                ffi::measure_text(font, text)
-                    + emoji_excess(text, |cluster| self.cluster_excess(font, cluster))
-            }
+            None => ffi::measure_text(font, text),
         };
         let mut widths = self.widths.borrow_mut();
         // Bounded: a long-running app measures many distinct strings.
@@ -122,31 +109,6 @@ impl WebTextEngine {
         }
         widths.insert(key, w);
         w
-    }
-
-    /// Whether a width measured since the caches were cleared has an
-    /// emoji's excess ([`emoji_excess`]).
-    pub(crate) fn emoji_measured(&self) -> bool {
-        self.emoji_measured.get()
-    }
-
-    /// How much wider the DOM draws emoji `cluster` than canvas measures
-    /// it: measured in the DOM once per font, so a line being typed is
-    /// still measured on canvas.
-    fn cluster_excess(&self, font: &Arc<str>, cluster: &str) -> f32 {
-        self.emoji_measured.set(true);
-        let key = (font.clone(), cluster.to_owned());
-        if let Some(&e) = self.emoji.borrow().get(&key) {
-            return e;
-        }
-        let e =
-            ffi::measure_numeric_text(font, "normal", cluster) - ffi::measure_text(font, cluster);
-        let mut emoji = self.emoji.borrow_mut();
-        if emoji.len() > 20_000 {
-            emoji.clear();
-        }
-        emoji.insert(key, e);
-        e
     }
 
     fn run_width(&self, run: &RunStyle, text: &str) -> f32 {
@@ -279,7 +241,8 @@ impl RunStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AtomKind {
-    /// Text; the line may break after it.
+    /// Text; the line may break after it where the characters on either
+    /// side allow ([`wrap::breaks_between`]).
     Text,
     /// Spaces (do not count at the end of a line).
     Space,
@@ -302,6 +265,8 @@ struct Atom {
     /// UTF-16 offsets in the text.
     start: u32,
     end: u32,
+    /// A character of a word wider than a line ([`wrap::Item::in_wide_word`]).
+    in_wide_word: bool,
 }
 
 /// What [`WebTextEngine::prepare`] makes.
@@ -319,6 +284,8 @@ pub(crate) struct Prepared {
     ellipsize: EllipsizeMode,
     no_wrap: bool,
     rtl: bool,
+    /// `textIndent`: how far the first line of each paragraph starts in.
+    indent: f32,
     /// The UTF-16 ranges of the text's links (`AttributedText::links`), in
     /// their order.
     links: Box<[(u32, u32)]>,
@@ -344,6 +311,11 @@ pub(crate) struct Run {
     /// What follows the run when the text is copied: the line's break (a
     /// newline, or the spaces a wrap dropped) after its last run.
     pub(crate) after: String,
+    /// The height of its line when it is not the run's own (a line height
+    /// the text sets, a taller run beside it): the DOM gives the run a line
+    /// box that tall around its baseline, so a selection highlights the
+    /// whole line, as a browser's own text does.
+    pub(crate) line_height: Option<f32>,
 }
 
 /// A box of a span background, behind the runs.
@@ -370,6 +342,62 @@ pub(crate) struct WebLayout {
     /// `lines`.
     hit: Vec<HitLine>,
     attachments: Vec<Option<(f32, f32)>>,
+    /// `numberOfLines` cut lines off (the last one shown ends in `…`
+    /// unless the text clips): the runs hold less than the text.
+    cut: bool,
+}
+
+impl WebLayout {
+    /// What `text` is named by when this layout cut it: all of it but its
+    /// hidden runs and attachments (which the runs never hold), as iOS and
+    /// macOS name theirs, not the lines left and the `…`. `None` when
+    /// nothing was cut, where the runs say it all.
+    pub(crate) fn spoken_label(&self, text: &AttributedText) -> Option<String> {
+        self.cut.then(|| {
+            let mut s: String = text
+                .visible_text()
+                .chars()
+                .filter(|&c| c != nsh_core::ATTACHMENT_CHAR)
+                .collect();
+            s.truncate(s.trim_end().len());
+            s
+        })
+    }
+
+    /// Where a copy of the text puts the attachment at UTF-16 offset
+    /// `index` among the runs, which hold no attachments: after the
+    /// characters of run `r` (`false`: before the line's break after them)
+    /// or before them (`true`). It goes after the last run before it on its
+    /// line, else before the first after it on its line, else before the
+    /// first run of a later line, else after the last run. `None` when it is
+    /// not laid out (cut off with the lines after `numberOfLines`).
+    pub(crate) fn attachment_place(&self, index: u32) -> Option<(usize, bool)> {
+        let run_of = |p: &HitPart| p.text.as_ref().map(|t| t.run);
+        for (n, line) in self.hit.iter().enumerate() {
+            let Some(at) = line
+                .parts
+                .iter()
+                .position(|p| p.text.is_none() && p.start == index)
+            else {
+                continue;
+            };
+            if let Some(r) = line.parts[..at].iter().rev().find_map(run_of) {
+                return Some((r, false));
+            }
+            if let Some(r) = line.parts[at + 1..].iter().find_map(run_of) {
+                return Some((r, true));
+            }
+            if let Some(r) = self.hit[n + 1..]
+                .iter()
+                .flat_map(|l| &l.parts)
+                .find_map(run_of)
+            {
+                return Some((r, true));
+            }
+            return self.runs.len().checked_sub(1).map(|r| (r, false));
+        }
+        None
+    }
 }
 
 /// A line's drawn pieces, for hit testing, and where the caret can stand on
@@ -423,6 +451,10 @@ impl wrap::Item for Atom {
     fn text(&self) -> &str {
         &self.text
     }
+
+    fn in_wide_word(&self) -> bool {
+        self.in_wide_word
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -434,9 +466,32 @@ struct LineBox {
     next: usize,
     /// Width without trailing spaces.
     width: f32,
+    /// How far the line starts in (`textIndent`).
+    indent: f32,
     height: f32,
     /// The largest ascent (with half-leading) above the baseline.
     above: f32,
+}
+
+/// The `font-weight` range a face covers: its `wght` axis for a variable
+/// font, else its one OS/2 weight. A single-value `FontFace` descriptor pins
+/// a variable font's `wght` axis, so every requested weight would draw at the
+/// default instance.
+fn weight_range(font: &skrifa::FontRef<'_>) -> (u16, u16) {
+    use skrifa::MetadataProvider as _;
+    let weight = font_weight(font);
+    font.axes()
+        .iter()
+        .find(|a| a.tag() == skrifa::Tag::new(b"wght"))
+        .map(|a| {
+            let (lo, hi) = (
+                a.min_value().round().clamp(1.0, 1000.0),
+                a.max_value().round().clamp(1.0, 1000.0),
+            );
+            (lo as u16, hi as u16)
+        })
+        .filter(|(lo, hi)| lo < hi)
+        .unwrap_or((weight, weight))
 }
 
 #[cfg(test)]
@@ -491,6 +546,7 @@ struct Recent {
     attachments: Vec<(u32, AttachmentBox)>,
     atoms: Rc<[Atom]>,
     lines: LinesCache,
+    indent: f32,
 }
 
 /// An attachment's width, top above the baseline and extent above and
@@ -520,9 +576,10 @@ struct Part {
 }
 
 /// Number of extended grapheme clusters in `text`, segmented with
-/// [`nsh_core::text_edit::next_cluster`] (the same boundaries [`WebTextEngine::stops`]
-/// and `emoji_excess` use). CSS `letter-spacing` applies once per typographic
-/// character unit (grapheme cluster), not once per Unicode scalar value.
+/// [`nsh_core::text_edit::next_cluster`] (the same boundaries
+/// [`WebTextEngine::stops`] uses). CSS `letter-spacing` applies once per
+/// typographic character unit (grapheme cluster), not once per Unicode
+/// scalar value.
 fn cluster_count(text: &str) -> usize {
     if text.is_empty() {
         return 0;
@@ -674,6 +731,7 @@ impl WebTextEngine {
                     kind,
                     start,
                     end,
+                    in_wide_word: false,
                 });
             };
             // Walk by extended grapheme clusters (with a byte fast path on
@@ -764,6 +822,7 @@ impl WebTextEngine {
         text: &AttributedText,
         attachments: &[(u32, AttachmentBox)],
         styles: &[RunStyle],
+        indent: f32,
     ) -> Option<(Rc<[Atom]>, Option<Base>)> {
         if units.len() < RECENT_MIN_UNITS
             || !text
@@ -778,6 +837,7 @@ impl WebTextEngine {
         let (index, prefix, suffix) = recent
             .iter()
             .enumerate()
+            .filter(|(_, r)| r.indent == indent)
             .map(|(i, r)| {
                 let (p, s) = common_ends(&r.units, units);
                 (i, p, s)
@@ -903,13 +963,9 @@ impl WebTextEngine {
         if let Some(broken) = p.lines.borrow().iter().find(|b| b.key == key) {
             return Rc::clone(broken);
         }
-        let wide = max.is_some_and(|max| {
-            p.atoms
-                .iter()
-                .any(|a| a.kind == AtomKind::Text && a.width > max + 0.01)
-        });
-        let broken = Rc::new(if wide {
-            self.break_split(p, max, key)
+        let wide = max.map_or_else(Vec::new, |max| wrap::wide_words(&p.atoms, max));
+        let broken = Rc::new(if !wide.is_empty() {
+            self.break_split(p, max, key, &wide)
         } else {
             Broken {
                 key,
@@ -932,13 +988,15 @@ impl WebTextEngine {
     /// again.
     fn break_atoms(p: &Prepared, max: Option<f32>, key: Option<u32>) -> Vec<LineBox> {
         let atoms = &p.atoms[..];
+        // An empty text has no paragraph whose first line could start in.
+        let indent = if atoms.is_empty() { 0.0 } else { p.indent };
         let old = p.base.as_ref().and_then(|base| {
             let lines = base.lines.borrow();
             let old = lines.iter().find(|b| b.key == key && b.split.is_none())?;
             Some((base, Rc::clone(old)))
         });
         let Some((base, old)) = old else {
-            let filled = wrap::fill_from(atoms, max, 0, |_| false);
+            let filled = wrap::fill_from(atoms, max, indent, 0, |_| false);
             return Self::line_boxes(p, atoms, &filled);
         };
         // Lines that looked at nothing from the first changed atom on.
@@ -956,7 +1014,7 @@ impl WebTextEngine {
             let i = old.lines[keep..].partition_point(|l| l.start < old_start) + keep;
             (old.lines.get(i)?.start == old_start).then_some(i)
         };
-        let filled = wrap::fill_from(atoms, max, from, |start| resume(start).is_some());
+        let filled = wrap::fill_from(atoms, max, indent, from, |start| resume(start).is_some());
         let mut lines = Vec::with_capacity(old.lines.len() + filled.lines.len());
         lines.extend_from_slice(&old.lines[..keep]);
         lines.extend(Self::line_boxes(p, atoms, &filled));
@@ -971,14 +1029,22 @@ impl WebTextEngine {
         lines
     }
 
-    /// The lines of `p` with words wider than a line split into
-    /// characters.
-    fn break_split(&self, p: &Prepared, max: Option<f32>, key: Option<u32>) -> Broken {
+    /// The lines of `p` with its words wider than a line (`wide`, ranges
+    /// of atoms) split into characters.
+    fn break_split(
+        &self,
+        p: &Prepared,
+        max: Option<f32>,
+        key: Option<u32>,
+        wide: &[Range<usize>],
+    ) -> Broken {
         // Words wider than a line are split into characters first.
         let mut atoms: Vec<Atom> = Vec::with_capacity(p.atoms.len());
-        for atom in p.atoms.iter() {
-            match max {
-                Some(max) if atom.kind == AtomKind::Text && atom.width > max + 0.01 => {
+        let mut wide = wide.iter().peekable();
+        for (i, atom) in p.atoms.iter().enumerate() {
+            while wide.next_if(|w| w.end <= i).is_some() {}
+            match wide.peek() {
+                Some(w) if w.contains(&i) => {
                     let run = &p.styles[atom.style as usize];
                     let mut at = atom.start;
                     let mut from = 0;
@@ -996,6 +1062,7 @@ impl WebTextEngine {
                             kind: AtomKind::Text,
                             start: at,
                             end: at + len,
+                            in_wide_word: true,
                         });
                         at += len;
                         from = to;
@@ -1004,7 +1071,7 @@ impl WebTextEngine {
                 _ => atoms.push(atom.clone()),
             }
         }
-        let filled = wrap::fill_from(&atoms, max, 0, |_| false);
+        let filled = wrap::fill_from(&atoms, max, p.indent, 0, |_| false);
         let lines = Self::line_boxes(p, &atoms, &filled);
         Broken {
             key,
@@ -1067,6 +1134,7 @@ impl WebTextEngine {
                     end,
                     next,
                     width: line.width,
+                    indent: line.indent,
                     height,
                     above,
                 }
@@ -1075,17 +1143,14 @@ impl WebTextEngine {
     }
 }
 
-impl TextEngine for WebTextEngine {
-    type Prepared = Prepared;
-
-    fn prepare(&self, text: &AttributedText) -> Prepared {
-        self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
-    }
-
-    fn prepare_aligned(
+impl WebTextEngine {
+    /// The text as `prepare`, with the first line of each paragraph
+    /// `indent` in from its leading edge (`textIndent`).
+    fn prepare_options(
         &self,
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
+        indent: f32,
     ) -> Prepared {
         let mut styles: Vec<RunStyle> = Vec::with_capacity(text.spans.len());
         // UTF-16 offset -> attachment: width, top above the baseline,
@@ -1132,7 +1197,7 @@ impl TextEngine for WebTextEngine {
                 descent,
             });
         }
-        let edit = self.edit_of_recent(&units, text, &attachments, &styles);
+        let edit = self.edit_of_recent(&units, text, &attachments, &styles, indent);
         let (atoms, base) = match edit {
             Some(edit) => edit,
             None => {
@@ -1165,6 +1230,7 @@ impl TextEngine for WebTextEngine {
                 attachments,
                 atoms: Rc::clone(&atoms),
                 lines: Rc::clone(&lines),
+                indent,
             });
         }
         if styles.is_empty() {
@@ -1189,8 +1255,38 @@ impl TextEngine for WebTextEngine {
             ellipsize: text.ellipsize,
             no_wrap: text.no_wrap,
             rtl: text.writing_direction.unwrap_or(text.rtl),
+            indent,
             links: text.links.iter().map(|l| (l.start, l.end)).collect(),
         }
+    }
+}
+
+impl TextEngine for WebTextEngine {
+    type Prepared = Prepared;
+
+    fn prepare(&self, text: &AttributedText) -> Prepared {
+        self.prepare_options(text, &nsh_core::AttachmentAlignments::default(), 0.0)
+    }
+
+    fn prepare_aligned(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+    ) -> Prepared {
+        self.prepare_options(text, alignments, 0.0)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        self.prepare_options(
+            text,
+            alignments,
+            options.indent.map_or(0.0, |indent| indent.0),
+        )
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -1202,7 +1298,7 @@ impl TextEngine for WebTextEngine {
             n => lines.len().min(n as usize),
         };
         let lines = &lines[..shown];
-        let mut width = lines.iter().fold(0.0f32, |w, l| w.max(l.width));
+        let mut width = lines.iter().fold(0.0f32, |w, l| w.max(l.width + l.indent));
         // A clamp's last line inside its paragraph holds the rest of it,
         // cut at the box (`layout`).
         if shown < broken.lines.len()
@@ -1277,6 +1373,14 @@ impl TextEngine for WebTextEngine {
             while end > line.start && atoms[end - 1].kind == AtomKind::Space {
                 end -= 1;
             }
+            // `textIndent`: the first line of a paragraph starts `line.indent`
+            // in from its leading edge, and has that much less room.
+            let (start_inset, end_inset) = if prepared.rtl {
+                (0.0, line.indent)
+            } else {
+                (line.indent, 0.0)
+            };
+            let available = (size.width.0 - start_inset - end_inset).max(0.0);
             let mut pieces: Vec<Part> = atoms[line.start..end]
                 .iter()
                 .map(|a| Part {
@@ -1300,7 +1404,7 @@ impl TextEngine for WebTextEngine {
                 hanging = 0.0;
                 let style = pieces.last().map_or(0, |p| p.style);
                 let ellipsis = self.run_width(&styles[style as usize], "…");
-                let fits = |width: f32| width + ellipsis <= size.width.0 + 0.01;
+                let fits = |width: f32| width + ellipsis <= available + 0.01;
                 // Pieces wholly past the box go at once (the line can hold
                 // a long paragraph); the one the box ends in loses
                 // characters from its end until the ellipsis fits.
@@ -1366,16 +1470,16 @@ impl TextEngine for WebTextEngine {
                 });
                 width += ellipsis;
             }
-            let free = (size.width.0 - width).max(0.0);
+            let free = (available - width).max(0.0);
             let align = match prepared.align {
                 TextAlign::Auto | TextAlign::Justify if prepared.rtl => TextAlign::Right,
                 TextAlign::Auto | TextAlign::Justify => TextAlign::Left,
                 a => a,
             };
             let mut x = match align {
-                TextAlign::Center => free / 2.0,
-                TextAlign::Right => free,
-                _ => 0.0,
+                TextAlign::Center => start_inset + free / 2.0,
+                TextAlign::Right => start_inset + free,
+                _ => start_inset,
             };
             let x0 = x;
             let baseline = y + line.above;
@@ -1428,7 +1532,10 @@ impl TextEngine for WebTextEngine {
                         (index.saturating_sub(1), byte)
                     }
                     _ => {
+                        let natural = s.ascent + s.descent;
                         runs.push(Run {
+                            line_height: ((line.height - natural).abs() > 0.01)
+                                .then_some(line.height),
                             x,
                             y: baseline - s.ascent,
                             text: text.to_string(),
@@ -1536,6 +1643,7 @@ impl TextEngine for WebTextEngine {
             lines: text_lines,
             hit: hit_lines,
             attachments,
+            cut: truncated,
         }))
     }
 
@@ -1574,17 +1682,12 @@ impl TextEngine for WebTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let name = |id| {
-            face.names()
-                .into_iter()
-                .filter(|n| n.name_id == id && n.is_unicode())
-                .find_map(|n| n.to_string())
-        };
-        let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-            .or_else(|| name(ttf_parser::name_id::FAMILY))
+        let font = parse_font(data)?;
+        let family = font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+            .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
             .ok_or("the font has no family name")?;
-        ffi::register_font(&family, data, face.weight().to_number(), face.is_italic());
+        let (min, max) = weight_range(&font);
+        ffi::register_font(&family, data, min, max, font_is_italic(&font));
         // Widths measured with a fallback font are stale now (and again
         // when the face finishes loading: `nsh_fonts_loaded`).
         self.clear_caches();
@@ -1600,4 +1703,43 @@ pub(crate) fn canvas_width(font: &nsh_core::canvas::CanvasFont, text: &str) -> f
         Some(numeric) => ffi::measure_numeric_text(&css, &numeric, text),
         None => ffi::measure_text(&css, text),
     }
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
+}
+
+/// A font's OS/2 weight class (400 without the table).
+fn font_weight(font: &skrifa::FontRef<'_>) -> u16 {
+    use skrifa::raw::TableProvider as _;
+    font.os2().map_or(400, |os2| os2.us_weight_class())
+}
+
+/// Whether a font is italic: OS/2 says so, or its `post` italic angle is
+/// not 0.
+fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::{TableProvider as _, tables::os2::SelectionFlags};
+    font.os2()
+        .is_ok_and(|os2| os2.fs_selection().contains(SelectionFlags::ITALIC))
+        || font
+            .post()
+            .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
 }

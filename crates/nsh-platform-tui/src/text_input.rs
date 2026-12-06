@@ -65,12 +65,18 @@ struct Glyph {
 }
 
 impl Field {
-    pub(crate) fn set_value(&mut self, text: &str, count: u32) {
-        if count >= self.count && text != self.model.text() {
+    /// JS's text, unless the user typed since JS saw `count`. True when it
+    /// is dropped as stale: a selection JS set with it is stale too.
+    pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
+        if count < self.count {
+            return true;
+        }
+        if text != self.model.text() {
             self.model.set_text(text);
             self.layout_key = None;
             self.goal_column = None;
         }
+        false
     }
 
     pub(crate) fn select(&mut self, start: u32, end: u32) {
@@ -79,6 +85,11 @@ impl Field {
             text_edit::utf16_to_byte(text, start),
             text_edit::utf16_to_byte(text, end),
         );
+        self.goal_column = None;
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        self.model.select_all();
         self.goal_column = None;
     }
 
@@ -298,7 +309,12 @@ impl Field {
                 );
                 leave = config.submit() == SubmitBehavior::BlurAndSubmit;
             }
-            Leave => leave = true,
+            // Reported before the field gives up the focus, as the
+            // desktops report it: C-g is the Key scheme's Escape.
+            Leave => {
+                key_press(id, control, "Escape");
+                leave = true;
+            }
         }
         self.report(id, control, changed);
         leave

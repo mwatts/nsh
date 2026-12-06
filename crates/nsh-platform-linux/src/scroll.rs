@@ -137,6 +137,17 @@ impl ScrollHost for Host<'_> {
         });
     }
 
+    fn wake_after(&self, ms: u64) -> bool {
+        let weak = Rc::downgrade(self.surface);
+        let view = self.view.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+            if let (Some(surface), Some(view)) = (weak.upgrade(), view.upgrade()) {
+                shared::hold_ended(&Host::new(&surface, &view));
+            }
+        });
+        true
+    }
+
     fn settled(&self) {
         let id = self.view.id();
         if self.surface.anim.borrow_mut().scroll_ended(id) {
@@ -408,6 +419,7 @@ pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
             center.x.0,
             center.y.0,
             progress,
+            s.spinner_opacity(),
             s.live.spin,
             s.live.dark,
         );
@@ -440,6 +452,7 @@ fn draw_spinner(
     cx: f32,
     cy: f32,
     progress: Percentage,
+    opacity: f32,
     spin: Radians,
     dark: bool,
 ) {
@@ -450,7 +463,7 @@ fn draw_spinner(
         snapshot.rotate(angle.0.to_degrees());
         let rect = graphene::Rect::new(-1.25, -10.0, 2.5, 5.5);
         snapshot.push_rounded_clip(&crate::view::rounded(rect, [1.25; 4]));
-        snapshot.append_color(&gdk::RGBA::new(base, base, base, fade), &rect);
+        snapshot.append_color(&gdk::RGBA::new(base, base, base, fade * opacity), &rect);
         snapshot.pop();
         snapshot.restore();
     }
@@ -466,6 +479,26 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
+}
+
+/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
+/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
+/// a `smoothWheel` view unless the system reduces motion. `None` once it
+/// glides, else the notch for the platform's own wheel to take.
+pub(crate) fn wheel_notch(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    dx: f32,
+    dy: f32,
+    line: Point<Points>,
+) -> Option<(f32, f32)> {
+    let host = Host::new(surface, view);
+    let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
+    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
+        shared::wheel_smooth(&host, d);
+        return None;
+    }
+    Some((d.x.0, d.y.0))
 }
 
 /// The touchpad gesture ended with velocity `(vx, vy)` points per second

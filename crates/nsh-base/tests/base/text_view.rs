@@ -1,21 +1,23 @@
 //! Typed root parts reach the document's text before classes and styles;
 //! a table's grid takes the app's frame; inline links are stops of Tab,
-//! pressed with Return; a link's press reports the modifier keys held.
+//! pressed with Return; a link's press reports the modifier keys held;
+//! blocks' `first:` and `last:` read their place among the blocks; a
+//! right click on a link opens its menu, with the app's items beside it.
 
 use std::sync::{Arc, Mutex};
 
 use nsh_base::{
-    TextViewClasses, TextViewLinkPressEvent, TextViewPart, TextViewParts, TextViewStyles,
-    TextViewTaskPressEvent, text_view,
+    TextViewClasses, TextViewContextMenuSelectEvent, TextViewLinkPressEvent, TextViewMenuItem,
+    TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
     Color, MountItem, StyleKey,
-    element::{Root, Style},
+    element::Style,
     platform::{Idiom, Os},
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless};
 
 #[component]
 fn AnnotatedCode() -> impl IntoElement {
@@ -61,7 +63,10 @@ fn AnnotatedCode() -> impl IntoElement {
 
 #[test]
 fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<AnnotatedCode>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AnnotatedCode>(),
+    ))
+    .unwrap();
     app.wait_for("prefix 日本語 suffix").unwrap();
     assert_eq!(
         app.screen().span_style("text:日本語").unwrap().font_weight,
@@ -78,7 +83,10 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
 
 #[test]
 fn code_content_that_does_not_spell_the_code_is_ignored() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<AnnotatedCode>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AnnotatedCode>(),
+    ))
+    .unwrap();
     app.wait_for("literal <tag>").unwrap();
     assert!(!app.shows("replacement"));
 }
@@ -124,7 +132,8 @@ fn DefaultRoot() -> impl IntoElement {
 
 #[test]
 fn typed_root_styles_are_inherited_by_paragraphs() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<TypedRoot>())).unwrap();
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<TypedRoot>())).unwrap();
     app.wait_for("Another paragraph").unwrap();
     for text in ["Hello", "Another paragraph"] {
         assert_eq!(app.screen().span_style(text).unwrap().font_size, px(11.0));
@@ -133,7 +142,10 @@ fn typed_root_styles_are_inherited_by_paragraphs() {
 
 #[test]
 fn root_classes_override_typed_parts_and_inline_styles_override_classes() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<RootOverrides>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<RootOverrides>(),
+    ))
+    .unwrap();
     app.wait_for("Style wins").unwrap();
     assert_eq!(
         app.screen().span_style("Class wins").unwrap().font_size,
@@ -147,12 +159,75 @@ fn root_classes_override_typed_parts_and_inline_styles_override_classes() {
 
 #[test]
 fn root_without_typed_parts_keeps_the_default_typography() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<DefaultRoot>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<DefaultRoot>(),
+    ))
+    .unwrap();
     app.wait_for("Default text").unwrap();
     assert_eq!(
         app.screen().span_style("Default text").unwrap().font_size,
         px(15.0)
     );
+}
+
+/// Text in colors the HTML gives it, and the same over the app's
+/// `textStyle` part.
+#[component]
+fn ColoredText() -> impl IntoElement {
+    let classes = TextViewClasses {
+        text_style: Some("text-[#0000ff]".into()),
+        ..Default::default()
+    };
+    view()
+        .child(text_view().html(
+            r##"<p>Plain <span style="color: #e54545">red words</span> and <font color="#00aa00">green words</font></p>"##,
+        ))
+        .child(
+            text_view()
+                .html(r##"<p>Then <span style="color: #e54545">the app's color</span></p>"##)
+                .classes(classes),
+        )
+}
+
+#[test]
+fn text_takes_the_documents_colors_under_the_apps_text_style_part() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<ColoredText>(),
+    ))
+    .unwrap();
+    app.wait_for("Then the app's color").unwrap();
+    let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color("text:red words"), Color(0xe545_45ff));
+    assert_eq!(color("text:green words"), Color(0x00aa_00ff));
+    // The text around keeps the view's color; the part's classes win.
+    assert_ne!(color("text:Plain"), Color(0xe545_45ff));
+    assert_eq!(color("text:the app's color"), Color(0x0000_ffff));
+}
+
+/// Paragraphs whose `classes` read their place among the blocks:
+/// `first:` and `last:` match the first and last block, as each block
+/// is the one its row shows.
+#[component]
+fn PlacedParagraphs() -> impl IntoElement {
+    text_view()
+        .markdown("Alpha\n\nBravo\n\nCharlie")
+        .classes(TextViewClasses {
+            paragraph: Some("text-[#ff0000] first:text-[#00ff00] last:text-[#0000ff]".into()),
+            ..Default::default()
+        })
+}
+
+#[test]
+fn blocks_take_their_place_among_the_blocks() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        PlacedParagraphs,
+    >()))
+    .unwrap();
+    app.wait_for("Charlie").unwrap();
+    let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color("text:Alpha"), Color(0x00ff_00ff));
+    assert_eq!(color("text:Bravo"), Color(0xff00_00ff));
+    assert_eq!(color("text:Charlie"), Color(0x0000_ffff));
 }
 
 /// A table whose grid the app frames by `classes`: a border on every
@@ -169,7 +244,10 @@ fn FramedTable() -> impl IntoElement {
 
 #[test]
 fn a_tables_grid_takes_the_apps_frame() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<FramedTable>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<FramedTable>(),
+    ))
+    .unwrap();
     let styles = Arc::new(Mutex::new(Vec::new()));
     let into = styles.clone();
     app.observe(move |_, batch| {
@@ -201,6 +279,47 @@ fn a_tables_grid_takes_the_apps_frame() {
     );
 }
 
+#[component]
+fn GrowingTable() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let phase = signal(0);
+    view().flex_col()
+        .child(text("Update").on_press(move || phase.update(|p| *p += 1)))
+        .child(text_view().options(MarkdownOptions { streaming: true, ..Default::default() })
+            .markdown(move || {
+                let markdown = match phase.get() {
+                    0 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n",
+                    1 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Second |",
+                    2 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Changed |",
+                    3 => "| Key |\n| --- |\n| Narrow |",
+                    _ => "Following paragraph",
+                };
+                Some(SharedString::from(markdown))
+            }))
+}
+
+#[test]
+fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<GrowingTable>(),
+    ))
+    .unwrap();
+    app.wait_for("Retained").unwrap();
+    let id = app.screen().id("Retained").unwrap();
+    for text in ["Second", "Changed"] {
+        app.press("Update").unwrap();
+        app.wait_for(text).unwrap();
+        assert_eq!(app.screen().id("Retained").unwrap(), id);
+    }
+    app.press("Update").unwrap();
+    app.wait_for("Narrow").unwrap();
+    assert!(!app.shows("Retained"));
+    assert!(!app.shows("Changed"));
+    app.press("Update").unwrap();
+    app.wait_for("Following paragraph").unwrap();
+    assert!(!app.shows("Narrow"));
+}
+
 /// A paragraph with two links, and a stop after it; what the links
 /// reported and where the focus came, on screen.
 #[component]
@@ -230,7 +349,7 @@ fn Links() -> impl IntoElement {
 
 #[test]
 fn tab_reaches_a_documents_links_in_order_and_return_presses_them() {
-    let mut config = EngineConfig::new(Root::of::<Links>());
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Links>());
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).unwrap();
@@ -265,7 +384,7 @@ fn HoveredLinks() -> impl IntoElement {
 const LONG: &str = "https://example.com/archive/2026/11/09/a-very-long-article-name-that-goes-on-and-on?utm_source=newsletter&page=2";
 
 fn desktop<C: Component<Props = ()>>() -> Headless {
-    let mut config = EngineConfig::new(Root::of::<C>());
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<C>());
     config.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
@@ -314,7 +433,7 @@ fn a_long_links_hint_keeps_its_host_and_the_end_of_its_url() {
 
 #[test]
 fn a_phone_shows_no_hint_for_a_link() {
-    let mut config = EngineConfig::new(Root::of::<HoveredLinks>());
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<HoveredLinks>());
     config.environment.os = Os::Web;
     config.environment.idiom = Idiom::Phone;
     let mut app = Headless::start(config).unwrap();
@@ -373,7 +492,7 @@ fn LinkModifiers() -> impl IntoElement {
 
 #[test]
 fn a_link_press_reports_the_modifier_keys_held() {
-    let mut config = EngineConfig::new(Root::of::<LinkModifiers>());
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<LinkModifiers>());
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).unwrap();
@@ -401,6 +520,51 @@ fn a_link_press_reports_the_modifier_keys_held() {
     .unwrap();
 }
 
+/// A paragraph with a link to a page, one to a heading of the document and
+/// one around emphasis, to a path of the app's.
+#[component]
+fn LinkDestinations() -> impl IntoElement {
+    text_view().markdown(
+        "See [the guide](https://example.com/guide), [the notes](#notes) or [*this*](/this).",
+    )
+}
+
+#[test]
+fn each_link_of_a_paragraph_carries_its_url_to_the_platform() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(200.0)));
+    core.mount_root(&nsh_core::element::Root::of::<LinkDestinations>());
+    let batch = core.commit().expect("initial batch");
+    let text = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { text, .. } if text.text.starts_with("See") => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the paragraph");
+    // Each link's characters and where they go (the web draws them as an
+    // `<a href>`): the URL as written, whatever it is.
+    let links: Vec<_> = text
+        .links
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            (
+                &text.text[l.start as usize..l.end as usize],
+                text.link_href(i),
+            )
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("the guide", Some("https://example.com/guide")),
+            ("the notes", Some("#notes")),
+            ("this", Some("/this")),
+        ]
+    );
+}
+
 /// An image at the end of a paragraph that wraps in a narrow column.
 #[component]
 fn WrappedInlineImage() -> impl IntoElement {
@@ -411,7 +575,10 @@ fn WrappedInlineImage() -> impl IntoElement {
 
 #[test]
 fn an_image_in_a_wrapped_line_is_inside_the_column() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<WrappedInlineImage>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        WrappedInlineImage,
+    >()))
+    .unwrap();
     app.wait_for("label:Dot").unwrap();
     let id = app.screen().id("label:Dot").unwrap();
     let nodes = app.screen().layout_nodes();
@@ -451,20 +618,64 @@ fn WideCustomImages() -> impl IntoElement {
                  Text ![Inline](https://example.com/c.png) after\n\n\
                  | A | B |\n|---|---|\n| ![Cell](https://example.com/f.png) | x |",
             )
-            .render_image(|image: &nsh_base::text_view::Image| {
-                if image.alt == "Inline" {
-                    view().test_id("card:Inline").w(px(20.0)).h(px(10.0))
-                } else if image.alt == "Full" {
-                    view().test_id("card:Full").w_full().h(px(40.0))
-                } else if image.alt == "Cell" {
-                    view().test_id("card:Cell").w(px(60.0)).h(px(20.0))
-                } else if image.alt == "Small" {
-                    view().test_id("card:Small").w(px(100.0)).h(px(40.0))
-                } else {
-                    wide_card(image)
-                }
-            }),
+            .render_image(
+                |InContext(image, _): &InContext<
+                    nsh_base::text_view::Image,
+                    nsh_base::TextViewImageContext,
+                >| {
+                    if image.alt == "Inline" {
+                        view().test_id("card:Inline").w(px(20.0)).h(px(10.0))
+                    } else if image.alt == "Full" {
+                        view().test_id("card:Full").w_full().h(px(40.0))
+                    } else if image.alt == "Cell" {
+                        view().test_id("card:Cell").w(px(60.0)).h(px(20.0))
+                    } else if image.alt == "Small" {
+                        view().test_id("card:Small").w(px(100.0)).h(px(40.0))
+                    } else {
+                        wide_card(image)
+                    }
+                },
+            ),
     )
+}
+
+/// The same image alone and in a link: the app's `renderImage` tells
+/// them apart by the link beside the image.
+#[component]
+fn LinkedCustomImages() -> impl IntoElement {
+    text_view()
+        .markdown(
+            "Alone: ![badge](https://example.com/badge.svg)\n\n\
+             In a link: [![badge](https://example.com/badge.svg)](https://example.com/run \"Run\")",
+        )
+        .render_image(
+            |InContext(image, context): &InContext<
+                nsh_base::text_view::Image,
+                nsh_base::TextViewImageContext,
+            >| {
+                let id = match &context.link {
+                    Some(link) => format!(
+                        "image:{} in {} ({})",
+                        image.alt,
+                        link.url,
+                        link.title.as_deref().unwrap_or("")
+                    ),
+                    None => format!("image:{}", image.alt),
+                };
+                view().test_id(&id).w(px(20.0)).h(px(20.0))
+            },
+        )
+}
+
+#[test]
+fn an_apps_image_in_a_link_gets_the_link() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LinkedCustomImages,
+    >()))
+    .unwrap();
+    app.wait_for("id:image:badge").unwrap();
+    app.wait_for("id:image:badge in https://example.com/run (Run)")
+        .unwrap();
 }
 
 /// A wide image of the document's own, on its own.
@@ -487,7 +698,10 @@ fn bounds_of(app: &Headless, test_id: &str) -> Bounds<Points> {
 
 #[test]
 fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<WideCustomImages>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        WideCustomImages,
+    >()))
+    .unwrap();
     app.wait_for("label:Inline").unwrap();
     for card in ["card:Alone", "card:Linked"] {
         let bounds = bounds_of(&app, card);
@@ -511,7 +725,8 @@ fn an_apps_image_on_its_own_is_at_most_as_wide_as_the_text() {
 
 #[test]
 fn a_wide_image_on_its_own_is_at_most_as_wide_as_the_text() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<WideImage>())).unwrap();
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<WideImage>())).unwrap();
     app.wait_for("label:Wide").unwrap();
     let id = app.screen().id("label:Wide").unwrap();
     let bounds = app
@@ -542,8 +757,7 @@ mod streaming {
 
     use nsh_base::{MarkdownOptions, text_view};
     use nsh_core::{
-        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size, element::Root,
-        prelude::*,
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, ROOT_ID, Size, prelude::*,
     };
 
     thread_local! {
@@ -611,7 +825,7 @@ mod streaming {
     fn stream(source: &str) -> (Vec<Duration>, Vec<usize>) {
         REPLY.set(source.to_owned());
         let mut core = Core::new(ApproxTextEngine, Size::new(px(390.0), px(844.0)));
-        core.mount_root(&Root::new::<Streamed>(|| ()));
+        core.mount_root(&nsh_testing::windowed_root_with::<Streamed>(|| ()));
         let batch = core.commit().expect("the first frame");
         let host = batch
             .items
@@ -1058,7 +1272,10 @@ fn PressableTasks() -> impl IntoElement {
 
 #[test]
 fn a_pressed_task_box_reports_its_place_in_the_document_and_the_state_asked_for() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<PressableTasks>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        PressableTasks,
+    >()))
+    .unwrap();
     app.wait_for("first").unwrap();
     app.press("label:second").unwrap();
     app.press("label:nested").unwrap();
@@ -1084,14 +1301,738 @@ fn NestedLists() -> impl IntoElement {
 
 #[test]
 fn a_lists_markers_come_before_their_items_in_tree_order() {
-    let mut app = Headless::start(EngineConfig::new(Root::of::<NestedLists>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<NestedLists>(),
+    ))
+    .unwrap();
     app.wait_for("three").unwrap();
-    // A selection across the view takes the texts in this order: a drag
-    // from a number selects on into its item, and a copy reads each
-    // marker before its item's text and its nested list.
+    // Screen readers and tree traversal still see each marker before its
+    // item's text and nested list, even though markers stay out of text
+    // selection (`userSelect: "none"`).
     assert_eq!(
         app.screen().texts(),
         ["1.", "one", "2.", "two", "◦", "nested", "3.", "three"]
+    );
+}
+
+const REPRO_LIST_QUOTE: &str = "\
+- **不想辩论、礼貌结束话题版：**
+
+  > “每个人对安全感的定义不一样，你觉得岗位不动才稳，我觉得自己一直在涨本事才稳。”
+";
+
+#[component]
+fn ReproListQuote() -> impl IntoElement {
+    use nsh_base::{TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi};
+    let doc_ref = component_ref::<TextView>();
+    let selected = signal(String::new());
+    let markdown = signal(String::new());
+    view()
+        .flex_col()
+        .p(px(16.0))
+        .gap(px(12.0))
+        .child(
+            text_view()
+                .component_ref(&doc_ref)
+                .selectable(true)
+                .markdown(REPRO_LIST_QUOTE)
+                .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                    selected.set(e.text.to_string());
+                    let md = doc_ref
+                        .api::<TextViewApi>()
+                        .map(|r| {
+                            r.selected_text(Some(TextSelectionOptions::format(
+                                TextSelectionFormat::Markdown,
+                            )))
+                        })
+                        .unwrap_or_default();
+                    markdown.set(md);
+                }),
+        )
+        .child(text(move || format!("Selected: {}", selected.get())))
+        .child(text(move || format!("Markdown: {}", markdown.get())))
+}
+
+#[test]
+fn list_item_blockquote_overshoot_drag_does_not_select_marker() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<ReproListQuote>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    // Wide enough for the blockquote to lay out on one line so `center()` lands
+    // in the middle of the quote and dragging `(+200, +40)` overshoots both its
+    // right and bottom edges.
+    config.viewport = Size::new(px(640.0), px(480.0));
+    let mut app = Headless::start(config).unwrap();
+    let quote = "“每个人对安全感的定义不一样，你觉得岗位不动才稳，我觉得自己一直在涨本事才稳。”";
+    app.wait_for(quote).unwrap();
+    // Tree/reading order puts the bullet before its item's paragraphs.
+    let doc_texts: Vec<&str> = app
+        .screen()
+        .texts()
+        .into_iter()
+        .take_while(|t| !t.starts_with("Selected:"))
+        .collect();
+    assert_eq!(doc_texts, ["•", "不想辩论、礼貌结束话题版：", quote]);
+    // Dragging inside the blockquote and slightly past its bottom/right must
+    // select only the blockquote text, never the bullet marker at top-left.
+    app.drag(
+        &format!("text:{quote}"),
+        point(px(220.0), px(40.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let chosen = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Selected: "))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!chosen.is_empty(), "expected a non-empty selection");
+    assert!(
+        !chosen.contains('•'),
+        "list marker leaked into selection: {chosen:?}"
+    );
+    assert!(
+        quote.contains(&chosen),
+        "selection should stay inside the blockquote: {chosen:?}"
+    );
+    let md = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Markdown: "))
+        .unwrap_or_default()
+        .to_owned();
+    // The selection's Markdown is the quote's line under its list item, not
+    // escaped plain text.
+    assert_eq!(md, format!("- > {chosen}"));
+}
+
+const KITCHEN_SINK: &str = "\
+# Heading
+
+- Bullet one
+  - Nested bullet
+- Bullet two
+
+1. First ordered
+2. Second ordered
+
+- [x] Done task
+- [ ] Open task
+
+> [!NOTE]
+> Alert body
+
+<details open>
+<summary>Toggle summary</summary>
+
+Details body
+
+</details>
+
+```rs
+let x = 1;
+```
+
+| ColA | ColB |
+| --- | --- |
+| Val1 | Val2 |
+
+Ref[^1]
+
+[^1]: Footnote body
+";
+
+#[component]
+fn KitchenSinkSelectable() -> impl IntoElement {
+    use nsh_base::{
+        TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewCodeAction,
+    };
+    let doc_ref = component_ref::<TextView>();
+    let selected = signal(String::new());
+    let markdown = signal(String::new());
+    let html = signal(String::new());
+    view()
+        .flex_col()
+        .p(px(16.0))
+        .gap(px(8.0))
+        .child(
+            text_view()
+                .component_ref(&doc_ref)
+                .selectable(true)
+                .markdown(KITCHEN_SINK)
+                .code_block_actions(vec![
+                    TextViewCodeAction::new("copy").with_label("Copy code"),
+                    TextViewCodeAction::new("run").with_label("Run code"),
+                ])
+                .render_table_actions(|_| text("TableAction"))
+                .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                    selected.set(e.text.to_string());
+                    if let Some(r) = doc_ref.api::<TextViewApi>() {
+                        markdown.set(r.selected_text(Some(TextSelectionOptions::format(
+                            TextSelectionFormat::Markdown,
+                        ))));
+                        html.set(r.selected_text(Some(TextSelectionOptions::format(
+                            TextSelectionFormat::Html,
+                        ))));
+                    }
+                }),
+        )
+        .child(text(move || format!("Selected: {}", selected.get())))
+        .child(text(move || format!("Markdown: {}", markdown.get())))
+        .child(text(move || format!("Html: {}", html.get())))
+}
+
+#[component]
+fn DeferredOrderedList() -> impl IntoElement {
+    let markdown = (0..240)
+        .map(|i| {
+            if i == 55 {
+                format!("{}. [Entry {i}](https://example.com)", i + 7)
+            } else {
+                format!("{}. **Entry {i}**", i + 7)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // A prop the rows read: flipping it renders every row again.
+    let bars = signal(true);
+    view()
+        .size_full()
+        .child(
+            text("Render again")
+                .label("Render again")
+                .on_press(move || bars.update(|b| *b = !*b)),
+        )
+        .child(
+            scroll().flex_1().test_id("history").child(
+                text_view()
+                    .markdown(markdown)
+                    .table_scrollbar(bars)
+                    .selectable(true),
+            ),
+        )
+}
+
+const BREAK_LIST_ITEMS: usize = 128;
+const BREAK_LIST_ITEM: usize = 100;
+const BREAK_LIST_START: u32 = 7;
+
+fn break_list_document(ordered: bool) -> nsh_base::text_view::Document {
+    use nsh_base::text_view::{Block, Document, Inline, ListItem};
+
+    let items = (0..BREAK_LIST_ITEMS)
+        .map(|i| {
+            let content = if i == BREAK_LIST_ITEM {
+                vec![
+                    Inline::text(format!("alpha {i}")),
+                    Inline::Break,
+                    Inline::text(format!("beta {i}")),
+                ]
+            } else {
+                vec![Inline::text(format!("entry {i}"))]
+            };
+            ListItem::new(vec![Block::paragraph(content)])
+        })
+        .collect();
+    Document::new(vec![Block::List {
+        ordered,
+        start: BREAK_LIST_START,
+        loose: false,
+        items,
+    }])
+}
+
+fn break_list_copy(ordered: bool) -> String {
+    (0..BREAK_LIST_ITEMS)
+        .map(|i| {
+            let marker = if ordered {
+                format!("{}.", BREAK_LIST_START + i as u32)
+            } else {
+                "•".to_owned()
+            };
+            let text = if i == BREAK_LIST_ITEM {
+                format!("alpha {i}\nbeta {i}")
+            } else {
+                format!("entry {i}")
+            };
+            format!("{marker} {text}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn break_list_app(ordered: bool, full_rows: bool) -> AnyElement {
+    let area = element_ref();
+    let mut content = text_view()
+        .document(break_list_document(ordered))
+        .selectable(true);
+    if full_rows {
+        // Any non-default classes disable the deferred representation; this
+        // one does not change what selection copies.
+        content = content.classes(TextViewClasses {
+            paragraph: Some("text-left".into()),
+            ..Default::default()
+        });
+    }
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            text("Select all")
+                .label("Select all")
+                .on_press(move || area.select_all()),
+        )
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        drop(set_clipboard_text(e.text.to_string()));
+                    })
+                    .child(content),
+            ),
+        )
+        .into_element()
+}
+
+#[component]
+fn DeferredOrderedBreakList() -> impl IntoElement {
+    break_list_app(true, false)
+}
+
+#[component]
+fn FullOrderedBreakList() -> impl IntoElement {
+    break_list_app(true, true)
+}
+
+#[component]
+fn DeferredUnorderedBreakList() -> impl IntoElement {
+    break_list_app(false, false)
+}
+
+#[component]
+fn FullUnorderedBreakList() -> impl IntoElement {
+    break_list_app(false, true)
+}
+
+fn copied_break_list<C: nsh_core::element::Component>(ordered: bool, deferred: bool) -> String
+where
+    C::Props: Default,
+{
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<C>());
+    config.viewport = Size::new(px(500.0), px(350.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("entry 0").unwrap();
+    // A run before the hard break is still deferred: its marker is embedded
+    // in the item's single text rather than mounted as a row's marker text.
+    let embedded = if ordered {
+        format!("{}. entry 60", BREAK_LIST_START + 60)
+    } else {
+        "• entry 60".to_owned()
+    };
+    if deferred {
+        assert!(
+            app.screen().texts().iter().any(|t| t == &embedded),
+            "no deferred run text {embedded:?}; texts: {:?}",
+            app.screen().texts()
+        );
+    }
+    app.press("Select all").unwrap();
+    app.screen()
+        .clipboard()
+        .expect("selecting all writes the copy text")
+        .to_owned()
+}
+
+fn deferred_break_list_copy_matches_full_rows<CDeferred, CFull>(ordered: bool)
+where
+    CDeferred: nsh_core::element::Component,
+    CDeferred::Props: Default,
+    CFull: nsh_core::element::Component,
+    CFull::Props: Default,
+{
+    let expected = break_list_copy(ordered);
+    let full = copied_break_list::<CFull>(ordered, false);
+    assert_eq!(full, expected, "full rows copy");
+    let deferred = copied_break_list::<CDeferred>(ordered, true);
+    assert_eq!(deferred, full, "deferred and full copies differ");
+    assert_eq!(deferred, expected, "deferred copy");
+}
+
+#[test]
+fn deferred_ordered_list_with_a_hard_break_copies_like_full_rows() {
+    deferred_break_list_copy_matches_full_rows::<DeferredOrderedBreakList, FullOrderedBreakList>(
+        true,
+    );
+}
+
+#[test]
+fn deferred_unordered_list_with_a_hard_break_copies_like_full_rows() {
+    deferred_break_list_copy_matches_full_rows::<DeferredUnorderedBreakList, FullUnorderedBreakList>(
+        false,
+    );
+}
+
+#[component]
+fn ShortList() -> impl IntoElement {
+    let markdown = (0..95)
+        .map(|i| format!("{}. Entry {i}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll()
+        .size_full()
+        .child(text_view().markdown(markdown).selectable(true))
+}
+
+#[test]
+fn deferred_list_keeps_every_selectable_line_and_materializes_its_original_number() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.mount_root(&nsh_core::element::Root::of::<DeferredOrderedList>());
+    let batch = core.commit().expect("initial mount");
+    let texts = selectable_area_texts(&batch.items);
+    let mut copy_lines = Vec::new();
+    let mut pending_marker: Option<&str> = None;
+    for t in &texts {
+        if t.selectable == Some(false) {
+            pending_marker = Some(t.text.trim());
+            continue;
+        }
+        let marker = pending_marker.take();
+        for line in t.text.lines() {
+            if let Some(m) = marker {
+                copy_lines.push(format!("{m} {line}"));
+            } else {
+                copy_lines.push(line.to_owned());
+            }
+        }
+    }
+    let expected: Vec<String> = (0..240).map(|i| format!("{}. Entry {i}", i + 7)).collect();
+    assert_eq!(copy_lines, expected);
+    let marker_count = texts.iter().filter(|t| t.selectable == Some(false)).count();
+    assert!(
+        marker_count > 0 && marker_count < 120,
+        "{marker_count} markers mounted"
+    );
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DeferredOrderedList,
+    >()))
+    .unwrap();
+    app.wait_for("Entry 1").unwrap();
+    assert!(!app.shows("127."));
+    app.scroll("id:history", px(3450.)).unwrap();
+    app.wait_for("127.").unwrap();
+    assert!(app.shows("Entry 120"));
+    // A render of the rows again keeps the runs a scroll brought in.
+    app.press("label:Render again").unwrap();
+    app.settle();
+    assert!(app.shows("127."), "a shown run went back to its text");
+}
+
+#[test]
+fn a_list_under_the_threshold_mounts_every_row() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.mount_root(&nsh_core::element::Root::of::<ShortList>());
+    let batch = core.commit().expect("initial mount");
+    let texts = selectable_area_texts(&batch.items);
+    let markers = texts.iter().filter(|t| t.selectable == Some(false)).count();
+    assert_eq!(markers, 95, "every item has its own marker row");
+}
+
+/// A text under a batch's selectable view: its content, its `userSelect`
+/// and its top in the view's points.
+struct AreaText {
+    text: String,
+    selectable: Option<bool>,
+    top: Points,
+}
+
+/// The texts under the selectable view of a first mount batch, in tree
+/// order, rebuilt from its `Insert`, `ViewProps`, `Text` and `Frame` items.
+fn selectable_area_texts(items: &[MountItem]) -> Vec<AreaText> {
+    use std::collections::HashMap;
+
+    use nsh_core::{AttributedText, NodeId};
+
+    let mut texts: HashMap<NodeId, &Arc<AttributedText>> = HashMap::new();
+    let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+    let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut area = None;
+    for item in items {
+        match item {
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => {
+                let kids = children.entry(*parent).or_default();
+                match before.and_then(|b| kids.iter().position(|&id| id == b)) {
+                    Some(at) => kids.insert(at, *child),
+                    None => kids.push(*child),
+                }
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => {
+                for siblings in children.values_mut() {
+                    siblings.retain(|child| child != id);
+                }
+            }
+            MountItem::ViewProps { id, props } if props.selectable_view => area = Some(*id),
+            MountItem::Text { id, text, .. } => {
+                texts.insert(*id, text);
+            }
+            MountItem::Frame { id, frame } => {
+                frames.insert(*id, *frame);
+            }
+            _ => {}
+        }
+    }
+    let area = area.expect("a selectable view");
+    let mut out = Vec::new();
+    let mut stack = vec![(area, Points::ZERO)];
+    while let Some((id, parent_top)) = stack.pop() {
+        let top = match id == area {
+            true => Points::ZERO,
+            false => parent_top + frames.get(&id).copied().unwrap_or_default().origin.y,
+        };
+        if let Some(t) = texts.get(&id) {
+            out.push(AreaText {
+                text: t.text.clone(),
+                selectable: t.selectable,
+                top,
+            });
+        }
+        if let Some(kids) = children.get(&id) {
+            stack.extend(kids.iter().rev().map(|&kid| (kid, top)));
+        }
+    }
+    out
+}
+
+/// Architectural invariant: every generated chrome/marker node in `TextView`
+/// carries `userSelect: "none"`, every selectable content node is in
+/// non-decreasing visual `top` order, and real drags across lists/tasks/
+/// alerts/code/footnotes produce clean text and structured Markdown/HTML.
+#[test]
+fn selectable_text_view_excludes_all_generated_chrome_and_keeps_visual_order() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<KitchenSinkSelectable>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Footnote body").unwrap();
+
+    // The mounted tree and frames, straight from `Core`.
+    let mut core =
+        nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(640.0), px(2000.0)));
+    core.mount_root(&nsh_core::element::Root::of::<KitchenSinkSelectable>());
+    let batch = core.commit().expect("initial batch");
+    let all_texts: Vec<(String, Option<bool>, Points)> = selectable_area_texts(&batch.items)
+        .into_iter()
+        .map(|t| (t.text, t.selectable, t.top))
+        .collect();
+
+    // 1. Every chrome/marker text MUST be excluded (`selectable == Some(false)`).
+    for chrome in [
+        "•",
+        "◦",
+        "1.",
+        "2.",
+        "✓",
+        "i",
+        "▾ ",
+        "Run code",
+        "TableAction",
+    ] {
+        let matches: Vec<_> = all_texts.iter().filter(|(t, _, _)| t == chrome).collect();
+        assert!(
+            !matches.is_empty(),
+            "expected chrome text {chrome:?} in {all_texts:?}"
+        );
+        for (t, sel, _) in matches {
+            assert_eq!(
+                *sel,
+                Some(false),
+                "chrome text {t:?} must have userSelect: none"
+            );
+        }
+    }
+
+    // 2. Every selectable text MUST appear in non-decreasing visual `top` order
+    // (no out-of-flow/absolute selectable element placed after lower content).
+    let selectable_texts: Vec<&(String, Option<bool>, Points)> = all_texts
+        .iter()
+        .filter(|(_, sel, _)| *sel != Some(false))
+        .collect();
+    for pair in selectable_texts.windows(2) {
+        assert!(
+            pair[0].2 <= pair[1].2,
+            "selectable texts out of visual order: {:?} (y={}) before {:?} (y={})",
+            pair[0].0,
+            pair[0].2.0,
+            pair[1].0,
+            pair[1].2.0
+        );
+    }
+
+    // 3. The selectable texts' content matches the document's content alone.
+    let selectable_strings: Vec<&str> = selectable_texts
+        .iter()
+        .map(|(t, _, _)| t.as_str())
+        .collect();
+    assert_eq!(
+        selectable_strings,
+        [
+            "Heading",
+            "Bullet one",
+            "Nested bullet",
+            "Bullet two",
+            "First ordered",
+            "Second ordered",
+            "Done task",
+            "Open task",
+            "Alert body",
+            "Toggle summary",
+            "Details body",
+            "let x = 1;",
+            "ColA",
+            "ColB",
+            "Val1",
+            "Val2",
+            "Ref1",
+            "Footnote body",
+        ]
+    );
+
+    // 4. Dragging across list items reports clean plain text AND valid
+    // structured Markdown/HTML (not escaped plain text fallback).
+    app.drag(
+        "text:Bullet one",
+        point(px(0.0), px(65.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let sel = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Selected: "))
+        .unwrap_or_default()
+        .to_owned();
+    // Whole list items copy with their markers (#3284); markers never
+    // leak as tabs or mid-line fragments.
+    assert!(!sel.contains('\t'), "got {sel:?}");
+    assert!(
+        sel.lines().all(|l| !(l.contains('•') || l.contains('◦'))
+            || l.starts_with('•')
+            || l.starts_with('◦')),
+        "got {sel:?}"
+    );
+    let md = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Markdown: "))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(md.contains("- "), "expected Markdown list, got {md:?}");
+    let html = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Html: "))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        html.contains("<ul><li>"),
+        "expected HTML list, got {html:?}"
+    );
+
+    // 5. Dragging past the bottom of a code block with floating text actions
+    // must never select the floating "Run code" button text.
+    app.drag(
+        "text:let x = 1;",
+        point(px(120.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let code_sel = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Selected: "))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        !code_sel.contains("Run code"),
+        "floating code action leaked into code selection: {code_sel:?}"
+    );
+}
+
+#[component]
+fn OverriddenMarker() -> impl IntoElement {
+    let classes = TextViewClasses {
+        list_marker: Some("select-text".into()),
+        ..TextViewClasses::default()
+    };
+    text_view()
+        .selectable(true)
+        .classes(classes)
+        .markdown("- Item")
+}
+
+#[test]
+fn app_part_classes_can_still_override_marker_user_select() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(200.0)));
+    core.mount_root(&nsh_core::element::Root::of::<OverriddenMarker>());
+    let batch = core.commit().expect("initial batch");
+    let marker = batch.items.iter().find_map(|item| match item {
+        MountItem::Text { text, .. } if text.text == "•" => Some(text.selectable),
+        _ => None,
+    });
+    assert_eq!(marker, Some(Some(true)));
+}
+
+#[component]
+fn TerminalChromeDoc() -> impl IntoElement {
+    text_view()
+        .selectable(true)
+        .markdown("# Title\n\n- Bullet\n- [x] Done\n\n> Quoted\n\n> [!TIP]\n> Tip\n\n```rs\nfn a() {}\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |")
+}
+
+#[test]
+fn terminal_text_view_excludes_decorative_chrome_from_selection() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(480.0), px(600.0)));
+    let env = nsh_core::element::Environment {
+        idiom: Idiom::Terminal,
+        ..Default::default()
+    };
+    core.set_environment(env);
+    core.mount_root(&nsh_core::element::Root::of::<TerminalChromeDoc>());
+    let batch = core.commit().expect("initial batch");
+    let selectable: Vec<String> = selectable_area_texts(&batch.items)
+        .into_iter()
+        .filter(|t| t.selectable != Some(false))
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        selectable,
+        [
+            "Title",
+            "Bullet",
+            "Done",
+            "Quoted",
+            "Tip",
+            "fn a() {}",
+            "A",
+            "B",
+            "1",
+            "2"
+        ]
     );
 }
 
@@ -1185,5 +2126,631 @@ mod large_document {
                 ms(both.0),
             );
         }
+    }
+}
+
+/// Headings whose parts have typed styles (`StyleRefinement`, as a Rust
+/// app types them): every heading's, then its level's over it.
+#[component]
+fn TypedHeadings() -> impl IntoElement {
+    use nsh_base::text_view::PartStyle;
+    use nsh_core::element::StyleRefinement;
+
+    let color = |c: u32| PartStyle(StyleRefinement::default().text_color(rgb(c)).into());
+    let styles = TextViewStyles {
+        heading: Some(color(0xff0000)),
+        heading1: Some(color(0x0000ff)),
+        ..Default::default()
+    };
+    text_view().markdown("# Big\n\n## Small").styles(styles)
+}
+
+#[test]
+fn typed_part_styles_reach_headings_in_order() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<TypedHeadings>(),
+    ))
+    .unwrap();
+    app.wait_for("Small").unwrap();
+    let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color("text:Big"), Color(0x0000_ffff));
+    assert_eq!(color("text:Small"), Color(0xff00_00ff));
+}
+
+/// A quote whose part has a typed style (`StyleRefinement`, as a Rust app
+/// types it) or the same in declarations: either wins over the color the
+/// view gives quotes, which follows the theme.
+#[derive(Clone, PartialEq, Props)]
+struct QuoteProps {
+    typed: bool,
+}
+
+#[component]
+fn StyledQuote(props: QuoteProps) -> impl IntoElement {
+    use nsh_base::text_view::PartStyle;
+    use nsh_core::element::StyleRefinement;
+
+    let red = rgb(0xff0000);
+    let style = if props.typed {
+        StyleRefinement::default().text_color(red).into()
+    } else {
+        Style::default().with(
+            StyleKey::Color,
+            nsh_core::PropertyValue::Color(Some(red.into())),
+        )
+    };
+    let styles = TextViewStyles {
+        blockquote: Some(PartStyle(style)),
+        ..Default::default()
+    };
+    text_view().markdown("> quoted").styles(styles)
+}
+
+#[test]
+fn a_quotes_typed_part_style_wins_over_its_theme_color() {
+    for typed in [false, true] {
+        let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
+            StyledQuote,
+        >(move || QuoteProps { typed })))
+        .unwrap();
+        app.wait_for("quoted").unwrap();
+        assert_eq!(
+            app.screen().span_style("text:quoted").unwrap().color,
+            Color(0xff00_00ff),
+            "typed: {typed}"
+        );
+    }
+}
+
+/// `ParseContext::conversion_id`: one id for every callback of a
+/// conversion, another for each conversion.
+mod conversion_ids {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::{BTreeMap, HashMap, HashSet},
+        rc::Rc,
+        sync::{Arc, Mutex},
+    };
+
+    use nsh_base::{
+        MarkdownExtension, MarkdownPlugin, MarkdownPlugins,
+        text_view::{
+            Block, ConversionId, CustomNode, Inline, ParseContext, Parser, mdast::Node, text_view,
+        },
+    };
+    use nsh_core::prelude::*;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    /// The callbacks a plugin saw: the node's source and the conversion.
+    type Seen = Arc<Mutex<Vec<(String, ConversionId)>>>;
+
+    /// Notes every node offered; reads a quote's blocks itself, and an
+    /// inline code's text with a parser of its own (a conversion inside a
+    /// callback).
+    struct Note(Seen);
+
+    impl Note {
+        fn note(&self, node: &Node, cx: &ParseContext<'_>) {
+            let source = cx.node_source(node).unwrap_or_default().to_owned();
+            self.0.lock().unwrap().push((source, cx.conversion_id()));
+        }
+    }
+
+    impl MarkdownPlugin for Note {
+        fn name(&self) -> &str {
+            "note-conversions"
+        }
+
+        fn block(&self, node: &Node, cx: &mut ParseContext<'_>) -> Option<Block> {
+            self.note(node, cx);
+            let Node::Blockquote(quote) = node else {
+                return None;
+            };
+            let children = cx.blocks(&quote.children);
+            Some(Block::Custom(
+                CustomNode::new("quote").with_children(children),
+            ))
+        }
+
+        fn inline(&self, node: &Node, cx: &mut ParseContext<'_>) -> Option<Inline> {
+            self.note(node, cx);
+            let Node::InlineCode(code) = node else {
+                return None;
+            };
+            let inner = Parser::new()
+                .plugin(Note(self.0.clone()))
+                .markdown(&code.value);
+            Some(Inline::Custom(
+                CustomNode::new("nested").with_children(inner.blocks),
+            ))
+        }
+    }
+
+    const SOURCE: &str = "Intro **bold**[^a].\n\n:::note\n\nInside *it*.\n\n:::\n\n> Quoted _text_.\n\n- An item\n\n[^a]: A *footnote*.\n";
+
+    fn parser(seen: &Seen) -> Parser {
+        Parser::new()
+            .extension(MarkdownExtension::container("note", "note"))
+            .plugin(Note(seen.clone()))
+    }
+
+    /// The ids of `seen`, each with the sources it saw, in order.
+    fn by_id(seen: &Seen) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::<String, Vec<String>>::new();
+        for (source, id) in seen.lock().unwrap().iter() {
+            out.entry(format!("{id:?}"))
+                .or_default()
+                .push(source.clone());
+        }
+        out
+    }
+
+    #[test]
+    fn every_callback_of_a_conversion_has_its_id() {
+        let seen = Seen::default();
+        parser(&seen).markdown(SOURCE);
+        let seen = seen.lock().unwrap();
+        let first = seen[0].1;
+        assert!(seen.iter().all(|(_, id)| *id == first), "{seen:#?}");
+        // Inside a container, in a quote's blocks the plugin read, in a
+        // footnote.
+        for part in ["*it*", "_text_", "*footnote*", "An item"] {
+            assert!(seen.iter().any(|(s, _)| s == part), "{part}: {seen:#?}");
+        }
+    }
+
+    #[test]
+    fn each_conversion_has_an_id_of_its_own() {
+        let seen = Seen::default();
+        let parser = parser(&seen);
+        // The same source, at the same address.
+        parser.markdown(SOURCE);
+        let count = seen.lock().unwrap().len();
+        parser.markdown(SOURCE);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2 * count);
+        assert_ne!(seen[0].1, seen[count].1);
+        assert!(seen[..count].iter().all(|(_, id)| *id == seen[0].1));
+        assert!(seen[count..].iter().all(|(_, id)| *id == seen[count].1));
+    }
+
+    #[test]
+    fn a_conversion_inside_a_callback_has_its_own_id() {
+        let seen = Seen::default();
+        parser(&seen).markdown("Before `**inner**` after *outer*.");
+        let seen = seen.lock().unwrap();
+        let outer = seen[0].1;
+        // The paragraph and the strong text of the inline code's text.
+        let inner: Vec<_> = seen.iter().filter(|(s, _)| s == "**inner**").collect();
+        assert_eq!(inner.len(), 2, "{seen:#?}");
+        assert_ne!(inner[0].1, outer);
+        assert_eq!(inner[0].1, inner[1].1);
+        // The outer conversion goes on with its id.
+        let after = seen.iter().find(|(s, _)| s == "*outer*").unwrap();
+        assert_eq!(after.1, outer);
+    }
+
+    #[test]
+    fn a_long_text_read_in_parts_is_one_conversion() {
+        let seen = Seen::default();
+        // Long enough to be read a part at a time; no container or
+        // definition, which have it read whole.
+        let long = "A paragraph with *emphasis*.\n\n".repeat(4000);
+        Parser::new().plugin(Note(seen.clone())).markdown(&long);
+        let ids = by_id(&seen);
+        assert_eq!(ids.len(), 1);
+        let seen = ids.values().next().unwrap();
+        assert_eq!(seen.iter().filter(|s| *s == "*emphasis*").count(), 4000);
+    }
+
+    /// The plugin of the user docs: abbreviations (`*[HTML]: HyperText
+    /// Markup Language` lines anywhere in the text) worked out once per
+    /// conversion, consulted for every text node.
+    type Terms = Rc<HashMap<String, String>>;
+
+    #[derive(Default)]
+    struct Abbreviations {
+        last: RefCell<Option<(ConversionId, Terms)>>,
+        /// How many times the source was read for them.
+        reads: Rc<Cell<usize>>,
+    }
+
+    impl Abbreviations {
+        fn of(&self, cx: &ParseContext<'_>) -> Terms {
+            let mut last = self.last.borrow_mut();
+            if let Some((id, terms)) = &*last
+                && *id == cx.conversion_id()
+            {
+                return terms.clone();
+            }
+            self.reads.set(self.reads.get() + 1);
+            let terms: Terms = Rc::new(
+                cx.source()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("*[")?.split_once("]: "))
+                    .map(|(term, title)| (term.to_owned(), title.to_owned()))
+                    .collect(),
+            );
+            *last = Some((cx.conversion_id(), terms.clone()));
+            terms
+        }
+    }
+
+    impl MarkdownPlugin for Abbreviations {
+        fn name(&self) -> &str {
+            "abbreviations"
+        }
+
+        /// The lines that define them are not shown.
+        fn block(&self, node: &Node, cx: &mut ParseContext<'_>) -> Option<Block> {
+            let source = cx.node_source(node)?;
+            (matches!(node, Node::Paragraph(_)) && source.lines().all(|l| l.starts_with("*[")))
+                .then(|| Block::Custom(CustomNode::new("abbreviations")))
+        }
+
+        /// A text that is an abbreviation is one, with its title.
+        fn inline(&self, node: &Node, cx: &mut ParseContext<'_>) -> Option<Inline> {
+            let Node::Text(text) = node else {
+                return None;
+            };
+            let terms = self.of(cx);
+            let title = terms.get(text.value.trim())?;
+            Some(Inline::Custom(
+                CustomNode::new("abbr")
+                    .with_text(text.value.clone())
+                    .with_attribute("title", title.clone()),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_plugin_works_out_the_source_once_per_conversion() {
+        let plugin = Abbreviations::default();
+        let reads = plugin.reads.clone();
+        let parser = Parser::new().plugin(plugin);
+        let source = "*HTML* and *CSS*, then *HTML* again.\n\n- *CSS*\n- *JS*\n\n*[HTML]: HyperText Markup Language\n*[CSS]: Cascading Style Sheets\n";
+        let document = parser.markdown(source);
+        assert_eq!(reads.get(), 1);
+        let abbrs = format!("{document:?}").matches("\"abbr\"").count();
+        assert_eq!(abbrs, 4);
+        // The same text again, and another: read again each time, never
+        // with what an earlier conversion found.
+        parser.markdown(source);
+        assert_eq!(reads.get(), 2);
+        let other = parser.markdown("*HTML*\n\n*[HTML]: Hypertext\n");
+        assert_eq!(reads.get(), 3);
+        assert!(format!("{other:?}").contains("Hypertext"));
+        assert!(!format!("{other:?}").contains("HyperText Markup"));
+    }
+
+    static SHARED: Mutex<Option<Seen>> = Mutex::new(None);
+
+    /// Two views of the same text, given at the same address, sharing a
+    /// plugin.
+    #[component]
+    fn TwoViews() -> impl IntoElement {
+        let seen = SHARED.lock().unwrap().clone().unwrap();
+        provide_context(MarkdownPlugins::new().with(Note(seen)));
+        view()
+            .child(text_view().markdown("Shared *text*."))
+            .child(text_view().markdown("Shared *text*."))
+    }
+
+    #[test]
+    fn views_sharing_a_plugin_read_in_conversions_of_their_own() {
+        let seen = Seen::default();
+        *SHARED.lock().unwrap() = Some(seen.clone());
+        let mut app =
+            Headless::start(EngineConfig::new(nsh_testing::windowed_root::<TwoViews>())).unwrap();
+        app.wait_for("Shared text.").unwrap();
+        // One conversion saw one view's nodes only.
+        let one = {
+            let seen = Seen::default();
+            Parser::new()
+                .plugin(Note(seen.clone()))
+                .markdown("Shared *text*.");
+            seen.lock()
+                .unwrap()
+                .iter()
+                .map(|(s, _)| s.clone())
+                .collect::<Vec<_>>()
+        };
+        let ids = by_id(&seen);
+        assert!(ids.len() >= 2, "{ids:#?}");
+        assert!(ids.values().all(|s| *s == one), "{ids:#?}");
+        let distinct: HashSet<_> = ids.keys().collect();
+        assert_eq!(distinct.len(), ids.len());
+    }
+}
+
+/// A paragraph with a link and `items` as its context menu; the presses
+/// and choices it reported, on screen.
+fn link_menu(items: Option<Vec<TextViewMenuItem>>) -> impl IntoElement {
+    let heard = signal(Vec::<String>::new());
+    let doc = text_view()
+        .markdown("Read [the guide](https://example.com/guide) today.")
+        .on_link_press(move |e: &TextViewLinkPressEvent| {
+            let line = format!("press {}", e.url);
+            heard.update(|h| h.push(line));
+        })
+        .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
+            let line = format!("{} {}", e.id, e.url.as_deref().unwrap_or("-"));
+            heard.update(|h| h.push(line));
+        });
+    let doc = match items {
+        Some(items) => doc.context_menu(items),
+        None => doc,
+    };
+    view()
+        .child(doc)
+        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
+}
+
+#[component]
+fn DefaultLinkMenu() -> impl IntoElement {
+    link_menu(None)
+}
+
+#[component]
+fn AppLinkMenu() -> impl IntoElement {
+    link_menu(Some(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK).with_label("Open in Browser"),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new("quote").with_label("Quote"),
+    ]))
+}
+
+#[component]
+fn NoLinkMenu() -> impl IntoElement {
+    link_menu(Some(Vec::new()))
+}
+
+fn labels(app: &Headless) -> Vec<String> {
+    app.menu()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.label)
+        .collect()
+}
+
+#[test]
+fn a_right_click_on_a_link_offers_to_open_or_copy_it() {
+    let mut app = desktop::<DefaultLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert_eq!(labels(&app), ["Open Link", "Copy Link"]);
+    app.choose_menu_item("Copy Link").unwrap();
+    app.wait_for("Heard: copyLink https://example.com/guide")
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://example.com/guide"),
+        "the URL was copied"
+    );
+    // Open does what a press does: the app hears the press.
+    app.right_click("the guide").unwrap();
+    app.choose_menu_item("Open Link").unwrap();
+    app.wait_for(
+        "Heard: copyLink https://example.com/guide, press https://example.com/guide, openLink https://example.com/guide",
+    )
+    .unwrap();
+}
+
+#[test]
+fn text_outside_links_keeps_the_platforms_menu_by_default() {
+    let mut app = desktop::<DefaultLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("text:Read the guide today.").unwrap();
+    assert!(app.menu().is_none(), "no menu of the view's");
+}
+
+#[test]
+fn the_apps_items_join_the_menu_everywhere_and_report_where() {
+    let mut app = desktop::<AppLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert_eq!(labels(&app), ["Open in Browser", "Copy Link", "Quote"]);
+    app.choose_menu_item("Quote").unwrap();
+    app.wait_for("Heard: quote https://example.com/guide")
+        .unwrap();
+    // Outside the link: the app's item alone, with no URL.
+    app.right_click("text:Read the guide today.").unwrap();
+    assert_eq!(labels(&app), ["Quote"]);
+    app.choose_menu_item("Quote").unwrap();
+    app.wait_for("Heard: quote https://example.com/guide, quote -")
+        .unwrap();
+}
+
+#[test]
+fn no_items_leave_a_links_right_click_to_the_platform() {
+    let mut app = desktop::<NoLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert!(app.menu().is_none());
+}
+
+#[component]
+fn DeferredMixedList() -> impl IntoElement {
+    let markdown = (0..350)
+        .map(|i| {
+            if i % 7 == 3 {
+                format!(
+                    "{}. A long entry {i} that wraps past the width of the view, with *emphasis*, **strong** text and `inline code` along the way to a second line",
+                    i + 1
+                )
+            } else {
+                format!("{}. Entry **{i}** with *style* and `code`", i + 1)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll().size_full().test_id("history").child(
+        view()
+            .flex_col()
+            .child(view().h(px(1.0)).test_id("start"))
+            .child(text_view().markdown(markdown).selectable(true))
+            .child(view().h(px(1.0)).test_id("end")),
+    )
+}
+
+#[test]
+fn a_deferred_run_is_as_tall_as_its_rows() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DeferredMixedList,
+    >()))
+    .unwrap();
+    app.wait_for("Entry 1 with style and code").unwrap();
+    // The distance from above the view to below it, before and after
+    // a scroll to the end shows every run.
+    let height = |app: &Headless| {
+        let screen = app.screen();
+        let start = screen.layout("id:start").unwrap().unwrap().bounds;
+        let end = screen.layout("id:end").unwrap().unwrap().bounds;
+        f32::from(end.origin.y - start.origin.y)
+    };
+    let deferred = height(&app);
+    app.scroll("id:history", px(20000.)).unwrap();
+    app.settle();
+    assert!(app.shows("340."), "every run is shown");
+    let shown = height(&app);
+    assert!(
+        (deferred - shown).abs() <= 1.0,
+        "deferred {deferred}pt, shown {shown}pt"
+    );
+}
+
+/// Images alone in aligned blocks: a centered `<p>`, a right-aligned one,
+/// and a README's `<div align="center">` around Markdown.
+#[component]
+fn AlignedImages() -> impl IntoElement {
+    view().w(px(300.0)).child(text_view().markdown(concat!(
+        "<p align=\"center\"><img src=\"https://example.com/a.png\" alt=\"Middle\" width=\"40\" height=\"10\"></p>\n\n",
+        "<p align=\"right\"><img src=\"https://example.com/b.png\" alt=\"End\" width=\"40\" height=\"10\"></p>\n\n",
+        "<div align=\"center\">\n\n# Title\n\n<img src=\"https://example.com/c.png\" alt=\"Logo\" width=\"40\" height=\"10\">\n\n</div>\n\n",
+        "<p><img src=\"https://example.com/d.png\" alt=\"Start\" width=\"40\" height=\"10\"></p>\n",
+    )))
+}
+
+#[test]
+fn images_line_up_as_their_block_aligns() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        AlignedImages,
+    >()))
+    .unwrap();
+    app.wait_for("label:Start").unwrap();
+    let x = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        let nodes = app.screen().layout_nodes();
+        nodes.iter().find(|n| n.id == id).unwrap().bounds
+    };
+    let start = x("label:Start");
+    let middle = x("label:Middle");
+    let end = x("label:End");
+    let logo = x("label:Logo");
+    assert_eq!(start.origin.x, px(0.0), "{start:?}");
+    let center = |b: Bounds<Points>| b.origin.x + b.size.width / 2.0;
+    assert!((center(middle) - px(150.0)).abs() < px(1.0), "{middle:?}");
+    assert!((center(logo) - px(150.0)).abs() < px(1.0), "{logo:?}");
+    assert!(
+        (end.origin.x + end.size.width - px(300.0)).abs() < px(1.0),
+        "{end:?}"
+    );
+}
+
+#[component]
+fn TextViewDragging() -> impl IntoElement {
+    let log = signal(String::new());
+    view()
+        .flex_1()
+        .items_start()
+        .child(
+            text_view()
+                .selectable(true)
+                .markdown("Hello dragging world")
+                .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                    log.update(|s| {
+                        if !s.is_empty() {
+                            s.push(';');
+                        }
+                        s.push_str(&format!("{}:{}", e.text, e.dragging));
+                    });
+                }),
+        )
+        .child(text(move || format!("Log {}", log.get())))
+}
+
+#[test]
+fn text_view_selection_change_forwards_dragging_state() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<TextViewDragging>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Hello dragging world").unwrap();
+    app.drag(
+        "Hello dragging world",
+        point(px(50.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let line = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Log "))
+        .expect("log text")
+        .trim_start_matches("Log ")
+        .to_string();
+    let events: Vec<(&str, bool)> = line
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (t, d) = item.rsplit_once(':').unwrap();
+            (t, d == "true")
+        })
+        .collect();
+    assert!(
+        events.iter().any(|(t, d)| !t.is_empty() && *d),
+        "expected TextView dragging=true mid-drag, got {events:?}"
+    );
+    let &(final_text, final_dragging) = events.last().expect("final event");
+    assert!(!final_text.is_empty(), "got {events:?}");
+    assert!(
+        !final_dragging,
+        "expected dragging=false after release, got {events:?}"
+    );
+}
+
+/// Tasks of every combination of states, nested two deep under checked
+/// and unchecked parents.
+#[component]
+fn NestedTasks() -> impl IntoElement {
+    text_view().markdown(
+        "- [x] Done parent\n  - [ ] Open child\n    - [x] Done grandchild\n      - [ ] Open great\n  - [x] Done child\n  - Plain child\n- [ ] Open parent\n  - [x] Done under open\n  - [ ] Open under open",
+    )
+}
+
+#[test]
+fn a_checked_tasks_style_stays_on_its_own_text() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<NestedTasks>(),
+    ))
+    .unwrap();
+    app.wait_for("Open under open").unwrap();
+    let style = |text: &str| app.screen().span_style(&format!("text:{text}")).unwrap();
+    let open = style("Open parent");
+    let done = style("Done parent");
+    assert!(done.decoration.line_through);
+    assert!(!open.decoration.line_through);
+    assert_ne!(done.color, open.color);
+    for text in ["Open child", "Open great", "Plain child", "Open under open"] {
+        let s = style(text);
+        assert!(!s.decoration.line_through, "{text} is struck through");
+        assert_eq!(s.color, open.color, "{text} is muted");
+    }
+    for text in ["Done grandchild", "Done child", "Done under open"] {
+        let s = style(text);
+        assert!(s.decoration.line_through, "{text} is not struck through");
+        assert_eq!(s.color, done.color, "{text} is not muted");
     }
 }

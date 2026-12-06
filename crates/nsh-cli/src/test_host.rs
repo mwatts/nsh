@@ -28,11 +28,15 @@ const CONNECT: Duration = Duration::from_secs(60);
 /// Starts the apps tests open on `target`'s host; `browser` is the one
 /// `--target web` runs them in (else the one found on this machine); `fps`
 /// has the host log its performance monitor's readings; `device` is the iOS
-/// simulator (name or UDID); `display` (one-based) is the display the
+/// simulator (name or UDID) or the Android device (its serial); `display` (one-based) is the display the
 /// macOS and GPUI hosts open their windows on (by default a secondary one
 /// when there is one: [`opens_on_a_display`]); `foreground` lets the apps of the
 /// hosts that run them in the background ([`runs_in_background`]) become the
 /// active app.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the flags of `nsh test --target`, one each"
+)]
 pub(crate) fn starter(
     target: Target,
     browser: Option<&Path>,
@@ -41,6 +45,7 @@ pub(crate) fn starter(
     device: Option<&str>,
     display: Option<usize>,
     foreground: bool,
+    release: bool,
 ) -> anyhow::Result<StartHost> {
     if browser.is_some() && target != Target::Web {
         anyhow::bail!("--browser goes with --target web");
@@ -53,8 +58,8 @@ pub(crate) fn starter(
     {
         anyhow::bail!("--fps goes with --target linux, macos, windows or ios");
     }
-    if device.is_some() && target != Target::Ios {
-        anyhow::bail!("--device goes with --target ios");
+    if device.is_some() && !matches!(target, Target::Ios | Target::Android) {
+        anyhow::bail!("--device goes with --target ios or android");
     }
     if display.is_some() && !opens_on_a_display(target) {
         anyhow::bail!("{DISPLAY_TARGETS}");
@@ -63,9 +68,9 @@ pub(crate) fn starter(
         anyhow::bail!("{FOREGROUND_TARGETS}");
     }
     match target {
-        Target::Web => return crate::test_web::starter(browser),
-        Target::Ios => return crate::test_ios::starter(work, fps, device),
-        Target::Android => return crate::test_android::starter(work),
+        Target::Web => return crate::test_web::starter(browser, release),
+        Target::Ios => return crate::test_ios::starter(work, fps, device, release),
+        Target::Android => return crate::test_android::starter(work, device, release),
         _ => {}
     }
     if !matches!(
@@ -79,8 +84,10 @@ pub(crate) fn starter(
     // Built (in a checkout) or found once, before the first test.
     let host = crate::runtime::test_host(target.platform())?;
     Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
-        start(target, &host, entry, options, fps, display, foreground)
-            .map(|h| Box::new(h) as Box<dyn Host>)
+        start(
+            target, &host, entry, options, fps, display, foreground, release,
+        )
+        .map(|h| Box::new(h) as Box<dyn Host>)
     }))
 }
 
@@ -177,6 +184,10 @@ impl Drop for TestHost {
 }
 
 /// Builds `entry`, serves it in a test session and starts `host` on it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the flags of `nsh test --target`, one each"
+)]
 fn start(
     target: Target,
     host: &Path,
@@ -185,8 +196,9 @@ fn start(
     fps: bool,
     display: Option<usize>,
     foreground: bool,
+    release: bool,
 ) -> Result<TestHost, String> {
-    let server = serve(entry, options)?;
+    let server = serve(entry, options, release, target)?;
     let entry = resolve(entry)?;
     if matches!(
         target,
@@ -194,7 +206,8 @@ fn start(
     ) {
         crate::package::note_hidden_main_window(&entry);
     }
-    let dir = entry.parent().unwrap_or(Path::new("."));
+    let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
+    let dir = app_dir.as_path();
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
     // A fresh data directory: what the app keeps (its storage) starts empty
     // in every test, as headless runs' does.
@@ -298,20 +311,36 @@ fn resolve(entry: &Path) -> Result<std::path::PathBuf, String> {
 /// serves it (the app's assets, its log lines shown as `nsh run` shows
 /// them); for an app of Rust only, the host's own root, which its
 /// development host is built with.
-pub(crate) fn serve(entry: &Path, options: &HostOptions) -> Result<DevServer, String> {
+pub(crate) fn serve(
+    entry: &Path,
+    options: &HostOptions,
+    release: bool,
+    target: Target,
+) -> Result<DevServer, String> {
     let entry = &resolve(entry)?;
+    let android_id = if target == Target::Android {
+        let config = crate::package::read_config(entry).map_err(|e| format!("{e:#}"))?;
+        config
+            .id
+            .as_deref()
+            .map(crate::android::derive_application_id)
+            .transpose()
+            .map_err(|e| format!("{e:#}"))?
+    } else {
+        None
+    };
     let root = crate::rust_app::is_root(entry);
     let built = if root {
         None
     } else {
-        Some(build::compile(entry, false).map_err(|e| e.plain)?)
+        Some(build::compile_with_id(entry, release, android_id.as_deref()).map_err(|e| e.plain)?)
     };
     // The media files a literal `asset:/` URL names, from where the build
     // named the imported ones: the app's directory, as a package has them.
     let dir = built
         .as_ref()
         .and_then(|built| built.asset_root.clone())
-        .unwrap_or_else(|| entry.parent().unwrap_or(Path::new(".")).to_path_buf());
+        .unwrap_or_else(|| nsh_bundler::app_dir::app_dir_of(entry));
     let trace = options.trace.clone();
     let server = DevServer::start(
         "127.0.0.1:0".parse().expect("an address"),
@@ -366,8 +395,10 @@ pub(crate) fn serve(entry: &Path, options: &HostOptions) -> Result<DevServer, St
         built.source_map,
         AppInfo {
             capabilities,
-            id: crate::package::app_id(entry).ok(),
+            url_schemes: built.url_schemes,
+            id: android_id.or_else(|| crate::package::app_id(entry).ok()),
             window: crate::package::window_json(entry),
+            application: crate::package::application_json(entry),
         },
         None,
         built.ui_sets,
@@ -403,13 +434,70 @@ pub(crate) fn indented(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_test_publish_keeps_url_claims_and_uses_the_android_id() {
+        use nsh_dev::protocol::{PROTOCOL_VERSION, ServerMessage, WS_PATH};
+        use tungstenite::Message;
+        let dir =
+            std::env::temp_dir().join(format!("nsh-native-test-claims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{"id":"com.my-app.1x","schemes":["Claim-Test"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+        let server = serve(
+            &dir.join("App.tsx"),
+            &HostOptions::default(),
+            false,
+            Target::Android,
+        )
+        .unwrap();
+        let (mut socket, _) =
+            tungstenite::connect(format!("ws://{}{WS_PATH}", server.local_addr())).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        socket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": PROTOCOL_VERSION,
+                    "bytecode_version": "source-fallback",
+                    "device": "claims-test",
+                    "ui_sets": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+        loop {
+            if let Message::Text(text) = socket.read().unwrap()
+                && let Ok(ServerMessage::Bundle {
+                    app_id,
+                    url_schemes,
+                    ..
+                }) = serde_json::from_str(&text)
+            {
+                assert_eq!(url_schemes, ["claim-test"]);
+                assert_eq!(app_id.as_deref(), Some("com.my_app.a1x"));
+                break;
+            }
+        }
+        let _ = socket.close(None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// `--foreground` goes with the hosts that run apps in the background:
     /// the other targets refuse it before anything is built or started.
     #[test]
     fn foreground_is_for_the_hosts_that_run_in_the_background() {
         for target in [Target::Tui, Target::Web, Target::Ios, Target::Android] {
             assert!(!runs_in_background(target), "{target:?}");
-            let err = starter(target, None, Path::new("."), false, None, None, true).err();
+            let err = starter(target, None, Path::new("."), false, None, None, true, false).err();
             assert_eq!(
                 err.map(|e| e.to_string()).as_deref(),
                 Some(FOREGROUND_TARGETS),
@@ -434,7 +522,17 @@ mod tests {
             Target::Android,
         ] {
             assert!(!opens_on_a_display(target), "{target:?}");
-            let err = starter(target, None, Path::new("."), false, None, Some(2), false).err();
+            let err = starter(
+                target,
+                None,
+                Path::new("."),
+                false,
+                None,
+                Some(2),
+                false,
+                false,
+            )
+            .err();
             assert_eq!(
                 err.map(|e| e.to_string()).as_deref(),
                 Some(DISPLAY_TARGETS),
@@ -446,10 +544,10 @@ mod tests {
         }
     }
 
-    /// `--device` names an iOS simulator: the other targets refuse it before
-    /// anything is built or started.
+    /// `--device` names an iOS simulator or an Android device: the other
+    /// targets refuse it before anything is built or started.
     #[test]
-    fn device_is_for_the_ios_host_only() {
+    fn device_is_for_the_mobile_hosts_only() {
         for target in [
             Target::Macos,
             Target::Linux,
@@ -457,7 +555,6 @@ mod tests {
             Target::Gpui,
             Target::Tui,
             Target::Web,
-            Target::Android,
         ] {
             let err = starter(
                 target,
@@ -467,11 +564,12 @@ mod tests {
                 Some("iPhone 16"),
                 None,
                 false,
+                false,
             )
             .err();
             assert_eq!(
                 err.map(|e| e.to_string()).as_deref(),
-                Some("--device goes with --target ios"),
+                Some("--device goes with --target ios or android"),
                 "{target:?}"
             );
         }

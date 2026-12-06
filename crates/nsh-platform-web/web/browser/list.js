@@ -26,8 +26,17 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
       const next = props.each ?? [], old = previous ?? [];
       if (old.length && old !== next) {
         let start = 0, end = old.length, nextEnd = next.length;
-        while (start < end && start < nextEnd && old[start] === next[start]) start++;
-        while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
+        const keyed = typeof props.keyExtractor === "function";
+        const same = (i, j) => {
+          if (old[i] === next[j]) return true;
+          if (!keyed) return false;
+          try {
+            const a = props.keyExtractor(old[i], i), b = props.keyExtractor(next[j], j);
+            return a === b;
+          } catch { return false; }
+        };
+        while (start < end && start < nextEnd && same(start, start)) start++;
+        while (end > start && nextEnd > start && same(end - 1, nextEnd - 1)) { end--; nextEnd--; }
         if (end !== start || nextEnd !== start) {
           splices.push([start, end - start, nextEnd - start]);
           reactive.untracked(() => { for (const cell of state.cells.values()) { const i = cell.index(); if (i >= end) cell.index.set(i + nextEnd - end); } });
@@ -60,7 +69,7 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
     if ("empty" in props) {
       let empty;
       reactive.renderEffect(() => {
-        if (!(props.each?.length)) { if (!empty) { empty = extra("empty"); state.extras.push(empty); } }
+        if (!(state.items()?.length)) { if (!empty) { empty = extra("empty"); state.extras.push(empty); } }
         else if (empty) { remove(node, empty); state.extras.splice(state.extras.indexOf(empty), 1); empty = null; }
       });
     }
@@ -71,7 +80,7 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
         const [first, last] = state.latest, [before, after] = state.reported;
         if (first === before && last === after) return;
         state.reported = state.latest;
-        const each = props.each ?? [], viewableItems = [], changed = [];
+        const each = state.items() ?? [], viewableItems = [], changed = [];
         const token = (index, isViewable) => {
           const item = each[index];
           const key = typeof props.keyExtractor === "function" ? props.keyExtractor(item, index) : String(item?.key ?? item?.id ?? index);
@@ -102,6 +111,7 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
         try {
         const existing = state.cells.get(slotId);
         if (existing) { existing.index.set(first); continue; }
+        if (first >= reactive.untracked(() => state.items().length)) continue;
         const entry = reactive.runWithOwner(state.owner, () => reactive.root(dispose => {
           const index = reactive.signal(first);
           let previous;
@@ -114,7 +124,7 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
               let separator, made = false;
               const owner = reactive.getOwner();
               rt.insert(cell, () => {
-                if (index() >= (state.props.each?.length ?? 0) - 1) return content;
+                if (index() >= (state.items()?.length ?? 0) - 1) return content;
                 if (!made) { separator = reactive.runWithOwner(owner, () => slot(state.props.separator)); made = true; }
                 return state.props.inverted ? [separator, content] : [content, separator];
               });

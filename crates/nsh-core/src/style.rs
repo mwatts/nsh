@@ -9,8 +9,9 @@ use taffy::{
 use crate::{
     css,
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, Cursor, Effects, Filter, GlassEffect, Gradient,
-        KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition, TransitionProps,
+        BackdropMaterial, BlendMode, BoxShadow, ClipInset, Cursor, Effects, Filter, GlassEffect,
+        Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition,
+        TransitionProps,
     },
     element::PropEnum,
     geometry::{
@@ -721,8 +722,9 @@ pub struct ViewStyle {
     pub transform: Transform,
     /// `tintColor`: recolors an image's opaque pixels.
     pub tint_color: Option<Color>,
-    /// `accentColor`: the color a system control shows its state in (a
-    /// switch's track when on); the control's own when `None`.
+    /// `accentColor`: the color a system control shows its state in, which
+    /// a native component gets as its `accentColor` prop (a system switch's
+    /// track when on, for example); the control's own when `None`.
     pub accent_color: Option<Color>,
     /// Android's material shadow: the node's `android={{ elevation }}` prop,
     /// not a style.
@@ -746,6 +748,9 @@ pub struct ViewStyle {
     pub glass_tint_color: Option<Color>,
     /// The macOS backdrop from `macos={{ backdrop }}`, projected at mount time.
     pub macos_backdrop: Option<MacOsBackdrop>,
+    /// The Windows backdrop from `windows={{ backdrop }}`, projected at
+    /// mount time.
+    pub windows_backdrop: Option<crate::WindowsBackdrop>,
     /// `outline*`.
     pub outline: Outline,
     /// `visibility: "hidden"`: not drawn and not touchable, still laid out.
@@ -756,6 +761,19 @@ pub struct ViewStyle {
     pub transition: Option<Transition>,
     /// `animation*`: a keyframe animation runs.
     pub animation: Option<KeyframeAnimation>,
+    /// In a terminal, the layout gave the view one row of its
+    /// accessibility label in place of its content (an icon button whose
+    /// icon a terminal leaves out): the platform draws the label there, and
+    /// on no other view. Not a style: the core sets it at mount time,
+    /// always `false` off a terminal.
+    pub shows_label: bool,
+    /// In a terminal, the label the layout gave the view
+    /// ([`Self::shows_label`]) is a popup trigger's arrow alone (`▾`): the
+    /// words it is flush against (a split button's main action) say what
+    /// it opens. Another popup trigger's label is its name and the arrow.
+    /// Not a style: the core sets it at mount time, always `false` off a
+    /// terminal.
+    pub label_arrow_only: bool,
 }
 
 /// `transformOrigin`: the point transforms rotate and scale around.
@@ -1033,6 +1051,12 @@ impl ViewStyle {
         }
     }
 
+    /// `clipPath`: the shape everything the view draws is clipped to.
+    #[inline]
+    pub fn clip_path(&self) -> Option<&ClipInset> {
+        self.effects.as_deref().and_then(|e| e.clip_path.as_ref())
+    }
+
     /// The radius of each corner (before fitting them to a size with
     /// [`CornerRadii::fit`]).
     pub fn radii(&self) -> CornerRadii {
@@ -1080,11 +1104,14 @@ impl ViewStyle {
         glass_effect: GlassEffect::None,
         glass_tint_color: None,
         macos_backdrop: None,
+        windows_backdrop: None,
         outline: Outline::NONE,
         hidden: false,
         cursor: Cursor::Auto,
         transition: None,
         animation: None,
+        shows_label: false,
+        label_arrow_only: false,
     };
 }
 
@@ -1119,6 +1146,13 @@ pub struct TextStyle {
     /// kept right to left, rather than the start or the end (`start`,
     /// `end`), which right to left is the other side.
     pub text_align_physical: bool,
+    /// How far the first line of each paragraph starts from the leading
+    /// edge (`textIndent`); `None` inherits. A negative value is 0: the
+    /// first line does not hang into the margin.
+    pub text_indent: Option<Points>,
+    /// The same in ems of this node's font size (`"2em"`); overrides
+    /// `text_indent` when set after it.
+    pub text_indent_em: Option<f32>,
     /// Font family; `None` inherits (the system font at the root).
     pub font_family: Option<FontFamily>,
     /// Italic (`fontStyle`).
@@ -1182,6 +1216,8 @@ impl TextStyle {
         line_height: None,
         text_align: None,
         text_align_physical: false,
+        text_indent: None,
+        text_indent_em: None,
         font_family: None,
         italic: None,
         letter_spacing: None,
@@ -1796,7 +1832,7 @@ macro_rules! style_keys {
 style_keys! {
     Display = "display": Layout "\"flex\" | \"grid\" | \"block\" | \"flow-root\" | \"none\"" "`flex` lays the children out in a row unless `flexDirection` (or a class) sets a direction, as in CSS; a view that sets no display lays them out in a column.",
     BoxSizing = "boxSizing": Layout "\"border-box\" | \"content-box\"" "The box that width and height include.",
-    Position = "position": Layout "\"relative\" | \"absolute\" | \"static\" | \"fixed\" | \"sticky\"" "`static` stays in flow and lets absolute descendants use the nearest positioned ancestor as their containing block. `fixed` lays an element out in its root view and mounts it above that root view's children. `sticky`: in the flow, and while its parent shows it stays `top` (in a horizontal scroll view `left`) from the start of the viewport of the scroll view around it, as far as the end of its parent's content box; it draws above its siblings of the same `zIndex`.",
+    Position = "position": Layout "\"relative\" | \"absolute\" | \"static\" | \"fixed\" | \"sticky\"" "`static` stays in flow and lets absolute descendants use the nearest positioned ancestor as their containing block. `fixed` lays an element out in its root view and mounts it above that root view's children. `sticky`: in the flow, and while its parent shows it stays `top` (in a horizontal scroll view `left`) from the start of the viewport of the scroll view around it, as far as the end of its parent's content box, or with `bottom` (`right`) at the viewport's end less the inset while its normal place is past it; it draws above its siblings of the same `zIndex`.",
     FlexDirection = "flexDirection": Layout "\"row\" | \"column\" | \"row-reverse\" | \"column-reverse\"",
     FlexWrap = "flexWrap": Layout "\"wrap\" | \"nowrap\" | \"wrap-reverse\"",
     Flex = "flex": Layout "number | \"none\" | \"auto\" | \"initial\" | (string & {})" "CSS's shorthand: `1` is `1 1 0`, `\"none\"` is `0 0 auto`, `\"auto\"` is `1 1 auto`, or grow, shrink and basis written out (`\"2 0 50%\"`).",
@@ -1843,9 +1879,10 @@ style_keys! {
     ZIndex = "zIndex": Layout "number" "Order among siblings (stable); also the native stacking order.",
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
-    Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`.",
+    Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
-    MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. Not drawn on Windows and GPUI.",
+    MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
+    ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
     GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26 and macOS 26 and later): the color the native glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
@@ -1855,7 +1892,7 @@ style_keys! {
     OutlineOffset = "outlineOffset": View "number" "Distance from the border edge (negative: inside).",
     Visibility = "visibility": View "\"visible\" | \"hidden\" | \"collapse\"" "Hidden views keep their space. On a nested text (a span), its characters keep their place, are not drawn, and are left out of copies and screen readers.",
     Cursor = "cursor": View "\"auto\" | \"default\" | \"context-menu\" | \"alias\" | \"copy\" | \"cell\" | \"pointer\" | \"text\" | \"vertical-text\" | \"wait\" | \"progress\" | \"help\" | \"crosshair\" | \"move\" | \"all-scroll\" | \"grab\" | \"grabbing\" | \"not-allowed\" | \"no-drop\" | \"zoom-in\" | \"zoom-out\" | \"col-resize\" | \"e-resize\" | \"w-resize\" | \"ew-resize\" | \"row-resize\" | \"n-resize\" | \"s-resize\" | \"ns-resize\" | \"ne-resize\" | \"nw-resize\" | \"se-resize\" | \"sw-resize\" | \"nesw-resize\" | \"nwse-resize\" | \"none\"" "The pointer over the view (pointers and desktops).",
-    TransitionProperty = "transitionProperty": View "string" "The properties that animate when they change (`\"opacity, transform\"`, `\"all\"`, `\"colors\"`).",
+    TransitionProperty = "transitionProperty": View "string" "The properties that animate when they change (`\"opacity, transform\"`, `\"all\"`, `\"colors\"`, `\"filter\"`, `\"clip-path\"`, `\"mask-image\"`).",
     TransitionDuration = "transitionDuration": View "number | `${number}ms` | `${number}s`" "Milliseconds as a number, or `\"150ms\"` / `\"0.2s\"`.",
     TransitionDelay = "transitionDelay": View "number | `${number}ms` | `${number}s`",
     TransitionTimingFunction = "transitionTimingFunction": View "\"linear\" | \"ease\" | \"ease-in\" | \"ease-out\" | \"ease-in-out\" | `cubic-bezier(${string})` | `spring(${string})`" "CSS's keywords and `cubic-bezier(x1, y1, x2, y2)` (a `y` outside 0..1 overshoots), or NSH's `spring(stiffness, damping)` / `spring(stiffness, damping, mass)`: a spring's physics (a mass of 1 by default) that times itself, lasting until it settles, so `transitionDuration` is not used.",
@@ -1910,7 +1947,7 @@ style_keys! {
     BorderStyle = "borderStyle": View "\"solid\" | \"dashed\" | \"dotted\" | \"none\" | \"hidden\"" "`none` and `hidden`: no border whatever the widths (they take no space).",
     BorderCurve = "borderCurve": View "\"circular\" | \"continuous\"" "`continuous`: corners whose curvature eases into the edges (iOS app icons).",
     TintColor = "tintColor": Image "ColorValue" "Recolors a template image.",
-    AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), a switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
+    AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), which a native component gets as its `accentColor` prop, such as a system switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
     ObjectFit = "objectFit": View "\"fill\" | \"contain\" | \"cover\" | \"none\" | \"scale-down\"" "CSS's `object-fit`: how an image or a video fits its box. Images cover it by default, videos are contained in it.",
     ObjectPosition = "objectPosition": Image "string" "Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position`: keywords, percentages and lengths (`\"top\"`, `\"left bottom\"`, `\"25% 75%\"`, `\"right 10px bottom 20%\"`). A covering image is cropped around it. Default the center.",
     BackfaceVisibility = "backfaceVisibility": View "\"visible\" | \"hidden\"" "`\"hidden\"`: invisible while turned away (3D rotations).",
@@ -1936,6 +1973,7 @@ style_keys! {
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
     TextAlign = "textAlign": Text "\"auto\" | \"left\" | \"center\" | \"right\" | \"justify\" | \"start\" | \"end\"" "`left` and `right` keep their sides in right-to-left layouts; `start` and `end` follow the direction.",
+    TextIndent = "textIndent": Text "number | `${number}em`" "CSS's `text-indent`: how far the first line of every paragraph starts from the block's leading edge, in points or in `em` of the font size; a negative value is 0 (the first line does not hang into the margin on every platform the same way). Default 0.",
     PlaceholderColor = "placeholderColor": Input "ColorValue" "An input's placeholder (`placeholder:text-*`).",
     SelectionColor = "selectionColor": Text "ColorValue" "An input's or a selectable text's selection highlight (`selection:bg-*`); iOS draws an input's caret in it too, unless `caretColor` is set (UIKit tints both with one color).",
     CaretColor = "caretColor": Input "ColorValue" "CSS's `caret-color`: an input's caret (`caret-*`); on iOS also its selection highlight (UIKit tints both with one color).",
@@ -2074,6 +2112,8 @@ pub enum PropertyValue {
     FontFamily(Option<FontFamily>),
     /// `letterSpacing`: points, or ems of the font size.
     LetterSpacing(Option<Points>, Option<OrderedFloat<f32>>),
+    /// `textIndent`: points, or ems of the font size.
+    TextIndent(Option<Points>, Option<OrderedFloat<f32>>),
     /// `fontSize`: points, or a multiple of the inherited font size.
     FontSize(Option<Points>, Option<OrderedFloat<f32>>),
     /// `textDecorationLine`.
@@ -2090,6 +2130,8 @@ pub enum PropertyValue {
     Shadows(Rc<[(BoxShadow, bool)]>),
     /// `backgroundImage`, `maskImage`.
     Gradients(Rc<[Gradient]>),
+    /// `clipPath` (`None`: `none`).
+    ClipPath(Option<ClipInset>),
     /// `filter`, `backdropFilter`, each with whether a `drop-shadow()`
     /// names its color.
     Filters(Rc<[(Filter, bool)]>),
@@ -2150,20 +2192,105 @@ impl PropertyValue {
 impl Eq for PropertyValue {}
 
 impl std::hash::Hash for PropertyValue {
-    /// The variant and its plain payloads: values that compare equal hash
-    /// alike (list payloads are only compared).
+    /// The variant and its payload: values that compare equal hash alike,
+    /// and values that differ (a width's points, a padding's) hash apart,
+    /// as the styles of Rust elements key their lowered rules by their
+    /// declarations, which differ in little else. Floats hash as
+    /// `OrderedFloat`s (`f32`'s `==` has `0.0 == -0.0`), taffy's lengths by
+    /// the bits they compare by, lists by their length (their items are
+    /// only compared). Every variant is matched, so a new one says how it
+    /// hashes.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
+        use std::mem::discriminant;
+
+        use PropertyValue as V;
+        /// A taffy length as it compares: its tag and its value's bits.
+        fn raw(length: taffy::CompactLength) -> (usize, u32) {
+            (length.tag(), length.value().to_bits())
+        }
+        discriminant(self).hash(state);
         match self {
-            PropertyValue::Number(n) | PropertyValue::Ms(n) => n.hash(state),
-            PropertyValue::Points(p) => OrderedFloat(p.0).hash(state),
-            PropertyValue::OptPoints(p) => p.map(|p| OrderedFloat(p.0)).hash(state),
-            PropertyValue::Color(c) => c.hash(state),
-            PropertyValue::Bool(b) => b.hash(state),
-            PropertyValue::OptBool(b) => b.hash(state),
-            PropertyValue::FontWeight(w) => w.hash(state),
-            PropertyValue::Deferred(s, _) => s.hash(state),
-            _ => {}
+            V::Default | V::CurrentColor => {}
+            V::Display(d) => discriminant(d).hash(state),
+            V::BoxSizing(b) => discriminant(b).hash(state),
+            V::Position(p, a, b) => (discriminant(p), a, b).hash(state),
+            V::FlexDirection(d) => discriminant(d).hash(state),
+            V::FlexWrap(w) => discriminant(w).hash(state),
+            V::Flex(grow, shrink, basis) => (grow, shrink, raw(basis.into_raw())).hash(state),
+            V::Number(n) | V::Ms(n) => n.hash(state),
+            V::OptNumber(n) => n.hash(state),
+            V::Dimension(d) => raw(d.into_raw()).hash(state),
+            V::Lpa(l) => raw(l.into_raw()).hash(state),
+            V::Lp(l) => raw(l.into_raw()).hash(state),
+            V::OptLpa(l) => l.map(|l| raw(l.into_raw())).hash(state),
+            V::OptLp(l) => l.map(|l| raw(l.into_raw())).hash(state),
+            V::Points(p) => p.hash(state),
+            V::OptPoints(p) => p.hash(state),
+            V::AlignContent(a) => (discriminant(&a.keyword), discriminant(&a.safety)).hash(state),
+            V::AlignItems(a) => a
+                .map(|a| (discriminant(&a.keyword), discriminant(&a.safety)))
+                .hash(state),
+            V::VerticalAlign(v) => v.hash(state),
+            V::OptBool(b) => b.hash(state),
+            V::Bool(b) => b.hash(state),
+            V::Color(c) => c.hash(state),
+            V::Deferred(s, _) => s.hash(state),
+            V::BorderStyle(s, b) => (discriminant(s), b).hash(state),
+            V::ObjectFit(f) => f.as_ref().map(discriminant).hash(state),
+            V::ObjectPosition(p) => {
+                (p.x.from_end, p.x.offset, p.y.from_end, p.y.offset).hash(state)
+            }
+            V::Transform(steps) => steps.len().hash(state),
+            V::TransformOrigin(o) => (o.x, o.y, o.z).hash(state),
+            V::FontWeight(w) => w.hash(state),
+            V::LineHeight(l) => {
+                discriminant(l).hash(state);
+                if let LineHeight::Points(Points(v)) | LineHeight::Multiple(v) | LineHeight::Em(v) =
+                    l
+                {
+                    OrderedFloat(*v).hash(state);
+                }
+            }
+            V::FontFamily(f) => f.hash(state),
+            V::LetterSpacing(p, n) | V::FontSize(p, n) | V::TextIndent(p, n) => (p, n).hash(state),
+            V::TextDecoration(d) => d.hash(state),
+            V::FontVariant(v) => v.hash(state),
+            V::TextShadow(s) => s
+                .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
+                .hash(state),
+            V::TextTransform(t) => t.hash(state),
+            V::TextAlign(a, b) => (a.as_ref().map(discriminant), b).hash(state),
+            V::Shadows(l) => l.len().hash(state),
+            V::Gradients(l) => l.len().hash(state),
+            V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
+            V::Filters(l) => l.len().hash(state),
+            V::GlassEffect(g) => discriminant(g).hash(state),
+            V::BlendMode(m) => discriminant(m).hash(state),
+            V::Cursor(c) => discriminant(c).hash(state),
+            V::TransitionProps(p) => p.0.hash(state),
+            V::Easing(e) => e.hash(state),
+            V::Spring(s) => [s.stiffness, s.damping, s.mass]
+                .map(OrderedFloat)
+                .hash(state),
+            V::Keyframes(k) => k.as_ref().map(discriminant).hash(state),
+            V::Iterations(n) | V::NumberOfLines(n) => n.hash(state),
+            V::Paint(p) => {
+                p.as_ref().map(discriminant).hash(state);
+                if let Some(SvgPaint::Color(c)) = p {
+                    c.hash(state);
+                }
+            }
+            V::Dashes(d) => d.as_deref().hash(state),
+            V::EnvLength(p, var) => (p, discriminant(var)).hash(state),
+            V::AlignVertical(p) => p.hash(state),
+            V::TextOverflow(m) => m.hash(state),
+            V::PointerEvents(p) => p.as_ref().map(discriminant).hash(state),
+            V::DecorationStyle(s) => s.hash(state),
+            V::GridTemplate(t) => t.0.0.len().hash(state),
+            V::GridTracks(l) => l.len().hash(state),
+            V::GridAutoFlow(f) => discriminant(f).hash(state),
+            V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
+            V::GridPlacement(p) => discriminant(p).hash(state),
         }
     }
 }
@@ -2879,9 +3006,12 @@ fn transition_properties(s: &str) -> Option<TransitionProps> {
             "border-radius" | "borderRadius" | "border-width" | "borderWidth" => {
                 TransitionProps::SHAPE
             }
+            "filter" => TransitionProps::FILTER,
+            "clip-path" | "clipPath" => TransitionProps::CLIP_PATH,
+            "mask-image" | "maskImage" | "-webkit-mask-image" | "mask" => TransitionProps::MASK,
             // Properties that do not animate natively.
-            "filter" | "backdrop-filter" | "display" | "visibility" | "content-visibility"
-            | "overlay" | "pointer-events" => 0,
+            "backdrop-filter" | "display" | "visibility" | "content-visibility" | "overlay"
+            | "pointer-events" => 0,
             _ => return None,
         };
     }
@@ -3305,6 +3435,20 @@ impl StyleKey {
                 };
                 PropertyValue::LetterSpacing(points, em)
             }
+            K::TextIndent => {
+                let (points, em) = match value {
+                    StyleValue::Str(s) if s.ends_with("em") && !s.ends_with("rem") => {
+                        let n = css::number(&s[..s.len() - 2]).ok_or(StyleError::InvalidValue)?;
+                        (None, Some(of(n)))
+                    }
+                    StyleValue::Str(s) => (
+                        Some(px(css::length(s).ok_or(StyleError::InvalidValue)?)),
+                        None,
+                    ),
+                    v => (opt_points(v)?, None),
+                };
+                PropertyValue::TextIndent(points, em)
+            }
             K::TextDecorationLine => PropertyValue::TextDecoration(match keyword(value)? {
                 None => None,
                 Some(words) => {
@@ -3419,6 +3563,10 @@ impl StyleKey {
             K::MaskImage => PropertyValue::Gradients(match keyword(value)? {
                 None | Some("none") => Rc::from([]),
                 Some(s) => css::gradients(s).ok_or(StyleError::InvalidValue)?.into(),
+            }),
+            K::ClipPath => PropertyValue::ClipPath(match keyword(value)? {
+                None | Some("none") => None,
+                Some(s) => Some(css::clip_inset(s).ok_or(StyleError::InvalidValue)?),
             }),
             K::Filter => PropertyValue::Filters(match keyword(value)? {
                 None => Rc::from([]),
@@ -4066,6 +4214,10 @@ impl Style {
                 self.text.text_align = *align;
                 self.text.text_align_physical = *physical;
             }
+            (K::TextIndent, V::TextIndent(points, em)) => {
+                self.text.text_indent = *points;
+                self.text.text_indent_em = em.map(|n| n.0);
+            }
 
             // Effects
             (K::BoxShadow, V::Shadows(layers)) => {
@@ -4084,6 +4236,10 @@ impl Style {
             (K::MaskImage, V::Gradients(list)) => {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.mask_images = list);
+            }
+            (K::ClipPath, V::ClipPath(clip)) => {
+                let clip = *clip;
+                self.edit_effects(|e| e.clip_path = clip);
             }
             (K::Filter, V::Filters(list)) => {
                 // A `drop-shadow()` without a color is the text color's.
@@ -5389,6 +5545,110 @@ mod tests {
             s.set("maskImage", StyleValue::Str("url(a.png)")),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    #[test]
+    fn clip_path_parses_css_inset_shapes() {
+        use crate::geometry::{Corners, Edges, px};
+        let clip = |v: &str| {
+            let mut s = Style::default();
+            s.set("clipPath", StyleValue::Str(v))
+                .map(|()| s.view.clip_path().copied())
+        };
+        let insets = |c: ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
+        // One to four edges as `margin` takes them, lengths and percentages.
+        assert_eq!(
+            insets(clip("inset(10px)").unwrap().unwrap()),
+            (Edges::all(px(10.0)), Edges::all(0.0), Corners::all(px(0.0)))
+        );
+        assert_eq!(
+            insets(clip("inset(1px 2px 3px 4px round 5px)").unwrap().unwrap()),
+            (
+                Edges::from([px(1.0), px(2.0), px(3.0), px(4.0)]),
+                Edges::all(0.0),
+                Corners::all(px(5.0))
+            )
+        );
+        assert_eq!(
+            insets(clip("inset(0 0 100% 100% round 12px)").unwrap().unwrap()),
+            (
+                Edges::all(px(0.0)),
+                Edges::from([0.0, 0.0, 1.0, 1.0]),
+                Corners::all(px(12.0))
+            )
+        );
+        assert_eq!(
+            insets(clip("inset(10% 4px)").unwrap().unwrap()),
+            (
+                Edges::from([px(0.0), px(4.0), px(0.0), px(4.0)]),
+                Edges::from([0.1, 0.0, 0.1, 0.0]),
+                Corners::all(px(0.0))
+            )
+        );
+        assert_eq!(
+            insets(clip("inset(1px 2px 3px)").unwrap().unwrap()).0,
+            Edges::from([px(1.0), px(2.0), px(3.0), px(2.0)])
+        );
+        // Radii spread from the top left as `border-radius` spreads them.
+        let radii = |v: &str| clip(v).unwrap().unwrap().radii.to_array();
+        assert_eq!(
+            radii("inset(0 round 1px 2px)"),
+            [1.0, 2.0, 1.0, 2.0].map(px)
+        );
+        assert_eq!(
+            radii("inset(0 round 1px 2px 3px)"),
+            [1.0, 2.0, 3.0, 2.0].map(px)
+        );
+        assert_eq!(
+            radii("inset(0 round 1px 2px 3px 4px)"),
+            [1.0, 2.0, 3.0, 4.0].map(px)
+        );
+        // Negative edges reach outside the box.
+        assert_eq!(clip("inset(-8px)").unwrap().unwrap().offsets.top, px(-8.0));
+        // `none` and null clear it.
+        assert_eq!(clip("none"), Ok(None));
+        let mut s = Style::default();
+        s.set("clipPath", StyleValue::Str("inset(4px)")).unwrap();
+        s.set("clipPath", StyleValue::Null).unwrap();
+        assert!(s.view.clip_path().is_none());
+        assert!(s.view.effects.is_none());
+        // Other shapes and forms NSH does not draw are rejected.
+        for bad in [
+            "inset()",
+            "inset(1px 2px 3px 4px 5px)",
+            "inset(1px round)",
+            "inset(round 4px)",
+            "inset(1px round 10%)",
+            "inset(1px round -2px)",
+            "inset(1px round 2px / 4px)",
+            "inset(1px",
+            "inset(red)",
+            "circle(10px)",
+            "polygon(0 0, 10px 0, 0 10px)",
+            "url(#clip)",
+        ] {
+            assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");
+        }
+    }
+
+    #[test]
+    fn clip_path_and_mask_transition_as_their_own_properties() {
+        let props = |v: &str| {
+            let mut s = Style::default();
+            s.set("transitionProperty", StyleValue::Str(v)).unwrap();
+            s.view.transition.unwrap().properties
+        };
+        assert_eq!(props("clip-path").0, TransitionProps::CLIP_PATH);
+        assert_eq!(props("clipPath").0, TransitionProps::CLIP_PATH);
+        assert!(props("all").has(TransitionProps::CLIP_PATH));
+        assert!(!props("border-radius").has(TransitionProps::CLIP_PATH));
+        assert_eq!(props("mask-image").0, TransitionProps::MASK);
+        assert_eq!(props("maskImage").0, TransitionProps::MASK);
+        assert!(props("all").has(TransitionProps::MASK));
+        assert!(!props("clip-path").has(TransitionProps::MASK));
+        assert_eq!(props("filter").0, TransitionProps::FILTER);
+        assert!(props("all").has(TransitionProps::FILTER));
+        assert!(!props("opacity").has(TransitionProps::FILTER));
     }
 
     #[test]

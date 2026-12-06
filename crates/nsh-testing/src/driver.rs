@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use nsh_core::{
-    Dialog, ResolvedTextStyle,
+    AlertDialogRequest, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle},
@@ -15,22 +15,30 @@ use nsh_dev::protocol::{ClockChange, TestStep};
 use serde_json::Value;
 
 use crate::{
-    headless::{DialogAnswer, DragTo, Headless},
-    module::LocaleSettingsOptions,
+    DragOptions,
+    headless::{DialogAnswer, Headless},
+    module::{LocaleSettingsOptions, NetworkStateOptions},
 };
 
 /// An app a test opened, driven by steps and read by queries.
 pub(crate) trait Driver: Send {
     /// Names the step the batches that come next belong to (`--trace`).
     fn step(&mut self, name: &str);
-    fn press(&mut self, selector: &str) -> Result<(), String>;
+    /// Presses `selector` at `at` in the view it names (its top left
+    /// corner), else where a tap lands.
+    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String>;
     fn press_span(&mut self, selector: &str) -> Result<(), String>;
     fn long_press(&mut self, selector: &str) -> Result<(), String>;
     fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String>;
     fn submit(&mut self, selector: &str) -> Result<(), String>;
     fn clear(&mut self, selector: &str) -> Result<(), String>;
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String>;
-    fn drag(&mut self, selector: &str, to: DragTo) -> Result<(), String>;
+    fn drag(
+        &mut self,
+        selector: &str,
+        by: Point<Points>,
+        options: DragOptions,
+    ) -> Result<(), String>;
     /// An input method composes `text` in the input `selector` names.
     fn compose(&mut self, selector: &str, text: &str) -> Result<(), String>;
     /// Drops local files (`file:` URLs) on what `selector` names.
@@ -39,13 +47,23 @@ pub(crate) trait Driver: Send {
         Err("`dropFiles` runs headless, on Linux and on macOS for now".into())
     }
     /// Drags without lifting, until [`Driver::drop_held`].
-    fn drag_and_hold(&mut self, selector: &str, by: Point<Points>) -> Result<(), String> {
-        let _ = (selector, by);
-        Err("`dragAndHold` runs headless and on Linux for now".into())
+    fn drag_and_hold(
+        &mut self,
+        selector: &str,
+        by: Point<Points>,
+        options: DragOptions,
+    ) -> Result<(), String> {
+        let _ = (selector, by, options);
+        Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
     }
     /// Lifts the finger `drag_and_hold` left down.
     fn drop_held(&mut self) -> Result<(), String> {
         Err("`drop` runs headless and on Linux for now".into())
+    }
+    /// Several fingers at once, an action of each per tick (`app.touch`).
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        let _ = pointers;
+        Err(headless_only("touch"))
     }
     fn press_key(&mut self, keys: &str) -> Result<(), String>;
     /// Holds (`down`) or lets go of modifier keys for the pointer's steps.
@@ -90,6 +108,19 @@ pub(crate) trait Driver: Send {
     fn wake(&mut self) -> Result<(), String> {
         Err(headless_only("wake"))
     }
+    /// The device's network changes as `state` names (`network()`).
+    fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
+        let _ = state;
+        Err(headless_only("setNetworkState"))
+    }
+    /// The OS asks the app to show itself (`Application.on("reopen")`).
+    fn reopen(&mut self) -> Result<(), String> {
+        Err(headless_only("reopen"))
+    }
+    /// The user asks to quit (`Application.on("quitRequest")`).
+    fn quit_request(&mut self) -> Result<(), String> {
+        Err(headless_only("quitRequest"))
+    }
     /// The user's locale settings that `settings` names, as the system
     /// reports them (`localeSettings()`).
     fn set_locale_settings(&mut self, settings: LocaleSettingsOptions) -> Result<(), String> {
@@ -111,21 +142,21 @@ pub(crate) trait Driver: Send {
         let _ = url;
         Err(headless_only("failOpenUrls"))
     }
-    /// The platform shows a share sheet, and the user answers every share
-    /// with `outcome` (`onShare`).
-    fn on_share(&mut self, outcome: nsh_core::share::ShareOutcome) -> Result<(), String> {
-        let _ = outcome;
-        Err(headless_only("onShare"))
-    }
-    /// What the app shared, in order (`shares()`).
-    fn shares(&mut self) -> Result<Vec<nsh_core::share::ShareSheet>, String> {
-        Err(headless_only("`shares()`"))
-    }
     fn run_for(&mut self, time: Duration) -> Result<(), String>;
     fn fast_forward(&mut self, time: Duration) -> Result<(), String>;
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String>;
+    /// Only the test's explicit steps move the manual clock from now on
+    /// (`clock.pause`).
+    fn pause_clock(&mut self) -> Result<(), String> {
+        Err(headless_only("clock.pause"))
+    }
+    /// Steps move the manual clock again while the app animates
+    /// (`clock.resume`).
+    fn resume_clock(&mut self) -> Result<(), String> {
+        Err(headless_only("clock.resume"))
+    }
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&mut self) -> Option<Dialog>;
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
     /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet; a real
     /// platform shows its picker and has none to answer.
@@ -141,19 +172,20 @@ pub(crate) trait Driver: Send {
     fn picks(&mut self) -> Result<Vec<nsh_core::picker::Pick>, String> {
         Err(headless_only("`picks()`"))
     }
-    /// What the app's speech sessions asked for, in order.
-    fn speech_requests(&mut self) -> Result<Vec<nsh_core::speech::SpeechRequest>, String> {
-        Err(headless_only("`speechRequests()`"))
+    /// Calls `method` of the fake a native module gives headless runs
+    /// (`nsh_core::fake`), named `name`, with `args`; its answer.
+    fn call_fake(
+        &mut self,
+        name: &str,
+        method: &str,
+        args: &[nsh_core::JsonValue],
+    ) -> Result<nsh_core::JsonValue, String> {
+        let _ = (method, args);
+        Err(headless_only(&format!("the fake {name:?}")))
     }
-    /// The user says `text` to the session listening.
-    fn hear(&mut self, text: &str) -> Result<(), String> {
-        let _ = text;
-        Err(headless_only("speaking for the user"))
-    }
-    /// Ends the session listening, with `error` or as the user stops.
-    fn end_speech(&mut self, error: Option<nsh_core::speech::SpeechError>) -> Result<(), String> {
-        let _ = error;
-        Err(headless_only("ending a speech session"))
+    /// The work the app's core did since it started (`app.workCounts()`).
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
+        Err(headless_only("`workCounts()`"))
     }
     /// What the app asked of the speaker, in order.
     fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
@@ -164,13 +196,24 @@ pub(crate) trait Driver: Send {
         Err(headless_only("ending a player"))
     }
     fn texts(&mut self) -> Result<Vec<String>, String>;
+    /// Why the app's engine stopped (its thread panicked), when no step
+    /// failed with it yet: the test fails with it even when no step came
+    /// after. Given once.
+    fn unreported_stop(&mut self) -> Option<String> {
+        None
+    }
     fn count(&mut self, selector: &str) -> Result<usize, String>;
     fn enabled(&mut self, selector: &str) -> Result<bool, String>;
     fn shows(&mut self, selector: &str) -> Result<bool, String>;
     fn value(&mut self, selector: &str) -> Result<Option<String>, String>;
     fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String>;
     fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String>;
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String>;
+    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
+    fn accessibility(
+        &mut self,
+        selector: Option<&str>,
+    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String>;
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String>;
     /// The open context menu's actions, `None` when none is open.
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
     fn clipboard(&mut self) -> Result<Option<String>, String>;
@@ -192,6 +235,13 @@ pub(crate) trait Driver: Send {
     fn storage(&mut self) -> Result<std::collections::BTreeMap<String, String>, String> {
         Err(headless_only("reading the storage this way"))
     }
+    /// The ids of the app's open windows, in opening order.
+    fn window_ids(&mut self) -> Result<Vec<String>, String>;
+    /// Whether the app quit (`Application.quit()`, its Quit item, or the
+    /// core quitting on its last window's close).
+    fn quit(&mut self) -> Result<bool, String> {
+        Err(headless_only("reading whether the app quit"))
+    }
     /// The state of the app's window `id` as the platform reports it;
     /// `None` while it is not open.
     fn window_state(&mut self, id: &str) -> Result<Option<nsh_core::desktop::WindowState>, String>;
@@ -206,8 +256,11 @@ impl Driver for Headless {
     fn step(&mut self, name: &str) {
         Headless::step(self, name);
     }
-    fn press(&mut self, selector: &str) -> Result<(), String> {
-        Headless::press(self, selector)
+    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String> {
+        match at {
+            Some(at) => self.press_at(selector, at),
+            None => Headless::press(self, selector),
+        }
     }
     fn press_span(&mut self, selector: &str) -> Result<(), String> {
         Headless::press_span(self, selector)
@@ -227,14 +280,24 @@ impl Driver for Headless {
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String> {
         Headless::scroll(self, selector, distance)
     }
-    fn drag(&mut self, selector: &str, to: DragTo) -> Result<(), String> {
-        Headless::drag(self, selector, to)
+    fn drag(
+        &mut self,
+        selector: &str,
+        by: Point<Points>,
+        options: DragOptions,
+    ) -> Result<(), String> {
+        Headless::drag(self, selector, by, options)
     }
     fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), String> {
         Headless::hold_keys(self, keys, down)
     }
-    fn drag_and_hold(&mut self, selector: &str, by: Point<Points>) -> Result<(), String> {
-        Headless::drag_and_hold(self, selector, by)
+    fn drag_and_hold(
+        &mut self,
+        selector: &str,
+        by: Point<Points>,
+        options: DragOptions,
+    ) -> Result<(), String> {
+        Headless::drag_and_hold(self, selector, by, options)
     }
     fn drop_files(&mut self, selector: &str, uris: Vec<String>) -> Result<(), String> {
         Headless::drop_files(self, selector, uris)
@@ -244,6 +307,9 @@ impl Driver for Headless {
     }
     fn drop_held(&mut self) -> Result<(), String> {
         Headless::drop_held(self)
+    }
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        Headless::touch(self, pointers)
     }
     fn press_key(&mut self, keys: &str) -> Result<(), String> {
         Headless::press_key(self, keys)
@@ -301,6 +367,16 @@ impl Driver for Headless {
     fn wake(&mut self) -> Result<(), String> {
         self.set_environment("wake()", |e| e.wake_count = e.wake_count.wrapping_add(1))
     }
+    fn set_network_state(&mut self, state: NetworkStateOptions) -> Result<(), String> {
+        let what = format!("setNetworkState({})", state.label());
+        self.set_environment(&what, |e| state.apply(&mut e.network))
+    }
+    fn reopen(&mut self) -> Result<(), String> {
+        Headless::reopen(self)
+    }
+    fn quit_request(&mut self) -> Result<(), String> {
+        Headless::quit_request(self)
+    }
     fn set_locale_settings(&mut self, settings: LocaleSettingsOptions) -> Result<(), String> {
         let pins = settings.pins("setLocaleSettings")?;
         let what = format!("setLocaleSettings({})", settings.label());
@@ -311,13 +387,6 @@ impl Driver for Headless {
     }
     fn fail_open_urls(&mut self, url: &str) -> Result<(), String> {
         Headless::fail_open_urls(self, url)
-    }
-    fn on_share(&mut self, outcome: nsh_core::share::ShareOutcome) -> Result<(), String> {
-        Headless::on_share(self, outcome)
-    }
-    fn shares(&mut self) -> Result<Vec<nsh_core::share::ShareSheet>, String> {
-        self.catch_up();
-        Ok(self.screen().shares().to_vec())
     }
     fn open_with_url(&mut self, url: &str) -> Result<(), String> {
         Headless::open_with_url(self, url)
@@ -331,7 +400,13 @@ impl Driver for Headless {
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String> {
         Headless::set_system_time(self, at)
     }
-    fn pending_dialog(&mut self) -> Option<Dialog> {
+    fn pause_clock(&mut self) -> Result<(), String> {
+        Headless::pause_clock(self)
+    }
+    fn resume_clock(&mut self) -> Result<(), String> {
+        Headless::resume_clock(self)
+    }
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         Headless::pending_dialog(self).cloned()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -347,15 +422,17 @@ impl Driver for Headless {
         self.catch_up();
         Ok(Headless::picks(self))
     }
-    fn speech_requests(&mut self) -> Result<Vec<nsh_core::speech::SpeechRequest>, String> {
+    fn call_fake(
+        &mut self,
+        name: &str,
+        method: &str,
+        args: &[nsh_core::JsonValue],
+    ) -> Result<nsh_core::JsonValue, String> {
+        Headless::call_fake(self, name, method, args)
+    }
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
         self.catch_up();
-        Ok(Headless::speech_requests(self))
-    }
-    fn hear(&mut self, text: &str) -> Result<(), String> {
-        Headless::hear(self, text)
-    }
-    fn end_speech(&mut self, error: Option<nsh_core::speech::SpeechError>) -> Result<(), String> {
-        Headless::end_speech(self, error)
+        Headless::work_counts(self)
     }
     fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
         self.catch_up();
@@ -363,6 +440,9 @@ impl Driver for Headless {
     }
     fn end_audio(&mut self) -> Result<(), String> {
         Headless::end_audio(self)
+    }
+    fn unreported_stop(&mut self) -> Option<String> {
+        Headless::unreported_stop(self)
     }
     fn texts(&mut self) -> Result<Vec<String>, String> {
         self.catch_up();
@@ -397,7 +477,24 @@ impl Driver for Headless {
         self.catch_up();
         self.screen().view_style(selector)
     }
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
+    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
+        self.catch_up();
+        Ok(self
+            .screen()
+            .layout(selector)?
+            .map(crate::screen::protocol_layout))
+    }
+    fn accessibility(
+        &mut self,
+        selector: Option<&str>,
+    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String> {
+        self.catch_up();
+        Ok(self
+            .screen()
+            .accessibility(selector)?
+            .map(crate::screen::protocol_accessibility))
+    }
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.catch_up();
         Ok(self.screen().dialogs().to_vec())
     }
@@ -425,6 +522,12 @@ impl Driver for Headless {
             "a screenshot needs a real platform, which draws the app: run the test with `--target`"
                 .into(),
         )
+    }
+    fn window_ids(&mut self) -> Result<Vec<String>, String> {
+        Headless::window_ids(self)
+    }
+    fn quit(&mut self) -> Result<bool, String> {
+        Ok(Headless::quit(self))
     }
     fn window_state(&mut self, id: &str) -> Result<Option<nsh_core::desktop::WindowState>, String> {
         Headless::window_state(self, id)
@@ -524,6 +627,9 @@ impl Remote {
 fn step_name(step: &TestStep) -> Option<String> {
     Some(match step {
         TestStep::Press { selector } => format!("press({selector})"),
+        TestStep::PressAt { selector, x, y } => {
+            format!("press({selector}, {}, {})", Points(*x), Points(*y))
+        }
         TestStep::LongPress { selector } => format!("longPress({selector})"),
         TestStep::Type { selector, text } => format!("type({selector}, {text:?})"),
         TestStep::Submit { selector } => format!("submit({selector})"),
@@ -531,9 +637,33 @@ fn step_name(step: &TestStep) -> Option<String> {
         TestStep::Scroll { selector, distance } => {
             format!("scroll({selector}, {})", Points(*distance))
         }
-        TestStep::Drag { selector, x, y } => {
-            format!("drag({selector}, {}, {})", Points(*x), Points(*y))
+        TestStep::Drag {
+            selector,
+            x,
+            y,
+            hold_ms,
+        } => {
+            let hold = hold_ms
+                .map(|ms| format!(", hold={ms}ms"))
+                .unwrap_or_default();
+            format!("drag({selector}, {}, {}{hold})", Points(*x), Points(*y))
         }
+        TestStep::DragAndHold {
+            selector,
+            x,
+            y,
+            hold_ms,
+        } => {
+            let hold = hold_ms
+                .map(|ms| format!(", hold={ms}ms"))
+                .unwrap_or_default();
+            format!(
+                "dragAndHold({selector}, {}, {}{hold})",
+                Points(*x),
+                Points(*y)
+            )
+        }
+        TestStep::Drop => String::from("drop()"),
         TestStep::PressKey { keys } => format!("keyboard.press({keys})"),
         TestStep::Hover { selector } => format!("hover({selector})"),
         TestStep::RightClick { selector } => format!("rightClick({selector})"),
@@ -584,9 +714,16 @@ impl Driver for Remote {
     fn step(&mut self, name: &str) {
         *self.step.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
     }
-    fn press(&mut self, selector: &str) -> Result<(), String> {
-        self.action(TestStep::Press {
-            selector: selector.into(),
+    fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String> {
+        self.action(match at {
+            Some(at) => TestStep::PressAt {
+                selector: selector.into(),
+                x: at.x.0,
+                y: at.y.0,
+            },
+            None => TestStep::Press {
+                selector: selector.into(),
+            },
         })
     }
     fn long_press(&mut self, selector: &str) -> Result<(), String> {
@@ -616,13 +753,14 @@ impl Driver for Remote {
             distance: distance.0,
         })
     }
-    fn drag(&mut self, selector: &str, to: DragTo) -> Result<(), String> {
-        let DragTo::By(by) = to else {
-            return Err(headless_only(
-                "Dragging onto a view (`app.drag(selector, onto)`)",
-            ));
-        };
+    fn drag(
+        &mut self,
+        selector: &str,
+        by: Point<Points>,
+        options: DragOptions,
+    ) -> Result<(), String> {
         self.action(TestStep::Drag {
+            hold_ms: options.hold_ms(),
             selector: selector.into(),
             x: by.x.0,
             y: by.y.0,
@@ -634,8 +772,14 @@ impl Driver for Remote {
     fn press_key(&mut self, keys: &str) -> Result<(), String> {
         self.action(TestStep::PressKey { keys: keys.into() })
     }
-    fn drag_and_hold(&mut self, selector: &str, by: Point<Points>) -> Result<(), String> {
+    fn drag_and_hold(
+        &mut self,
+        selector: &str,
+        by: Point<Points>,
+        options: DragOptions,
+    ) -> Result<(), String> {
         self.action(TestStep::DragAndHold {
+            hold_ms: options.hold_ms(),
             selector: selector.into(),
             x: by.x.0,
             y: by.y.0,
@@ -761,7 +905,7 @@ impl Driver for Remote {
         };
         self.clock("setSystemTime", ClockChange::SetSystemTime { unix_ms })
     }
-    fn pending_dialog(&mut self) -> Option<Dialog> {
+    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         self.query(TestStep::PendingDialog).ok().flatten()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -809,6 +953,19 @@ impl Driver for Remote {
             effective_opacity: s.effective_opacity,
         }))
     }
+    fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
+        self.query(TestStep::Layout {
+            selector: selector.into(),
+        })
+    }
+    fn accessibility(
+        &mut self,
+        selector: Option<&str>,
+    ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String> {
+        self.query(TestStep::Accessibility {
+            selector: selector.map(Into::into),
+        })
+    }
     fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String> {
         let span: nsh_dev::protocol::SpanStyle = self.query(TestStep::SpanStyle {
             selector: selector.into(),
@@ -817,6 +974,9 @@ impl Driver for Remote {
             color: nsh_core::Color(span.color),
             font_size: nsh_core::Points(span.font_size),
             font_weight: span.font_weight,
+            line_height: nsh_core::Points(span.line_height),
+            letter_spacing: nsh_core::Points(span.letter_spacing),
+            font_family: span.font_family.as_deref().map(nsh_core::FontFamily::new),
             italic: span.italic,
             decoration: nsh_core::TextDecoration {
                 underline: span.underline,
@@ -832,7 +992,7 @@ impl Driver for Remote {
             ..ResolvedTextStyle::default()
         })
     }
-    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
+    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
         self.query(TestStep::Dialogs)
     }
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {
@@ -861,6 +1021,10 @@ impl Driver for Remote {
         self.query(TestStep::Scene {
             query: nsh_dev::protocol::SceneQuery::Storage,
         })
+    }
+    fn window_ids(&mut self) -> Result<Vec<String>, String> {
+        let value = self.query(TestStep::WindowIds)?;
+        serde_json::from_value(value).map_err(|e| format!("the host sent broken window ids: {e}"))
     }
     fn window_state(&mut self, id: &str) -> Result<Option<nsh_core::desktop::WindowState>, String> {
         let value = self.take(TestStep::WindowState { id: id.into() })?;

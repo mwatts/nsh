@@ -17,7 +17,10 @@
   (`nsh_core::js::animation`), which decodes them, declares their types (`animation::declarations`) and gives `nsh`'s `Easing` its curves (`animation::tables`). `Animated.timing` / `spring` / `decay` / `sequence` / `parallel` / `stagger` /
   `delay` / `loop` build a `Composite` tree that runs entirely natively (`AnimationOp::StartComposite`): each step starts at the exact end
   time of the previous one (no frame gaps), `stop()` / `reset()` (back to the values at start) / `start(cb)` report `{ finished }` once
-  for the whole tree; leaf animations get internal ids (`LEAF_IDS`) that never reach JS. Composites are released when JS
+  for the whole tree; leaf animations get internal ids (`LEAF_IDS`) that never reach JS. Stopping, setting, releasing, or
+  starting another animation on a value also cancels any composite waiting to animate it before its leaf starts (queued
+  before the first tick, in a delay, or in a trailing delay hold), while active leaves still end through `leaf_ends` so
+  replacement drivers keep velocity. Leaf ends stay queued while `run_programs` holds the programs locally to advance them. Composites are released when JS
   lets go of them (their finalizers queue `ReleaseComposite`); a run goes on after that. A run does not keep its
   composite (or the values it animates) alive: `nsh-js` remembers live composites by key (`Animations::composites`),
   not in the run's promise, so an endless `Animated.loop` whose values its component released stops with them (a step on
@@ -180,7 +183,8 @@
   highest rate; `None` as soon as one runs uncapped; a composite asks for the highest of its steps while it runs),
   `transition::Live::frame_rate` a view's keyframes while they run alone. Platforms that can lower their frame rate
   honor it while nothing else wants frames (macOS: `macos.md` "Frames"; iOS: the graph's display link and Core
-  Animation's keyframes); the others run at the screen's rate.
+  Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views);
+  the others run at the screen's rate.
 
 ## Pointer-driven motion follows the pointer
 

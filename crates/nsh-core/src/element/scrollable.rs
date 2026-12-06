@@ -12,7 +12,7 @@ use crate::{
     geometry::{Point, Points},
 };
 
-/// How an element scrolls: [`super::Scroll`], [`super::VirtualList`] and
+/// How an element scrolls: [`super::Scroll`], [`super::List`] and
 /// [`super::ListElement`] (the app's rows a component places). The
 /// direction and the indicator are [`super::Scroll::horizontal`] /
 /// [`super::ListLayout::horizontal`] and their `scrollbar`.
@@ -106,6 +106,24 @@ pub trait Scrollable: Element {
     fn scrolls_to_top(mut self, on: impl IntoReactive<bool>) -> Self {
         host::bind_prop(self.node(), on, |on| {
             Prop::Scroll(ScrollProp::ScrollsToTop(on))
+        });
+        self
+    }
+
+    /// A mouse wheel's notches glide, eased as Chromium's do, instead of the
+    /// platform's own step (default no; the desktops; TS: `smoothWheel`).
+    fn smooth_wheel(mut self, on: impl IntoReactive<bool>) -> Self {
+        host::bind_prop(self.node(), on, |on| {
+            Prop::Scroll(ScrollProp::SmoothWheel(on))
+        });
+        self
+    }
+
+    /// How far a mouse wheel's line scrolls (0, the default: the platform's
+    /// own; the desktops; TS: `wheelLineHeight`).
+    fn wheel_line_height(mut self, height: impl IntoReactive<Points>) -> Self {
+        host::bind_prop(self.node(), height, |height| {
+            Prop::Scroll(ScrollProp::WheelLineHeight(height))
         });
         self
     }

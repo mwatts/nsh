@@ -10,6 +10,31 @@ demo: el-shader
 
 shader 是一个由 GPU 程序绘制其区域的视图：流动的渐变、噪点与颗粒、等离子、极光、全息箔、跟随点按扩散的波纹。你只需编写一个 WGSL 函数 `shade`，给出区域内每个点的颜色；平台以屏幕分辨率在 GPU 上运行它，绘制在视图背景之上、子元素之下。动画值逐帧在原生侧驱动它，应用代码无需参与。TSX 用从 `nsh` 导入的 `<Shader>` 创建，Rust 用 `shader().source(program)`。
 
+```tsx tabs
+import { mount, Shader } from "nsh";
+import { Window } from "nsh/desktop";
+
+const GLOW = /* wgsl */ `
+struct Uniforms { tint: vec4f }
+
+fn shade(uv: vec2f) -> vec4f {
+  let d = distance(uv, vec2f(0.5));
+  let pulse = 0.5 + 0.5 * sin(nsh.time * 2.0);
+  let glow = smoothstep(0.5, 0.0, d) * (0.6 + 0.4 * pulse);
+  return vec4f(uniforms.tint.rgb * glow, 1.0);
+}`;
+
+function Glow() {
+  return <Shader source={GLOW} uniforms={{ tint: "#38bdf8" }} style={{ height: 200, borderRadius: 14 }} />;
+}
+
+mount(() => (
+  <Window id="main">
+    <Glow />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_core::{prelude::*, shader::Shader};
 
@@ -32,26 +57,6 @@ fn glow() -> impl IntoElement {
         .h(px(200.0))
         .rounded(px(14.0))
 }
-```
-
-```tsx tabs
-import { mount, Shader } from "nsh";
-
-const GLOW = /* wgsl */ `
-struct Uniforms { tint: vec4f }
-
-fn shade(uv: vec2f) -> vec4f {
-  let d = distance(uv, vec2f(0.5));
-  let pulse = 0.5 + 0.5 * sin(nsh.time * 2.0);
-  let glow = smoothstep(0.5, 0.0, d) * (0.6 + 0.4 * pulse);
-  return vec4f(uniforms.tint.rgb * glow, 1.0);
-}`;
-
-function Glow() {
-  return <Shader source={GLOW} uniforms={{ tint: "#38bdf8" }} style={{ height: 200, borderRadius: 14 }} />;
-}
-
-mount(() => <Glow />);
 ```
 
 ## 着色器
@@ -117,20 +122,6 @@ const palette = signal<keyof typeof palettes>("Sunset");
 
 uniform 可以是一个[原生动画值](../modules/nsh.md#animation)，或由它派生的节点（`interpolate`、算术运算）。平台在它变化的每一帧把值写入 shader 并重新绘制，全部在 UI 线程上完成：无论应用代码多忙，动画都以满帧率运行。数值驱动 `f32`、`i32`、`u32` 成员以及 `vec2f` 的分量；插值到颜色的节点驱动 `vec3f` 或 `vec4f`。
 
-```rust tabs
-use nsh_core::{prelude::*, shader::Shader};
-
-fn ripple(program: Shader) -> impl IntoElement {
-    let wave = animated_value(0.0);
-    wave.timing(1.0, 2200.0, Easing::Linear);
-    shader()
-        .source(program)
-        .uniform("wave", &wave)
-        .uniform("center", [0.5_f32, 0.5])
-        .h(px(200.0))
-}
-```
-
 ```tsx tabs
 import { Animated, cleanup, createAnimatedValue, Easing, Shader } from "nsh";
 
@@ -152,6 +143,20 @@ function Ripple() {
 }
 ```
 
+```rust tabs
+use nsh_core::{prelude::*, shader::Shader};
+
+fn ripple(program: Shader) -> impl IntoElement {
+    let wave = animated_value(0.0);
+    wave.timing(1.0, 2200.0, Easing::Linear);
+    shader()
+        .source(program)
+        .uniform("wave", &wave)
+        .uniform("center", [0.5_f32, 0.5])
+        .h(px(200.0))
+}
+```
+
 ## 暂停
 
 `paused` 让 shader 的时钟停下：`nsh.time` 保持当前值，shader 保持当前画面。设回 `false` 后时钟从停下的地方继续。暂停的 shader 在 uniform 或尺寸变化时仍会重新绘制。
@@ -163,6 +168,18 @@ const paused = signal(false);
 ```
 
 不读取 `nsh.time` 的 shader 在尺寸或 uniform 变化时绘制，其余时间保持画面。
+
+## 渲染比例
+
+`renderScale` 让 shader 按屏幕像素的一个比例渲染每一帧，再用线性过滤拉伸铺满区域。柔和的全屏背景（渐变、云、极光）用一半像素看起来没有差别，GPU 工作量约为原来的四分之一。`nsh.size` 仍是区域的点尺寸，`nsh.scale` 报告实际渲染的每点像素数，所以 shader 本身不用改。
+
+```tsx
+<Shader source={CLOUDS} renderScale={0.5} style={{ flex: 1 }}>
+  <Text style={{ fontSize: 48 }}>21°</Text>
+</Shader>
+```
+
+只有 shader 自己的画面像素变少：布局、点按和子元素（以全分辨率画在它上面）都不变，圆角裁剪依然清晰。shader 画细线或文字等细节时保持为 1。
 
 ## 子元素与裁剪
 
@@ -221,6 +238,10 @@ const gone = createAnimatedValue(0);
 
 页面和对话框可以通过 **`transitionShader`** 经过 shader 出现和离开：在 `NavPage` 或 `Dialog` 上设置 `{ source, uniforms, duration }`（Rust：在 `nav_page()` 或 `dialog()` 上调用 `.transition_shader(TransitionShader::new(program))`）。页面入栈或出栈、对话框显示或关闭时，下层一侧（下面的页面、没有对话框的应用）是 `sample_from`，上层是 `sample_to`；页面或对话框出现时 `nsh.progress` 从 0 走到 1，离开时从 1 走到 0，因此一个 shader 就能画出两个方向。
 
+```tsx tabs
+<NavPage title="详情" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
+```
+
 ```rust tabs
 use std::time::Duration;
 
@@ -236,10 +257,6 @@ fn details() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-<NavPage title="详情" transitionShader={{ source: RIPPLE, duration: 500 }}>…</NavPage>
-```
-
 shader 取代页面或对话框的 `animation`，无论它是什么（包括 `"none"`）。在没有 GPU 的设备上、用户要求减少动态效果时（减弱动态效果、移除动画），以及源码无法编译时，运行的是 `animation`；若为 `"none"`，变化会立即显示。一次切换进行中又开始新的入栈、出栈、显示或关闭时，先完成正在进行的那一次：它的页面或对话框到达或离开，`onShow` 或 `onDismiss` 触发，新的切换从那里开始。
 
 平台在画面内容变化时重新获取画面，每个显示帧最多一次。画面由平台自己的渲染器绘制，因此它无法画进画面的内容（视频、网页、其他应用的视图）在画面中是透明的。
@@ -253,6 +270,7 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 | `source` | `.source(program)` | `string` | 定义 `fn shade(uv: vec2f) -> vec4f` 的 WGSL 源码。Rust 用 `Shader::compile(source)` 编译。 |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | `struct Uniforms` 各成员的值，按名称：数、颜色、动画值以及它们的列表。 |
 | `paused` | `.paused(bool)` | `boolean` | 停止 `nsh.time` 的时钟。默认 `false`。 |
+| `renderScale` | `.render_scale(n)` | `number` | 按屏幕每点像素数的多少比例渲染每一帧，大于 0、最大 1，拉伸铺满区域（仅 `Shader`）。默认 1。 |
 
 `ShaderEffect` 和 `ScreenEffect` 接受上述属性（`source` 可省略），另外还有：
 
@@ -287,12 +305,19 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 
 每份源码只编译一次：共享同一源码的视图，以及再次设置的同一源码，都使用已编译的 shader。
 
+即使源码有效，设备仍可能在创建渲染管线时拒绝它。此时，`<Shader>` 的 `onError={({ message }) => …}`
+（Rust：`.on_error(|e: &ShaderErrorEvent| …)`）针对当前源码触发一次，应用可以只将这个视图替换为画布或图片。
+事件的 `message` 字段为 `"Shader pipeline refused"`，不含驱动程序的诊断信息。更新 uniform 不会重复触发事件；
+替换源码后，旧源码迟到的拒绝结果会被忽略。暂时移出视图树的视图在重新挂载且源码未变时才收到拒绝事件。
+等待首帧、源码校验失败或设备不支持 shader 都不会触发此事件，
+它也不会改变 `shadersAvailable()` 的值。
+
 ## 规则与限制
 
 - `shade` 的签名必须是 `fn shade(uv: vec2f) -> vec4f`。源码声明自己的函数、常量、结构体和 `var<private>` 变量；入口点和绑定由 NSH 提供。
 - 源码最多 64 KiB。
 - `struct Uniforms` 最多 4096 字节，成员类型为上表中的类型。
-- 每帧每边最多 4096 像素：更大的视图以较低的缩放绘制 shader。
+- 每帧每边最多 4096 像素：更大的视图以较低的缩放绘制 shader，与 `renderScale` 的效果相同。
 
 生成噪声时，对点所在的整数格子做哈希（`bitcast<vec2u>(vec2i(floor(p)))` 再配合乘法和异或移位），而不是 `fract(sin(…) * 43758.5)`：整数哈希在每处计算同一格子时得到相同的值，因此值噪声在每种 GPU 上都无缝。示例库的 shader 中有一个这样的实现。
 
@@ -300,18 +325,13 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 
 在 iOS、Android、macOS、Windows、Linux 以及 GPUI 应用中，NSH 用 wgpu 在 GPU 上以屏幕缩放渲染 shader（Apple 平台上是 Metal，其他平台上是 Vulkan、Direct3D 12 或 OpenGL），并把每一帧显示在视图的子元素之下。渲染与 UI 并行：一帧在绘制后一到两个显示帧内出现，GPU 工作时 UI 保持流畅。在 web 上，NSH 把 shader 转换为 GLSL，用 WebGL 2 绘制。
 
+在 Windows 上，第一个 shader 会在后台打开 GPU 设备。设备就绪前，shader 视图显示自己的背景和子元素，页面或对话框使用常规过渡动画，无需等待 shader。
+
 shader 每个显示帧最多绘制一次，并且只在显示的内容变化时绘制：uniform 固定的 shader 只绘制一次，读取 `nsh.time` 的 shader 每帧绘制，带动画 uniform 的 shader 在动画进行时绘制。
 
 ### shader 能否绘制
 
 `nsh` 的 `shadersAvailable()`（Rust 为 `shaders_available()`）表示平台能否绘制 shader，是响应式的。在上述平台和无头测试中它为 `true`；在终端中、以及关闭 `shader` 特性构建的应用中它为 `false`。它从 `true` 开始，当第一个 shader 挂载、而 NSH 打不开这台机器的 GPU 时（例如浏览器没有 WebGL 2）变为 `false`，之后不再变回。无论哪种情况都要显示画面的应用，在它为真时显示 shader，否则显示自己的绘制（画布或图片）：
-
-```rust tabs
-fn backdrop(program: Shader) -> impl IntoElement {
-    when(shaders_available, move || shader().source(program.clone()).size_full())
-        .otherwise(|| canvas(paint_backdrop).size_full())
-}
-```
 
 ```tsx tabs
 function Backdrop() {
@@ -320,6 +340,13 @@ function Backdrop() {
       <Shader source={BACKDROP} style={{ flex: 1 }} />
     </If>
   );
+}
+```
+
+```rust tabs
+fn backdrop(program: Shader) -> impl IntoElement {
+    when(shaders_available, move || shader().source(program.clone()).size_full())
+        .otherwise(|| canvas(paint_backdrop).size_full())
 }
 ```
 

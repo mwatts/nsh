@@ -4,6 +4,7 @@
 //! hosts and runners built for it.
 
 mod android;
+mod app_extensions;
 mod apple;
 mod bindgen;
 mod build;
@@ -13,21 +14,32 @@ mod component;
 mod dev;
 mod dev_port;
 mod entry;
+mod icon_resize;
 mod init;
+mod linux_pkg;
+mod linux_store;
 mod logger;
+mod module_meta;
+mod msix;
 mod native_features;
+mod nsh_lock;
 mod nshm;
 mod package;
 mod platforms;
 mod play;
+mod provisioning;
 mod publish_ios;
+mod publish_windows;
 mod run;
+mod runner_link;
 mod runtime;
 mod rust_app;
 mod self_update;
 mod sign;
+mod store;
 mod test;
 mod test_android;
+mod test_attach;
 mod test_host;
 mod test_ios;
 mod test_web;
@@ -35,9 +47,17 @@ mod ui;
 mod updater;
 mod web;
 mod windows;
+mod xar;
+
+/// `bytes` in lowercase hex: a digest as checksums and manifests write it
+/// (`sha2` 0.11's digests have no `LowerHex`).
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 use std::{
-    path::PathBuf,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, OnceLock, RwLock},
 };
@@ -54,6 +74,19 @@ pub(crate) fn own_sets() -> &'static [Registry] {
 
 /// The UI sets of the command's app, as data ([`set_app_sets`]).
 static UI_SETS: RwLock<Option<Arc<[SetDescription]>>> = RwLock::new(None);
+
+/// How the app's own UI sets are split ([`set_app_sets`]).
+static APP_SPLITS: RwLock<Option<Arc<[web::SetSplit]>>> = RwLock::new(None);
+
+/// How the app's own UI sets are split, as their describe program found
+/// ([`set_app_sets`]); none before.
+pub(crate) fn app_splits() -> Arc<[web::SetSplit]> {
+    APP_SPLITS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| Arc::new([]))
+}
 
 /// The UI sets the hosts serve, as data: what bundles import natively,
 /// what bytecode links against, what `.nsh/types` declares. `nsh/base`,
@@ -72,8 +105,10 @@ pub(crate) fn ui_sets() -> Arc<[SetDescription]> {
 }
 
 /// Makes [`ui_sets`] `nsh/base` and `app`, the sets of the app's crates
-/// (described again after a change to its Rust code).
-pub(crate) fn set_app_sets(app: Vec<SetDescription>) {
+/// (described again after a change to its Rust code), split as `splits`
+/// say ([`app_splits`]).
+pub(crate) fn set_app_sets(app: Vec<SetDescription>, splits: Vec<web::SetSplit>) {
+    *APP_SPLITS.write().unwrap_or_else(|e| e.into_inner()) = Some(splits.into());
     let sets: Arc<[SetDescription]> = own_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -125,7 +160,7 @@ enum Command {
     /// (`nsh.json` `"root"`): build its crates and gather the files they ship.
     Build {
         /// The entry module, or the app's directory (default: the current one),
-        /// whose `App.tsx` is the entry.
+        /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
         /// Output directory.
@@ -157,6 +192,12 @@ enum Command {
         /// too).
         #[arg(long)]
         filter: Option<String>,
+        /// Build and run in release mode: minify and strip debug info from the
+        /// app bundles under test, run the crates' Rust tests with
+        /// `cargo test --release`, and build an app with Rust crates' headless
+        /// runner and development hosts optimized (`--release`).
+        #[arg(long)]
+        release: bool,
         /// Print every mount batch of the apps the tests open, under the
         /// step it came in, and the time of every commit.
         #[arg(long)]
@@ -171,12 +212,18 @@ enum Command {
         /// format CI services read.
         #[arg(long, value_name = "FILE")]
         junit: Option<PathBuf>,
+        /// How many test files run at once, each on its own engine (by
+        /// default as many as the machine has cores). Their results show
+        /// file by file, in order. Headless runs only: with --target or
+        /// --trace the files run one at a time.
+        #[arg(long, short = 'j', value_name = "N")]
+        jobs: Option<std::num::NonZeroUsize>,
         /// Run the apps the tests open on this platform's development host
         /// instead of headless: the steps act with the platform's own input
         /// (macos, linux, windows, gpui, tui, web, ios and android; tui uses
         /// an in-memory terminal; web runs them
         /// in a headless Chrome, Edge or Chromium, ios in a simulator,
-        /// android on the first device adb lists).
+        /// android on a device or emulator: see --device).
         #[arg(long, value_enum)]
         target: Option<run::Target>,
         /// The Chrome, Edge or Chromium executable `--target web` runs the
@@ -189,7 +236,12 @@ enum Command {
         #[arg(long, value_name = "JS")]
         web_host: Option<PathBuf>,
         /// With `--target ios`: the simulator the apps run in (name or
-        /// UDID); default: a booted one, else the newest iPhone.
+        /// UDID); default: a booted one, else the newest iPhone. With
+        /// `--target android`: the device or emulator (its serial, as `adb
+        /// devices` lists it); default: the one `ANDROID_SERIAL` names, else
+        /// the first one. With `--attach`: the session's host (its name, or
+        /// its platform as `--target` names it); default: the one that
+        /// connected last.
         #[arg(long, value_name = "DEVICE")]
         device: Option<String>,
         /// With `--target macos` or `gpui`: the display the apps' windows
@@ -208,6 +260,15 @@ enum Command {
         /// except on a display nobody types on, such as Xvfb).
         #[arg(long)]
         foreground: bool,
+        /// Drive the app of a development session that runs already (`nsh
+        /// run`, `nsh dev`) in the window it shows, as it is, instead of
+        /// opening one: the session on this port, else the one running on
+        /// this machine (the app's, when several run). Its host the
+        /// connected last takes the steps, or the one `--device` names (its
+        /// name, or its platform as `--target` names it). From this machine
+        /// only; `open` takes no options, and the app keeps running after.
+        #[arg(long, value_name = "PORT", num_args = 0..=1, require_equals = true)]
+        attach: Option<Option<u16>>,
     },
     /// Type check an app with TypeScript's native compiler (TypeScript 7,
     /// downloaded once from the npm registry; no Node needed); an app with
@@ -215,7 +276,7 @@ enum Command {
     /// Rust app (`"root"`) without a `tsconfig.json` only that.
     Check {
         /// The entry module, or the app's directory (default: the current one),
-        /// whose `App.tsx` is the entry.
+        /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
         /// The `tsc` to run instead of the pinned TypeScript 7.
@@ -228,7 +289,7 @@ enum Command {
     /// Run an app in this system’s native host with hot reload.
     Dev {
         /// The entry module, or the app's directory (default: the current one),
-        /// whose `App.tsx` is the entry.
+        /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
         /// Dev server port (replaces the previous NSH development session on
@@ -236,6 +297,10 @@ enum Command {
         /// from 8790; with --server-only, 8790.
         #[arg(long)]
         port: Option<u16>,
+        /// IPv4 address to bind. Defaults to all interfaces for --server-only
+        /// and network targets, or loopback for local targets.
+        #[arg(long)]
+        host: Option<Ipv4Addr>,
         /// Minify and strip debug info.
         #[arg(long)]
         release: bool,
@@ -250,7 +315,9 @@ enum Command {
         /// Where to run; defaults to this system's native desktop host.
         #[arg(long, value_enum, default_value_t = run::Target::native())]
         target: run::Target,
-        /// iOS simulator to use (name or UDID).
+        /// The iOS simulator to use (name or UDID), or the Android device or
+        /// emulator (its serial, as `adb devices` lists it; default: the one
+        /// `ANDROID_SERIAL` names, else the first one).
         #[arg(long)]
         device: Option<String>,
         /// Serve hot reload to hosts you start yourself.
@@ -266,7 +333,7 @@ enum Command {
     /// hosts, Mac Catalyst, GPUI, a terminal or a browser with --target.
     Run {
         /// The entry module, or the app's directory (default: the current one),
-        /// whose `App.tsx` is the entry.
+        /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
         /// Dev server port (replaces the previous NSH development session on
@@ -299,8 +366,10 @@ enum Command {
         /// Where to run.
         #[arg(long, value_enum, default_value_t = run::Target::native())]
         target: run::Target,
-        /// iOS simulator to use (name or UDID); default: a booted one, else
-        /// the newest iPhone.
+        /// The iOS simulator to use (name or UDID; default: a booted one,
+        /// else the newest iPhone), or the Android device or emulator (its
+        /// serial, as `adb devices` lists it; default: the one
+        /// `ANDROID_SERIAL` names, else the first one).
         #[arg(long)]
         device: Option<String>,
         /// Points per terminal Cell, overriding nsh.json tui.pointsPerCell (default: 8x16).
@@ -320,6 +389,20 @@ enum Command {
         /// main one when there is no such display (`--target macos` only).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         display: Option<u32>,
+        /// With `--target macos`, `linux`, `windows` or `gpui`: the app
+        /// never becomes the active app, as `nsh test` runs its apps. Its
+        /// window shows (behind the active app's), the keyboard stays with
+        /// the app in use, and input sent to its windows still reaches it
+        /// (TSX entries).
+        #[arg(long)]
+        background: bool,
+        /// Code signing identity for the macOS host (`--target macos`), as
+        /// `nsh package --sign` takes it, e.g. "Apple Development: …": the
+        /// host's signature then stays the same across rebuilds, so what
+        /// macOS ties to it (the app's keychain items) stays the app's.
+        /// Default: signed ad hoc.
+        #[arg(long)]
+        sign: Option<String>,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -327,35 +410,62 @@ enum Command {
         /// Path and name of the key files, e.g. `keys/root`.
         name: PathBuf,
     },
-    /// Update this nsh to the latest release, or to the latest nightly
-    /// build of `main` (`nsh update nightly`, as `rustup update nightly`);
-    /// it stays on the channel it was installed from unless one is named.
-    Update {
+    /// Upgrade this nsh itself to the latest release, or to the latest
+    /// nightly build of `main` (`nsh upgrade nightly`), as `bun upgrade`
+    /// upgrades Bun; it stays on the channel it was installed from unless
+    /// one is named.
+    Upgrade {
         /// `stable` (the releases) or `nightly` (every night `main` changes);
         /// default: the channel this nsh is on.
         #[arg(value_enum)]
         channel: Option<self_update::Channel>,
     },
-    /// Add an nshm (NSH module) to the app in this directory: a Rust
-    /// crate with components, modules and classes for its Rust and TSX
-    /// code, from crates.io (`nsh add acme-ui[@1.2]`), Git (`nsh add
-    /// https://github.com/acme/ui`) or a directory (`nsh add --path
-    /// ../ui`). Listed in `nsh.json` `"modules"`, the version or commit
-    /// it resolved to pinned in `nsh.lock`.
+    /// Add an nshm (NSH module) to the app in this directory (or the nearest
+    /// one above it with `nsh.json`): a package of components, modules and
+    /// classes for its Rust and TSX code, from crates.io (`nsh add
+    /// acme-ui[@1.2]`), GitHub (`nsh add github:acme/ui[@^1.4]`), any Git
+    /// URL or a directory (`nsh add --path ../ui`). Listed in `nsh.json`
+    /// `"dependencies"` by package name, installed once in `~/.nsh/nshms`,
+    /// the version it resolved to pinned in `nsh.lock`; `--features` turns
+    /// on the modules of a crate that keeps them behind Cargo features (`nsh
+    /// add nsh-extra --features camera`).
     Add {
         /// A crate name (with `@<version>`), `github:<owner>/<repo>` (with
-        /// `@<tag>`) or a Git repository URL.
+        /// `@<version>`) or a Git repository URL.
         #[arg(required_unless_present = "path", conflicts_with = "path")]
         source: Option<String>,
         /// A local directory with the nshm.
         #[arg(long)]
         path: Option<String>,
-        /// The tag to take from Git (default: the default branch).
+        /// The tag to take from Git (default: its newest version tag, else
+        /// its default branch).
         #[arg(long, conflicts_with_all = ["rev", "path"])]
         tag: Option<String>,
         /// The commit or branch to take from Git.
         #[arg(long, conflicts_with = "path")]
         rev: Option<String>,
+        /// The crate's Cargo features to turn on, comma-separated or
+        /// repeated (`--features camera,push`), besides those listed
+        /// already.
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+    },
+    /// Remove nshm from the app in this directory (or the nearest one above
+    /// it): from `nsh.json` `"dependencies"`, `nsh.lock` and its crate's
+    /// `[dependencies]`. Their installed copies stay in `~/.nsh/nshms`.
+    Remove {
+        /// The nshm, by package name.
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Update the app's nshm to the newest versions their requirements in
+    /// `nsh.json` accept, and lock them in `nsh.lock` (all of them, or
+    /// those named), as `cargo update` does. A requirement on nsh's own
+    /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
+    /// to this nsh's version, as that is the only one to take.
+    Update {
+        /// The nshm to update, by package name (default: all).
+        names: Vec<String>,
     },
     /// Add, remove or list the runtimes installed beside this nsh: those
     /// of other platforms than this machine's (`android`, `ios`, `web`,
@@ -391,7 +501,14 @@ enum Command {
         /// Where iOS or Android users get it: `ios=<url>`, `android=<url>` (repeatable).
         #[arg(long = "link")]
         links: Vec<String>,
+        /// The previous release's archive of a platform (repeatable):
+        /// writes a patch from it beside the manifest, which apps running
+        /// that version download instead of the whole archive.
+        #[arg(long)]
+        previous: Vec<PathBuf>,
         /// Prefix of the archives' URLs (default: next to the manifest).
+        /// On GitHub, the release's own `releases/download/<tag>`, so a
+        /// newer release cannot move them.
         #[arg(long)]
         base_url: Option<String>,
         /// The directory the manifest is written to.
@@ -428,7 +545,8 @@ enum Command {
         #[command(subcommand)]
         store: Option<PublishStore>,
         /// The entry module, the app's directory (default: the current one),
-        /// whose `App.tsx` is the entry, or a package (`.nshpkg`) to sign again.
+        /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`),
+        /// or a package (`.nshpkg`) to sign again.
         #[arg(default_value = ".")]
         entry: PathBuf,
         /// The release key's secret key (`.secret`).
@@ -514,35 +632,97 @@ enum Command {
 /// The stores `nsh publish` uploads to.
 #[derive(Subcommand, Clone)]
 enum PublishStore {
-    /// Upload an App Store-signed IPA to App Store Connect for TestFlight.
+    /// Upload an App Store-signed IPA to App Store Connect, wait for
+    /// processing, give it to TestFlight groups, prepare the App Store
+    /// version and listing, and submit it for review with `--submit`.
     Ios(publish_ios::Args),
-    /// Upload an Android App Bundle (`.aab`) to Google Play's internal
-    /// testing track, with a service account's JSON key.
+    /// Upload a Mac App Store package (`nsh package --target macos --format
+    /// pkg`) to App Store Connect, wait for processing, give it to
+    /// TestFlight groups, prepare the App Store version and listing, and
+    /// submit it for review with `--submit`.
+    Macos(publish_ios::Args),
+    /// Report where a store has the app's newest release. Exits 0 live,
+    /// 10 pending (processing or in review), 11 draft, 12 action needed.
+    Status {
+        #[command(subcommand)]
+        store: StatusStore,
+    },
+    /// Check a store's credentials and the app's store config, read-only.
+    Doctor {
+        #[command(subcommand)]
+        store: DoctorStore,
+    },
+    /// Upload an Android App Bundle (`.aab`) to a Google Play track
+    /// (default: internal testing), or promote a release between tracks,
+    /// with a service account's JSON key.
+    Android(play::PublishArgs),
+    /// Write or update the app's Flathub manifest for a release archive.
+    Linux(linux_store::Args),
+    /// Submit an MSIX package to the Microsoft Store.
+    Windows(publish_windows::Args),
+}
+
+/// The stores `nsh publish status` reports on.
+#[derive(Subcommand, Clone)]
+enum StatusStore {
+    /// App Store Connect.
+    Ios(publish_ios::StatusArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::StatusArgs),
+    /// Every Google Play track's releases, status and rollout.
     Android {
-        /// The bundle (`.aab`) to upload.
-        bundle: PathBuf,
-        /// The app's directory or entry, whose `nsh.json` `id` is the
-        /// package name.
+        #[command(flatten)]
+        app: play::AppArgs,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The app's version on Flathub against `nsh.json`'s. Exits 1 when
+    /// they differ.
+    Linux {
+        /// The app's directory or entry.
         #[arg(long, default_value = ".")]
         entry: PathBuf,
-        /// The package name on Google Play (default: `nsh.json` `id`).
+        /// Print JSON.
         #[arg(long)]
-        package: Option<String>,
-        /// The service account's JSON key; keep it out of the repository.
-        #[arg(long, env = "NSH_PLAY_CREDENTIALS", hide_env_values = true)]
-        credentials: Option<PathBuf>,
-        /// Release as a draft, which Play requires until the app's first
-        /// release is made in Play Console.
-        #[arg(long)]
-        draft: bool,
+        json: bool,
     },
+    /// The app's latest Microsoft Store submission. Exits 0 published, 2
+    /// in progress, 1 failed.
+    Windows(publish_windows::StatusArgs),
+}
+
+/// The stores `nsh publish doctor` checks.
+#[derive(Subcommand, Clone)]
+enum DoctorStore {
+    /// App Store Connect.
+    Ios(publish_ios::DoctorArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::DoctorArgs),
+    /// Google Play.
+    Android {
+        #[command(flatten)]
+        app: play::AppArgs,
+        /// The store directory (default: `store` in the app's directory).
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Flathub: the metadata Flathub asks for, read-only.
+    Linux {
+        /// The app's directory or entry.
+        #[arg(long, default_value = ".")]
+        entry: PathBuf,
+    },
+    /// Microsoft Store: the package identity, the Store ID and the
+    /// credentials.
+    Windows(publish_windows::AppArgs),
 }
 
 /// Arguments of `nsh package`.
 #[derive(Args, Clone)]
 struct PackageArgs {
     /// The entry module, or the app's directory (default: the current one),
-    /// whose `App.tsx` is the entry.
+    /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
     #[arg(default_value = ".")]
     entry: PathBuf,
     /// What to build for.
@@ -554,7 +734,7 @@ struct PackageArgs {
     /// Display name.
     #[arg(long)]
     name: Option<String>,
-    /// Bundle identifier, e.g. `com.example.app`.
+    /// Bundle identifier or Android application ID, e.g. `com.example.app`.
     #[arg(long)]
     id: Option<String>,
     /// Version, e.g. `1.2.0`.
@@ -566,12 +746,25 @@ struct PackageArgs {
     /// App icon: a square PNG, ideally 1024×1024.
     #[arg(long)]
     icon: Option<PathBuf>,
-    /// Code signing identity for devices, e.g. "Apple Development: …".
+    /// Code signing identity for iOS devices or macOS packages, e.g.
+    /// "Apple Development: …" or "Developer ID Application: …"; for a
+    /// Windows MSIX package, a certificate (`.pfx`, its password in
+    /// `NSH_WINDOWS_CERT_PASSWORD`) to sign it for installing outside the
+    /// Store.
     #[arg(long)]
     sign: Option<String>,
-    /// Provisioning profile for devices (`.mobileprovision`).
+    /// Provisioning profile for devices (`.mobileprovision`). Repeat it to
+    /// give each app extension (`nsh.json` `ios.extensions`) its own: every
+    /// bundle takes the profile for its identifier. macOS: the app's
+    /// profile (`.provisionprofile`), embedded and granting the
+    /// entitlements only a profile can, such as a Mac App Store profile for
+    /// `--format pkg`.
     #[arg(long)]
-    profile: Option<PathBuf>,
+    profile: Vec<PathBuf>,
+    /// macOS `--format pkg`: the identity that signs the installer package,
+    /// e.g. "3rd Party Mac Developer Installer: …".
+    #[arg(long)]
+    installer_sign: Option<String>,
     /// Android release keystore (default: the debug key).
     #[arg(long, requires = "key_alias")]
     keystore: Option<PathBuf>,
@@ -585,8 +778,14 @@ struct PackageArgs {
     /// arm64-v8a and armeabi-v7a; with --run also the device's).
     #[arg(long, value_delimiter = ',', value_parser = crate::android::ABIS)]
     abi: Vec<String>,
-    /// Android: what to write, an APK (installed directly) or an Android
-    /// App Bundle (`aab`, uploaded to Google Play).
+    /// What to write: on Android an APK (installed directly) or an Android
+    /// App Bundle (`aab`, uploaded to Google Play); on Linux also an
+    /// AppImage (`appimage`), a Flatpak (`flatpak`), a Debian package
+    /// (`deb`) or an RPM package (`rpm`); on Windows also an
+    /// MSIX package (`msix`, the Microsoft Store), signed with `--sign
+    /// <cert.pfx>` when given; on macOS also an installer package for the
+    /// Mac App Store (`pkg`), which needs `--sign`, `--profile` and
+    /// `--installer-sign`.
     #[arg(long, value_enum, default_value_t)]
     format: crate::android::Format,
     /// macOS: the processors the app runs on, `arm64` (Apple silicon),
@@ -599,12 +798,25 @@ struct PackageArgs {
     /// machine at the address it prints).
     #[arg(long)]
     run: bool,
+    /// With --run: the iOS simulator to run the app in (`ios-simulator`;
+    /// name or UDID; default: a booted one, else the newest iPhone) or the
+    /// Android device to install it on (its serial, as `adb devices` lists
+    /// it; default: the one `ANDROID_SERIAL` names, else the first one).
+    #[arg(long, value_name = "DEVICE")]
+    device: Option<String>,
     /// Web: the http(s) URL the site's files are served from, a CDN
     /// (`https://cdn.example.com/app/`), as the page names them; `index.html`
     /// stays at the page's address. Default: next to the page, named
     /// relatively, so the site runs from any directory.
     #[arg(long, value_name = "URL", conflicts_with = "run")]
     asset_url: Option<String>,
+    /// Web only (ignored for other targets): package nsh's runtime in its shared form, the same files for
+    /// every app on this NSH version, so a site embedding several apps
+    /// downloads it once. Each app can be packaged on its own (separate CI
+    /// jobs); serve the runtime files from one place (`--asset-url`).
+    /// Not for an app with Rust components or wasm-bindgen glue.
+    #[arg(long)]
+    shared_runtime: bool,
 }
 
 /// `nsh component`'s actions.
@@ -647,9 +859,11 @@ impl Command {
             Command::Package(args) => Some(&mut args.entry),
             Command::Init { .. }
             | Command::Keygen { .. }
+            | Command::Upgrade { .. }
             | Command::Update { .. }
             | Command::Component { .. }
             | Command::Add { .. }
+            | Command::Remove { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
             | Command::Verify { .. }
@@ -693,6 +907,43 @@ fn parse_limits(spec: &str) -> Result<nsh_core::js::HostLimits, String> {
     nsh_core::js::HostLimits::parse(spec)
 }
 
+/// Where the dev server of `nsh run` and `nsh dev` listens. `--server-only`
+/// serves hosts started elsewhere, on other machines too; a host `nsh dev`
+/// starts is on the network only as `nsh run` starts it; `--host` replaces
+/// the address.
+fn dev_listen(
+    port: Option<u16>,
+    target: run::Target,
+    server_only: bool,
+    host: Option<Ipv4Addr>,
+) -> dev::Listen {
+    let mut listen = dev::Listen::new(
+        port.unwrap_or_default(),
+        server_only || target.uses_network(),
+    );
+    if let Some(host) = host {
+        listen.host = host;
+    }
+    listen
+}
+
+/// Owns the dev server's `port` for `entry`, or the first free one at
+/// `host` (the address the server will listen on) when none was given.
+fn acquire_port(
+    entry: &Path,
+    port: &mut Option<u16>,
+    host: Ipv4Addr,
+) -> anyhow::Result<Option<dev_port::Session>> {
+    match port {
+        Some(port) => dev_port::Session::acquire(*port, entry),
+        None => {
+            let (session, free) = dev_port::Session::acquire_free(entry, host)?;
+            *port = Some(free);
+            Ok(session)
+        }
+    }
+}
+
 /// Refuses `--limits` for an app of Rust only: they are its JS VM's, and it
 /// runs no JS.
 fn no_limits_for_rust(
@@ -713,14 +964,47 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     } = command
     {
         return match store {
-            PublishStore::Ios(args) => publish_ios::publish(&args),
-            PublishStore::Android {
-                bundle,
-                entry,
-                package,
-                credentials,
-                draft,
-            } => play::publish(&bundle, &entry, package, credentials, draft),
+            PublishStore::Ios(args) => publish_ios::publish(&args, apple::ApplePlatform::Ios),
+            PublishStore::Macos(args) => publish_ios::publish(&args, apple::ApplePlatform::Macos),
+            PublishStore::Status {
+                store: StatusStore::Ios(args),
+            } => {
+                let code = publish_ios::print_status(&args, apple::ApplePlatform::Ios)?;
+                std::process::exit(code)
+            }
+            PublishStore::Status {
+                store: StatusStore::Macos(args),
+            } => {
+                let code = publish_ios::print_status(&args, apple::ApplePlatform::Macos)?;
+                std::process::exit(code)
+            }
+            PublishStore::Status {
+                store: StatusStore::Android { app, json },
+            } => play::print_status(&app, json),
+            PublishStore::Doctor {
+                store: DoctorStore::Ios(args),
+            } => publish_ios::doctor(&args, apple::ApplePlatform::Ios),
+            PublishStore::Doctor {
+                store: DoctorStore::Macos(args),
+            } => publish_ios::doctor(&args, apple::ApplePlatform::Macos),
+            PublishStore::Doctor {
+                store: DoctorStore::Android { app, store },
+            } => play::doctor(&app, store.as_deref()),
+            PublishStore::Android(args) => play::publish(&args),
+            PublishStore::Linux(args) => linux_store::publish(&args),
+            PublishStore::Status {
+                store: StatusStore::Linux { entry, json },
+            } => linux_store::status(&entry, json),
+            PublishStore::Doctor {
+                store: DoctorStore::Linux { entry },
+            } => linux_store::doctor(&entry),
+            PublishStore::Windows(args) => publish_windows::publish(&args),
+            PublishStore::Status {
+                store: StatusStore::Windows(args),
+            } => publish_windows::status(&args),
+            PublishStore::Doctor {
+                store: DoctorStore::Windows(app),
+            } => publish_windows::doctor(&app),
         };
     }
     // A package given to `nsh publish` has no app to resolve or build.
@@ -779,14 +1063,27 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             let port = port.get_or_insert(nsh_dev::protocol::DEFAULT_PORT);
             dev_port::Session::acquire(*port, entry)?
         }
-        Command::Run { entry, port, .. } | Command::Dev { entry, port, .. } => match port {
-            Some(port) => dev_port::Session::acquire(*port, entry)?,
-            None => {
-                let (session, free) = dev_port::Session::acquire_free(entry)?;
-                *port = Some(free);
-                session
-            }
-        },
+        // Without `--port`, the first port free where the server will listen.
+        Command::Run {
+            entry,
+            port,
+            target,
+            ..
+        } => {
+            let host = dev_listen(None, *target, false, None).host;
+            acquire_port(entry, port, host)?
+        }
+        Command::Dev {
+            entry,
+            port,
+            target,
+            host,
+            server_only,
+            ..
+        } => {
+            let host = dev_listen(None, *target, *server_only, *host).host;
+            acquire_port(entry, port, host)?
+        }
         _ => None,
     };
     // A Rust app (`nsh.json` "root") has no bundle: it is built, checked,
@@ -808,6 +1105,17 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     if let Some(entry) = command.entry_mut() {
         package::check_nsh_version(entry)?;
     }
+    // `nsh check` runs no bundle, host or runner, so nothing else it does
+    // reads the manifest: what the other commands warn of as they read it
+    // (`read_config`), it says before the type check calls the app fine.
+    // A Rust app's manifest is its describing's (`root_config`), which
+    // refuses what it does not know.
+    if let Command::Check { entry, .. } = &command {
+        if !rust_app::is_root(entry) {
+            package::read_config(entry)?;
+        }
+        check::warn_locales(entry);
+    }
     if let Some(entry) = command.entry_mut()
         && rust_app::is_root(entry)
         && !rust_command
@@ -819,26 +1127,46 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             ui::path(entry)
         );
     }
-    // Only commands that build this machine's headless runner, host or
-    // runner after the describing program share one build with it; the
-    // others (a bundle, a check, a package or a host for another target)
-    // build only the describing program for this machine.
-    let here = |target: run::Target| target == run::Target::native() && target != run::Target::Web;
-    let unify = match &command {
-        Command::Test { .. } => true,
-        Command::Run { target, .. } => here(*target),
-        Command::Dev {
+    // Only commands that also build a `dev` program for this machine
+    // (the headless runner, this machine's development host, or a Rust
+    // app's debug runner) share one build with the describing program;
+    // the others (`nsh build`, `nsh check`, `nsh package`, whose runners
+    // use `runner` rather than `dev`, or a host for another target)
+    // build only the describing program (with `DESCRIBE_PROFILE`).
+    let unify = shares_dev_build(&command);
+    // A Rust app's root reports what the package names and versions it.
+    if let Command::Package(args) = &command {
+        rust_app::set_package_identity(rust_app::PackageIdentity {
+            id: args.id.clone(),
+            name: args.name.clone(),
+            version: args.version.clone(),
+            build: args.build,
+        });
+    }
+    // The target whose hosts or runtime the command builds: an nshm the
+    // app lists for other targets only (`"targets"`) is not linked. A
+    // command for every target (a check, a bundle, an over-the-air
+    // package, a dev server for hosts started elsewhere) links every one.
+    let target = match &command {
+        Command::Test { target, .. } => Some(target.unwrap_or_else(run::Target::native).os()),
+        Command::Run { target, .. }
+        | Command::Dev {
             target,
             server_only: false,
             ..
-        } => here(*target),
-        Command::Package(args) => Some(args.target) == package::PackageTarget::desktop(),
-        _ => false,
+        } => Some(target.os()),
+        Command::Package(args) => args.target.asset_target(),
+        _ => None,
     };
     let app = match command.entry_mut() {
-        Some(entry) => rust_app::of(entry, unify)?,
+        Some(entry) => rust_app::of(entry, unify, target)?,
         None => None,
     };
+    // `.nsh/types` declare the app's modules as every target has them: a
+    // command that leaves some out keeps the ones written before.
+    if types && let Some(entry) = command.entry_mut() {
+        types = nshm::left_out(entry, target)?.is_empty();
+    }
     let Some(app) = app else {
         if let Some(entry) = command.entry_mut() {
             if rust_app::is_root(entry) {
@@ -868,8 +1196,12 @@ fn run(mut command: Command) -> anyhow::Result<()> {
         if ui::stop_requested() {
             return Ok(());
         }
+        // A restart follows a change to the app's Rust, its `Cargo.toml`
+        // among what a session watches: what its crates declare is read
+        // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
+        module_meta::clear_cache();
         match app.describe() {
-            Ok(sets) => set_app_sets(sets),
+            Ok((sets, splits)) => set_app_sets(sets, splits),
             // Its build failed and waited for the next change already.
             Err(e) if e.downcast_ref::<rust_app::Restart>().is_some() => continue,
             // The code just saved does not describe: wait for the fix.
@@ -890,6 +1222,20 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             }
             result => return result,
         }
+    }
+}
+
+fn shares_dev_build(command: &Command) -> bool {
+    let here = |target: run::Target| target == run::Target::native() && target != run::Target::Web;
+    match command {
+        Command::Test { .. } => true,
+        Command::Run { target, .. } => here(*target),
+        Command::Dev {
+            target,
+            server_only: false,
+            ..
+        } => here(*target),
+        _ => false,
     }
 }
 
@@ -918,32 +1264,39 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             path,
             entry,
             filter,
+            release,
             trace,
             fps,
             junit,
+            jobs,
             target,
             browser,
             web_host,
             device,
             display,
             foreground,
+            attach,
         } => test::test(
             &path,
             &entry,
             filter,
+            release,
             trace,
             fps,
             junit.as_deref(),
+            jobs,
             target,
             browser.as_deref(),
             web_host,
             device.as_deref(),
             display.map(|n| n as usize),
             foreground,
+            attach,
         ),
         Command::Dev {
             entry,
             port,
+            host,
             release,
             limits,
             target,
@@ -951,15 +1304,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             server_only,
         } => {
             no_limits_for_rust(&entry, limits)?;
-            // `--server-only` serves hosts started elsewhere, on other
-            // machines too; a host `nsh dev` starts is on the network only
-            // as `nsh run` starts it.
-            let listen = dev::Listen {
-                port: port.unwrap_or_default(),
-                network: server_only || target.uses_network(),
-            };
+            let listen = dev_listen(port, target, server_only, host);
             if server_only {
-                let session = dev::DevSession::start(&entry, listen, release, limits)?;
+                let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
                 session.print_urls();
                 session.watch(|| Ok(false))
             } else {
@@ -972,6 +1319,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                         trace: false,
                         fps: false,
                         points_per_cell: None,
+                        sign: None,
                     },
                     target,
                     device.as_deref(),
@@ -991,6 +1339,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 icon,
                 sign,
                 profile,
+                installer_sign,
                 keystore,
                 key_alias,
                 keystore_password,
@@ -998,11 +1347,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 format,
                 arch,
                 run,
+                device,
                 asset_url,
+                shared_runtime,
             } = *args;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
-            config.id = id.or(config.id);
             config.version = version.or(config.version);
             config.build = build.or(config.build);
             config.icon = icon.map(package::AppIcon::All).or(config.icon);
@@ -1011,8 +1361,10 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 target,
                 out: &out,
                 config,
+                id: id.as_deref(),
                 sign: sign.as_deref(),
-                profile: profile.as_deref(),
+                profiles: &profile,
+                installer_sign: installer_sign.as_deref(),
                 keystore: keystore.as_deref().map(|k| {
                     (
                         k,
@@ -1024,7 +1376,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 format,
                 arch,
                 run,
+                device: device.as_deref(),
                 asset_url: asset_url.as_deref(),
+                shared_runtime,
                 development: false,
             })
         }
@@ -1040,21 +1394,21 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             name,
             size,
             display,
+            background,
             points_per_cell,
+            sign,
         } => {
             no_limits_for_rust(&entry, limits)?;
             run::run(
                 &entry,
-                dev::Listen {
-                    port: port.unwrap_or_default(),
-                    network: target.uses_network(),
-                },
+                dev_listen(port, target, false, None),
                 release,
                 run::HostFlags {
                     limits,
                     trace,
                     fps,
                     points_per_cell,
+                    sign,
                 },
                 target,
                 device.as_deref(),
@@ -1062,20 +1416,24 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                     name: name.as_deref(),
                     size: size.as_deref(),
                     display: display.map(|n| n as usize),
+                    background,
                 },
             )
         }
         Command::Keygen { name } => sign::keygen(&name),
-        Command::Update { channel } => self_update::update(channel),
+        Command::Upgrade { channel } => self_update::update(channel),
         Command::Add {
             source,
             path,
             tag,
             rev,
+            features,
         } => nshm::add(
             &std::env::current_dir()?,
-            nshm::Source::parse(source, path, tag, rev)?,
+            nshm::Added::parse(source, path, tag, rev, features)?,
         ),
+        Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
+        Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {
             ComponentAction::List => component::list(),
             ComponentAction::Add { names } => component::add_named(&names),
@@ -1089,6 +1447,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             key,
             notes,
             links,
+            previous,
             base_url,
             out,
         } => updater::manifest(updater::ManifestOptions {
@@ -1098,6 +1457,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             key: key.as_deref(),
             notes: &notes,
             links: &links,
+            previous: &previous,
             base_url: base_url.as_deref(),
             out: &out,
         }),
@@ -1158,9 +1518,72 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod command_tests {
+    use std::net::Ipv4Addr;
+
     use clap::Parser as _;
 
     use super::{Cli, Command, run::Target};
+
+    #[test]
+    fn publish_macos_and_the_mac_app_store_package_parse() {
+        let cli = Cli::try_parse_from(["nsh", "publish", "macos", "App.pkg", "--submit"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Macos(_)),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["nsh", "publish", "status", "macos"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Status {
+                    store: super::StatusStore::Macos(_)
+                }),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["nsh", "publish", "doctor", "macos"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Doctor {
+                    store: super::DoctorStore::Macos(_)
+                }),
+                ..
+            }
+        ));
+        // An entry directory named `macos` is told apart by its path.
+        let cli = Cli::try_parse_from([
+            "nsh",
+            "publish",
+            "./macos",
+            "--key",
+            "key.secret",
+            "--cert",
+            "key.cert",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Publish { store: None, .. }));
+        assert!(
+            Cli::try_parse_from([
+                "nsh",
+                "package",
+                "--target",
+                "macos",
+                "--format",
+                "pkg",
+                "--sign",
+                "Apple Distribution: Example",
+                "--profile",
+                "App.provisionprofile",
+                "--installer-sign",
+                "3rd Party Mac Developer Installer: Example",
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn publish_ios_and_package_signing_have_separate_arguments() {
@@ -1215,6 +1638,33 @@ mod command_tests {
         );
     }
 
+    /// An iOS package takes a profile for the app and one for each of its
+    /// extensions.
+    #[test]
+    fn ios_packages_take_several_profiles() {
+        let cli = Cli::try_parse_from([
+            "nsh",
+            "package",
+            "--target",
+            "ios",
+            "--profile",
+            "app.mobileprovision",
+            "--profile",
+            "widget.mobileprovision",
+        ])
+        .unwrap();
+        let Command::Package(args) = cli.command else {
+            panic!("not a package command");
+        };
+        assert_eq!(
+            args.profile,
+            [
+                std::path::PathBuf::from("app.mobileprovision"),
+                "widget.mobileprovision".into()
+            ]
+        );
+    }
+
     /// Signing a package again changes no contents, so a flag that shapes a
     /// build is refused rather than ignored, before any file is read.
     #[test]
@@ -1241,9 +1691,55 @@ mod command_tests {
         let cli = Cli::try_parse_from(["nsh", "publish", "android", "app.aab", "--draft"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Publish { store: Some(super::PublishStore::Android { bundle, draft: true, .. }), .. }
-                if bundle == std::path::Path::new("app.aab")
+            Command::Publish { store: Some(super::PublishStore::Android(ref args)), .. }
+                if args.draft && args.bundle.as_deref() == Some(std::path::Path::new("app.aab"))
+                    && args.track == "internal"
         ));
+        let cli = Cli::try_parse_from([
+            "nsh",
+            "publish",
+            "android",
+            "--from",
+            "beta",
+            "--track",
+            "production",
+            "--rollout",
+            "0.1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish { store: Some(super::PublishStore::Android(ref args)), .. }
+                if args.bundle.is_none() && args.from.as_deref() == Some("beta")
+                    && args.rollout == Some(0.1)
+        ));
+        assert!(Cli::try_parse_from(["nsh", "publish", "android"]).is_err());
+        assert!(
+            Cli::try_parse_from(["nsh", "publish", "android", "a.aab", "--from", "beta"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "nsh", "publish", "android", "a.aab", "--draft", "--status", "halted"
+            ])
+            .is_err()
+        );
+        let cli = Cli::try_parse_from(["nsh", "publish", "status", "android", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Status {
+                    store: super::StatusStore::Android { json: true, .. },
+                }),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["nsh", "publish", "doctor", "android"]).is_ok());
+        assert!(Cli::try_parse_from(["nsh", "publish", "status", "linux", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["nsh", "publish", "doctor", "linux"]).is_ok());
+        assert!(Cli::try_parse_from(["nsh", "publish", "linux", "a.tar.gz"]).is_ok());
+        assert!(Cli::try_parse_from(["nsh", "publish", "windows", "a.msix"]).is_ok());
+        assert!(Cli::try_parse_from(["nsh", "publish", "status", "windows", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["nsh", "publish", "doctor", "windows"]).is_ok());
         assert!(Cli::try_parse_from(["nsh", "publish", "."]).is_err());
         assert!(Cli::try_parse_from(["nsh", "publish", "android", "a.aab", "--key", "k"]).is_err());
     }
@@ -1313,6 +1809,22 @@ mod command_tests {
         for value in ["x86-64", "i386", "x86_64-apple-darwin"] {
             assert!(arch(&["--arch", value]).is_err(), "{value}");
         }
+        let cli = Cli::try_parse_from([
+            "nsh",
+            "package",
+            "--target",
+            "macos",
+            "--sign",
+            "Developer ID Application: Example Inc (ABCDE12345)",
+        ])
+        .unwrap();
+        let Command::Package(args) = cli.command else {
+            panic!("expected nsh package");
+        };
+        assert_eq!(
+            args.sign.as_deref(),
+            Some("Developer ID Application: Example Inc (ABCDE12345)")
+        );
     }
 
     #[test]
@@ -1342,6 +1854,24 @@ mod command_tests {
     }
 
     #[test]
+    fn run_and_package_take_the_same_signing_identity() {
+        let identity = "Apple Development: Jane Doe (ABCDE12345)";
+        let cli = Cli::try_parse_from(["nsh", "run", "--sign", identity]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run { sign: Some(ref sign), .. } if sign == identity
+        ));
+        let cli = Cli::try_parse_from(["nsh", "run"]).unwrap();
+        assert!(matches!(cli.command, Command::Run { sign: None, .. }));
+        let cli = Cli::try_parse_from(["nsh", "package", "--target", "macos", "--sign", identity])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Package(ref args) if args.sign.as_deref() == Some(identity)
+        ));
+    }
+
+    #[test]
     fn mobile_hosts_are_selected_explicitly() {
         for command in ["dev", "run"] {
             for (value, expected) in [("ios", Target::Ios), ("android", Target::Android)] {
@@ -1356,6 +1886,19 @@ mod command_tests {
     }
 
     #[test]
+    fn dev_accepts_an_explicit_bind_address() {
+        let cli =
+            Cli::try_parse_from(["nsh", "dev", "--server-only", "--host", "127.0.0.1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Dev {
+                host: Some(Ipv4Addr::LOCALHOST),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn dev_can_serve_hosts_started_separately() {
         let cli = Cli::try_parse_from(["nsh", "dev", "--server-only"]).unwrap();
         assert!(matches!(
@@ -1366,5 +1909,57 @@ mod command_tests {
             }
         ));
         assert!(Cli::try_parse_from(["nsh", "dev", "--server-only", "--target", "ios"]).is_err());
+    }
+
+    #[test]
+    fn test_accepts_release_flag() {
+        let default = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Test { release: false, .. }
+        ));
+        let release = Cli::try_parse_from(["nsh", "test", "--release"]).unwrap();
+        assert!(matches!(
+            release.command,
+            Command::Test { release: true, .. }
+        ));
+        let targeted = Cli::try_parse_from([
+            "nsh",
+            "test",
+            "App.test.tsx",
+            "--release",
+            "--target",
+            "windows",
+        ])
+        .unwrap();
+        assert!(matches!(
+            targeted.command,
+            Command::Test {
+                release: true,
+                target: Some(Target::Windows),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn packages_do_not_share_a_dev_build_with_describe() {
+        for target in ["macos", "linux", "windows", "ios", "android", "web"] {
+            let cli = Cli::try_parse_from(["nsh", "package", "--target", target]).unwrap();
+            assert!(
+                !super::shares_dev_build(&cli.command),
+                "nsh package --target {target} builds with --profile runner, not dev"
+            );
+        }
+        let test = Cli::try_parse_from(["nsh", "test"]).unwrap();
+        assert!(super::shares_dev_build(&test.command));
+        let dev = Cli::try_parse_from(["nsh", "dev"]).unwrap();
+        assert!(super::shares_dev_build(&dev.command));
+        let run = Cli::try_parse_from(["nsh", "run"]).unwrap();
+        assert!(super::shares_dev_build(&run.command));
+        let run_web = Cli::try_parse_from(["nsh", "run", "--target", "web"]).unwrap();
+        assert!(!super::shares_dev_build(&run_web.command));
+        let server_only = Cli::try_parse_from(["nsh", "dev", "--server-only"]).unwrap();
+        assert!(!super::shares_dev_build(&server_only.command));
     }
 }

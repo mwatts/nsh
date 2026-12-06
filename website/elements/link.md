@@ -13,6 +13,29 @@ screen readers. The look is the app's: a `Link` has no color, underline or label
 shows. `href` says where it goes; it is data for the opening, and the URL the desktops show while the pointer rests on
 the link ([Where it goes](#where-it-goes)).
 
+```tsx tabs
+import { mount, Text } from "nsh";
+import { Link } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  return (
+    <Link
+      href="https://example.com/docs"
+      class="self-start text-primary underline hover:opacity-80 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring"
+    >
+      <Text>Read the docs</Text>
+    </Link>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{link, theme};
 use nsh_core::prelude::*;
@@ -26,24 +49,6 @@ fn docs() -> impl IntoElement {
         .focus_visible(|s| s.rounded_sm().outline(px(2.0)).outline_color(move || theme().ring))
         .child(text("Read the docs"))
 }
-```
-
-```tsx tabs
-import { mount, Text } from "nsh";
-import { Link } from "nsh/base";
-
-function App() {
-  return (
-    <Link
-      href="https://example.com/docs"
-      class="self-start text-primary underline hover:opacity-80 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring"
-    >
-      <Text>Read the docs</Text>
-    </Link>
-  );
-}
-
-mount(App);
 ```
 
 `Link` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. In Rust, `link()` makes one
@@ -90,11 +95,14 @@ destination before following it, whatever the link's text says.
   start and end (`https://docs.example.com/guides/getting-…arch=arm64#verify`); in a window too narrow for the line,
   only the path and query give way, again in their middle.
 - A scheme-relative URL (`//cdn.example.com/lib.js`) shows its host the same way. A path of the app's (`/settings`,
-  `docs/intro`) or an `#anchor` shows as written, with control, bidirectional and invisible characters as
-  percent-escapes. A disabled link shows no hint.
+  `docs/intro`), a Windows path (`C:/docs`) or an `#anchor` shows as written, with control, bidirectional and invisible
+  characters as percent-escapes; a path that names a file shows its percent-escapes decoded
+  (`/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md` as `/docs/My Docs/草稿.md`; an escaped `/`, `\`, `?`, `#` or `:` stays
+  written, as does a `?query` or `#fragment` after the path), so the file's name reads, also when a long path is
+  shortened. A disabled link shows no hint.
 - A link's `title` shows above the destination in the same hint (`<Link href="https://nsh.dev/docs" title="The
-  guide">`). It is optional: without it the hint shows the destination alone. It names the page; the link's content
-  and `accessibilityLabel` are still what it reads as.
+  guide">`). It is optional: without it the hint shows the destination alone, and without `href` the hint still
+  shows the title alone. It names the page; the link's content and `accessibilityLabel` are still what it reads as.
 - Links in text show it the same way: a [TextView](./text-view.md) document's links show their Markdown title
   (`[docs](https://example.com "The guide")`) above the destination.
 - An app's [`tooltip`](./tooltip.md) on a link is a separate overlay of its own, not the link's title. It shows above by
@@ -114,6 +122,7 @@ gives its users this check.
 | `disabled` | `.disabled(..)` | `boolean` | `false` | No presses, no press feedback, no keyboard focus; `disabled:` styles apply, and screen readers say it is dimmed. |
 | `current` | `.current(..)` | `boolean` | `false` | The link to the page the user is on, in a navigation or a breadcrumb: screen readers say it is the current page. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say, when the content says too little (an icon). |
+| `accessibilityHint` | `.accessibility_hint(..)` | `string` | none | Explains what activating the link does, as a view's `accessibilityHint`. |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | none | How far outside its bounds presses still count, in points: one number for every side, or the sides named. As a view's `hitSlop`. |
 | `children` | `.child(..)` | `JSX.Element` | none | The content: a label, an icon, anything the app shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The link's look: its color, underline, padding; text properties pass to the texts inside it. |
@@ -188,6 +197,8 @@ past each side, without changing its layout or its look: one number for every si
 
 ## Accessibility
 
+- Give `accessibilityHint` when the label does not explain what opening the link does. It follows reactive values;
+  setting it to `undefined` removes the hint.
 - A link is one element for screen readers, with the role `"link"`; its label is the text of its children, or
   `accessibilityLabel`. `href` stays data: screen readers say the label.
 - `current` is said as the current page (ARIA's `aria-current="page"`), and `disabled` as the platform says a dimmed
@@ -204,8 +215,8 @@ See [Accessibility](../docs/accessibility.md) for labels, roles and announcement
   open the link that has the keyboard focus. The pointer resting on a link shows its URL ([Where it
   goes](#where-it-goes)).
 - The web renders a link with an `href` as an `<a href>` (crawlers follow it; a click with a modifier key or the
-  middle button opens it in a new tab, and a right click shows the browser's menu for links), one without as an
-  element with `role="link"`.
+  middle button opens it in a new tab or window as the browser does, with no `onOpen` or `onPress`, and a right click
+  shows the browser's menu for links), one without as an element with `role="link"`.
 - Terminal: the text inside an enabled link whose `href` is a URL (not a path of the app's) is an OSC 8 hyperlink
   to it, which the terminal emulator opens itself on a modified click, outside `openWith`. The Linux console
   (`TERM=linux`) shows plain text.

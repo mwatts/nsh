@@ -6,7 +6,7 @@
 //! a window of the app's own in the tree, controlled as a dialog is: open
 //! while [`Window::open`] holds, its content in the same reactive graph as
 //! the rest of the app. [`current_window`] is the window the calling code
-//! renders in (the main window outside any [`window`]): a [`WindowRef`]
+//! renders in (the app root's ref outside a window): a [`WindowRef`]
 //! whose [`WindowRef::set`] changes its attributes and whose requests
 //! ([`WindowRef::set_mode`], [`WindowRef::minimize`], ...) the
 //! platform carries out, reporting what happened in
@@ -28,14 +28,14 @@
 //! both.
 //!
 //! ```ignore
-//! let main = current_window();
+//! let window = current_window(); // in a window's content
 //! if let Some(saved) = Storage::get_item("window")
 //!     .and_then(|json| serde_json::from_str::<WindowPlacement>(&json).ok())
 //! {
-//!     main.set_placement(saved);
+//!     window.set_placement(saved);
 //! }
 //! effect(move || {
-//!     if let Some(state) = main.state() {
+//!     if let Some(state) = window.state() {
 //!         let json = serde_json::to_string(&state.placement).unwrap();
 //!         let _ = Storage::set_item("window", json);
 //!     }
@@ -68,9 +68,14 @@ use crate::{
 /// The current window's ([`current_window`]) custom title bar: its height
 /// (`top`) and the widths its native window controls occupy (`left` and
 /// `right`), in points (TS: `titleBar()`). Reading subscribes to changes,
-/// including entering and leaving full screen. These are zero with a
-/// system title bar and on platforms without desktop windows.
+/// including entering and leaving full screen. In macOS full screen the
+/// height stays and `left` is the traffic lights' width only while the
+/// system shows them (pointer at the top of the screen). These are zero
+/// with a system title bar and on platforms without desktop windows.
 pub fn title_bar() -> Edges<Points> {
+    if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
+        return Edges::default();
+    }
     current_window().title_bar()
 }
 
@@ -86,8 +91,12 @@ pub fn set_menu_bar(mode: MenuBarMode) {
 }
 
 /// The current window's state (TS: `windowState()`):
-/// [`WindowRef::state`] of [`current_window`].
+/// [`WindowRef::state`] of [`current_window`]; `None` off the desktops,
+/// where there is no window.
 pub fn window_state() -> Option<WindowState> {
+    if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
+        return None;
+    }
     current_window().state()
 }
 
@@ -109,36 +118,48 @@ pub fn display(id: DisplayId) -> Option<Display> {
 /// Where a [`WindowRef`]'s commands go.
 #[derive(Clone, Copy)]
 enum Target {
-    /// The main window: the root.
+    /// The app root (the invisible host's ref), not a user window.
     Main,
     /// A window of the app's own: the dialog root carrying the ref.
     Own(ElementRef),
 }
 
-/// A window (TS: `WindowRef`): the main window ([`main_window`]) or one of
-/// the app's own ([`window`]), as [`current_window`] gives it. Setting its
-/// attributes and its requests are commands that go out with the commit;
-/// the platform may decline or adjust a request, and [`Self::state`]
-/// reports what happened. Commands to a closed window do nothing.
+/// A window (TS: `WindowRef`): the app root's ref ([`main_window`], the
+/// invisible host, not a user window) or a window of the app's own
+/// ([`window`]), as [`current_window`] gives it. Setting its attributes and
+/// its requests are commands that go out with the commit; the platform may
+/// decline or adjust a request, and [`Self::state`] reports what happened.
+/// Commands to a closed window do nothing.
 #[derive(Clone)]
 pub struct WindowRef {
     id: Rc<str>,
     target: Target,
-    /// The state of a window of the app's own (the main window's is the
+    /// The state of a window of the app's own (the app root's is the
     /// environment's).
     state: Option<Signal<Option<WindowState>>>,
-    /// The hidden title bar's area of a window of the app's own (the main
-    /// window's is the environment's).
+    /// The hidden title bar's area of a window of the app's own (the app
+    /// root's is the environment's).
     title_bar: Option<Signal<Edges<Points>>>,
     /// Closes a window of the app's own as its element does
     /// ([`WindowRef::close`]).
     close: Option<Rc<dyn Fn(WindowCloseCause)>>,
     /// The close presses of a window of the app's own: how many, and the
-    /// last one's reason (the main window's are the environment's).
+    /// last one's reason (the app root's are the environment's).
     close_press: Option<Signal<(u64, CloseReason)>>,
-    /// What a window of the app's own was set to before its element was
-    /// mounted (its content's first render): opened with it.
-    early: Option<Signal<WindowAttributes>>,
+    /// What a window of the app's own was set to and asked for before its
+    /// element was mounted (its content's first render): opened with it.
+    early: Option<Signal<Early>>,
+}
+
+/// What a window's ref was given before its element was mounted.
+#[derive(Clone, Default, PartialEq)]
+struct Early {
+    /// Joins the options it opens with.
+    attributes: WindowAttributes,
+    /// Sent after it opens, in order (`focus()`, `set_mode()`, ...).
+    commands: Vec<DesktopCommand>,
+    /// It closed: nothing more is kept.
+    closed: bool,
 }
 
 impl fmt::Debug for WindowRef {
@@ -155,7 +176,15 @@ impl PartialEq for WindowRef {
     }
 }
 
-/// The main window.
+/// The app root's ref, for commands about the application host: it is not a
+/// user window and has no visible window in window model v2. A desktop app
+/// declares its UI with [`window`]; off the desktops [`window`] shows its
+/// content in the app's one surface. Its window requests (`show`, `hide`,
+/// `focus`, `close`, `minimize`, `restore`, modes and bounds) do nothing: the
+/// host never shows and is not a window to close; [`WindowRef::request_attention`]
+/// still reaches the platform: the app's Dock icon bounces or its launcher
+/// entry turns urgent (the hidden host has no taskbar button on Windows). Use
+/// [`quit`] (or `Application.quit`) to end the app.
 pub fn main_window() -> WindowRef {
     WindowRef {
         id: Rc::from("main"),
@@ -169,26 +198,62 @@ pub fn main_window() -> WindowRef {
 }
 
 /// The window the calling code renders in (TS: `currentWindow()`): the
-/// nearest [`window`] around it, else the main window. Never the focused
-/// window. Call it while rendering and keep the handle: listeners and
-/// tasks find no window around them.
+/// nearest [`window`] around it. Never the focused window. Call it while
+/// rendering and keep the handle: listeners and tasks find no window
+/// around them. Outside every window it is [`main_window`]: the app root's
+/// ref, which a released app's plain root renders in (not a user window on
+/// the desktops).
 pub fn current_window() -> WindowRef {
     super::use_context::<WindowRef>().unwrap_or_else(main_window)
 }
 
+/// The ref of a window JS opened (`<Window>` of `nsh/desktop`) at node
+/// `node`, under its own owner, for the Rust components rendered inside it:
+/// [`current_window`] finds it as it finds a [`window`]'s, with the state
+/// and title bar area `reported` gives and [`WindowRef::report`] keeps.
+/// Commands go to the node; JS keeps its own handle of the window.
+pub(crate) fn js_window(
+    id: &str,
+    node: crate::NodeId,
+    executor: &Rc<super::Executor>,
+    reported: (Option<WindowState>, Edges<Points>),
+) -> (Owner, WindowRef) {
+    Owner::detached().run(|| {
+        super::create_root(|| {
+            let element = ElementRef::new(executor);
+            if let Some(target) = element.target() {
+                target.attach(node);
+            }
+            let this = WindowRef {
+                id: Rc::from(id),
+                target: Target::Own(element),
+                state: Some(super::signal(reported.0)),
+                title_bar: Some(super::signal(reported.1)),
+                close: None,
+                close_press: None,
+                early: None,
+            };
+            super::provide_context(this.clone());
+            this
+        })
+    })
+}
+
 impl WindowRef {
-    /// Its id: the app's (`"main"` for the main window).
+    /// Its id: the app's (`"main"` is a conventional first-window id, with
+    /// no special behavior).
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// It is the main window.
+    /// Whether its id is `"main"` (a conventional first-window id; there
+    /// is no privileged window).
     pub fn is_main(&self) -> bool {
-        matches!(self.target, Target::Main)
+        self.id.as_ref() == "main"
     }
 
     /// The ref on a window of the app's own's dialog root (its node is the
-    /// window's root node); `None` for the main window.
+    /// window's root node); `None` for the app root's ref.
     pub(crate) fn dialog_root(&self) -> Option<super::ElementRef> {
         match &self.target {
             Target::Main => None,
@@ -198,16 +263,37 @@ impl WindowRef {
 
     fn command(&self, command: DesktopCommand) {
         match self.target {
-            Target::Main => super::ambient::desktop_command(command),
-            // Not mounted yet (set while it first renders): the attributes
-            // join the options it opens with, nothing else reaches it.
-            Target::Own(element) => match (command, self.early) {
-                (DesktopCommand::SetAttributes(attributes), Some(early))
-                    if element.node().is_none() =>
-                {
-                    early.update(|e| e.merge(&attributes));
+            Target::Main => {
+                // The host is not a user window: a request would act on the
+                // hidden host, and minimize/restore/mode can present it on
+                // Linux or Windows. Attributes keep the app-root defaults.
+                // Attention is the app's (its Dock icon or launcher entry),
+                // so it passes like the attributes do.
+                if matches!(
+                    command,
+                    DesktopCommand::SetAttributes(_)
+                        | DesktopCommand::Request(WindowRequest::RequestAttention { .. })
+                ) {
+                    super::ambient::desktop_command(command);
                 }
-                (command, _) => element.send(Command::Desktop(Box::new(command))),
+            }
+            // Not mounted yet (`open_window`, or set while it first
+            // renders): the attributes join the options it opens with, and
+            // the other commands follow its opening, in order.
+            Target::Own(element) => match self.early {
+                Some(early) if element.node().is_none() => {
+                    if !early.is_live() {
+                        return;
+                    }
+                    early.update(|e| match command {
+                        _ if e.closed => {}
+                        DesktopCommand::SetAttributes(attributes) => {
+                            e.attributes.merge(&attributes)
+                        }
+                        command => e.commands.push(command),
+                    });
+                }
+                _ => element.send(Command::Desktop(Box::new(command))),
             },
         }
     }
@@ -233,8 +319,12 @@ impl WindowRef {
         self.command(DesktopCommand::SetAttributes(Box::new(attributes)));
     }
 
-    /// Shows it, restoring it when minimized.
+    /// Shows it, restoring it when minimized. The app root's ref never
+    /// shows: the host is invisible in window model v2.
     pub fn show(&self) {
+        if matches!(self.target, Target::Main) {
+            return;
+        }
         self.command(DesktopCommand::Request(WindowRequest::Show));
     }
 
@@ -243,20 +333,42 @@ impl WindowRef {
         self.command(DesktopCommand::Request(WindowRequest::Hide));
     }
 
-    /// Shows it, brings it to the front of its level and focuses it.
+    /// Shows it, brings it to the front of its level and focuses it. The app
+    /// root's ref never shows or takes focus.
     pub fn focus(&self) {
+        if matches!(self.target, Target::Main) {
+            return;
+        }
         self.command(DesktopCommand::Request(WindowRequest::Focus));
     }
 
     /// Closes it, whatever `close_on_press` says. A [`window`] reports it
     /// to [`Window::on_open_change`] with [`WindowCloseCause::Close`], so
-    /// the app's `open` state follows. The main window closes as when the
-    /// user closes it: the app ends with its last window (an embedding host
+    /// the app's `open` state follows. Only this window closes; the app's
+    /// last-window policy decides whether the app ends (an embedding host
     /// decides).
     pub fn close(&self) {
         match &self.close {
             Some(close) => close(WindowCloseCause::Close),
             None => self.command(DesktopCommand::Request(WindowRequest::Close)),
+        }
+    }
+
+    /// What the platform reported of a window JS opened
+    /// ([`js_window`]): its state and title bar area follow.
+    pub(crate) fn report(&self, event: &WindowEvent) {
+        match event {
+            WindowEvent::State(next) => {
+                if let Some(state) = self.state {
+                    state.try_set(Some(**next));
+                }
+            }
+            WindowEvent::TitleBar(area) => {
+                if let Some(title_bar) = self.title_bar {
+                    title_bar.try_set(*area);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -451,7 +563,7 @@ pub struct Window {
 ///     .content(inspector_panel)
 /// ```
 ///
-/// Off the desktops it shows nothing.
+/// Off the desktops it shows its content in the app's one surface.
 pub fn window() -> Window {
     Window {
         options: WindowOptions::default(),
@@ -479,7 +591,7 @@ impl Window {
         self
     }
 
-    /// The id of the window that owns it (`"main"`: the main window).
+    /// The id of the window that owns it (`"main"` is a conventional id).
     pub fn parent(mut self, id: impl Into<String>) -> Self {
         self.options.parent = Some(id.into());
         self
@@ -578,8 +690,15 @@ impl Window {
 
 impl IntoElement for Window {
     fn into_element(self) -> AnyElement {
-        if !super::os().is_desktop() {
-            return super::when(false, Vec::<AnyElement>::new).into_element();
+        // Off the desktops, and in a terminal, the app has one surface: the
+        // window's content is the app's screen while `open`, as TSX's
+        // `<Window>` does.
+        if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
+            let open = self.open.unwrap_or(super::Reactive::Static(true));
+            return match self.content {
+                Some(content) => super::when(move || open.get(), move || content()).into_element(),
+                None => super::when(false, Vec::<AnyElement>::new).into_element(),
+            };
         }
         let Window {
             options,
@@ -624,11 +743,17 @@ impl IntoElement for Window {
                     super::signal(None::<WindowState>),
                     super::signal(Edges::<Points>::default()),
                     super::signal((0u64, CloseReason::default())),
-                    super::signal(WindowAttributes::default()),
+                    super::signal(Early::default()),
                 ),
             };
-            // A window opened again starts from its options.
-            super::untracked(|| early.set(WindowAttributes::default()));
+            // Closed, its ref reaches nothing: what it is asked for then is
+            // not kept for a later opening.
+            super::cleanup(move || {
+                early.try_set(Early {
+                    closed: true,
+                    ..Early::default()
+                });
+            });
             let close: Rc<dyn Fn(WindowCloseCause)> = {
                 let on_open_change = on_open_change.clone();
                 Rc::new(move |cause: WindowCloseCause| {
@@ -666,11 +791,16 @@ impl IntoElement for Window {
                     for r in reactive.iter() {
                         o.attributes.merge(&r.get());
                     }
-                    early.with(|e| o.attributes.merge(e));
-                    o
+                    let commands = early.with(|e| {
+                        o.attributes.merge(&e.attributes);
+                        e.commands.clone()
+                    });
+                    (o, commands)
                 };
-                let apply = |attrs: &mut super::Attrs, o: WindowOptions| {
-                    attrs.rare_mut().window = Some(Box::new(o));
+                let apply = |attrs: &mut super::Attrs, (o, commands): (WindowOptions, _)| {
+                    let rare = attrs.rare_mut();
+                    rare.window = Some(Box::new(o));
+                    rare.window_commands = commands;
                 };
                 // Bound even with static options: what its content sets
                 // while it first renders (`early`) joins them.
@@ -702,8 +832,8 @@ impl IntoElement for Window {
                                 }
                             }
                             WindowEvent::Closed { cause } => close(*cause),
-                            // The root's ([`Core`](crate::Core) hears it).
-                            WindowEvent::QuitRequest => {}
+                            // The root's ([`Core`](crate::Core) hears them).
+                            WindowEvent::QuitRequest | WindowEvent::Reopen => {}
                         }
                     }),
                 ));
@@ -724,8 +854,8 @@ impl IntoElement for Window {
     }
 }
 
-/// Every window of the app's own that is open now (the main window aside),
-/// however it opened: a [`window`] in the tree or [`open_window`].
+/// Every window of the app's own that is open now (the app root's ref
+/// aside), however it opened: a [`window`] in the tree or [`open_window`].
 #[derive(Default, Clone)]
 struct LiveWindows(Vec<WindowRef>);
 
@@ -765,6 +895,8 @@ struct OpenedWindows(Vec<Opened>);
 #[derive(Clone)]
 struct Opened {
     id: Rc<str>,
+    /// One of NSH's own windows ([`open_builtin_window`]).
+    builtin: bool,
     window: Rc<RefCell<Option<Window>>>,
     owner: Owner,
 }
@@ -773,6 +905,23 @@ impl PartialEq for Opened {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.window, &other.window)
     }
+}
+
+thread_local!(static BUILTIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Runs `f`, in which [`open_window`] opens NSH's own windows rather than
+/// the app's: the update prompt `nsh-base` shows for `promptForUpdate`.
+/// They need no `capabilities.windows` grant and do not count toward its
+/// `max`: the app did not ask for them, and most apps declare no windows.
+pub(crate) fn open_builtin_window<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUILTIN.set(self.0);
+        }
+    }
+    let _reset = Reset(BUILTIN.replace(true));
+    f()
 }
 
 /// Opens `window` (made with [`window`]) from anywhere: an event handler, a
@@ -802,7 +951,8 @@ impl PartialEq for Opened {
 /// inspector.set_mode(WindowMode::Normal);
 /// ```
 pub fn open_window(mut window: Window) -> Option<WindowRef> {
-    if !super::os().is_desktop() {
+    window.options.builtin = BUILTIN.get();
+    if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
         log::warn!("open_window: windows of the app's own open on the desktops only");
         return None;
     }
@@ -831,22 +981,31 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
         open.focus();
         return Some(open);
     }
-    let access = super::global::<WindowAccess>().get_untracked().0;
+    let access = super::global::<WindowAccess>()
+        .get_untracked()
+        .0
+        .filter(|_| !window.options.builtin);
     if let Some(access) = access {
-        let pending = opened.with_untracked(|o| {
-            o.0.iter()
-                .filter(|w| LiveWindows::get(&w.id).is_none())
-                .count()
+        // Opened and not yet rendered count, NSH's own windows do not.
+        let (pending, builtin) = opened.with_untracked(|o| {
+            o.0.iter().fold((0, 0), |(pending, builtin), w| {
+                match (LiveWindows::get(&w.id).is_some(), w.builtin) {
+                    (false, false) => (pending + 1, builtin),
+                    (true, true) => (pending, builtin + 1),
+                    _ => (pending, builtin),
+                }
+            })
         });
         if let Err(message) = access.check_window(
             window.options.kind,
             &window.options.attributes,
-            LiveWindows::count() + pending,
+            (LiveWindows::count() + pending).saturating_sub(builtin),
         ) {
             log::warn!("open_window: {message}: the window does not open");
             return None;
         }
     }
+    let builtin = window.options.builtin;
     let user = window.on_open_change.take();
     let on_open_change: OpenChangeFn = {
         let id = id.clone();
@@ -873,7 +1032,7 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
                 })
             }),
             close_press: Some(super::signal((0, CloseReason::default()))),
-            early: Some(super::signal(WindowAttributes::default())),
+            early: Some(super::signal(Early::default())),
         })
     });
     window.on_open_change = Some(on_open_change);
@@ -882,6 +1041,7 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
     opened.update(|o| {
         o.0.push(Opened {
             id,
+            builtin,
             window: Rc::new(RefCell::new(Some(window))),
             owner,
         })
@@ -933,10 +1093,11 @@ impl super::Component for OpenedWindowsHost {
 
 /// Quits the app, as the application menu's Quit item
 /// ([`MenuRole::Quit`]) and the platform's quit key do (TS: `Application.quit`):
-/// its windows close and the engine stops as when the last window closes
-/// (an embedding app's close handling runs as it does for the Quit item),
-/// then the app's run ends, also when closing the window alone would leave
-/// it running (a window kept hidden for the Dock, a tray icon). It quits
+/// the engine stops as when the last window closes (an embedding app's close
+/// handling runs as it does for the Quit item), then the app's run ends, also
+/// when closing the window alone would leave it running (a window kept hidden
+/// for the Dock, a tray icon). It is not a per-window close path: windows'
+/// `on_open_change` may not run. It quits
 /// whether or not the app listens to quit requests ([`on_quit_request`]):
 /// that is how an app that asks first quits once it is ready; a GPUI host
 /// that owns the window is asked first and quits when it is ready. For a
@@ -950,9 +1111,24 @@ pub fn quit() {
     super::desktop_command(DesktopCommand::Quit);
 }
 
+/// Sets when closing the app's last window quits it (TS:
+/// `Application.setQuitMode`; nsh.json's `application.quitMode`):
+/// [`desktop::QuitMode::Platform`] (the default) follows the platform
+/// (macOS stays in the Dock; Windows and Linux quit),
+/// [`desktop::QuitMode::LastWindowClosed`] quits on every platform, and
+/// [`desktop::QuitMode::Explicit`] leaves the app running so it can open
+/// another window, show a tray menu or call [`quit`]. The app root stays
+/// alive while no window is open. A view embedded in another app leaves
+/// the app's lifecycle to that app; on platforms without desktop windows
+/// this has no effect.
+pub fn set_quit_mode(mode: desktop::QuitMode) {
+    super::desktop_command(DesktopCommand::SetQuitMode(mode));
+}
+
 /// Sets which additional requests go to [`on_quit_request`] on standalone
-/// macOS apps (TS: `Application.setQuitRequestOptions`). Both options
-/// default to false; each call replaces them. Without a listener the app
+/// apps (TS: `Application.setQuitRequestOptions`): system requests on macOS
+/// and Windows, main-window closes on macOS. Both options default to false;
+/// each call replaces them. Without a listener the app
 /// still quits as before. Changing the options cancels a pending request.
 /// Replacing the app cancels its request and restores the default options.
 /// Other platforms and embedded views ignore it.
@@ -960,15 +1136,79 @@ pub fn set_quit_request_options(options: desktop::QuitRequestOptions) {
     super::desktop_command(DesktopCommand::SetQuitRequestOptions(options));
 }
 
-/// Cancels the pending quit request on standalone macOS apps (TS:
-/// `Application.cancelQuitRequest`). For an intercepted system request,
-/// this cancels logout or shutdown too. Call [`quit`] to approve instead.
+/// Cancels the pending quit request on standalone macOS, Windows and Linux apps
+/// (TS: `Application.cancelQuitRequest`). For an intercepted system
+/// request, this cancels logout or shutdown too (on Windows, the user can
+/// still end the session anyway). Call [`quit`] to approve instead.
 /// Repeated requests share the pending confirmation until answered.
-/// System requests left unanswered are cancelled after 110 seconds, before
-/// AppKit's logout timeout. Removing the last listener also cancels them.
+/// System requests left unanswered are cancelled after 110 seconds (on
+/// macOS, before AppKit's logout timeout). Removing the last listener also
+/// cancels them.
 /// Nothing happens without a pending request or on other platforms.
 pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
+}
+
+/// The application menu as a window's menu bar shows it on Windows and Linux
+/// (TS: `MenuBar` from `nsh/base` draws it): what
+/// [`set_application_menu`] set, completed with the standard menus (an Edit
+/// menu, Quit) and titled in the app's language. Empty while none is set
+/// and on macOS, whose menu bar is the system's. Reactive: a component
+/// reading it follows the menu. Choose an item with
+/// [`choose_application_menu_item`].
+pub fn application_menu() -> Vec<desktop::MenuItem> {
+    if !desktop_os() || super::os() == Os::MacOs {
+        return Vec::new();
+    }
+    let menu = super::menus::app_menu(&super::view_menus()).get();
+    let Some(items) = menu.items else {
+        return Vec::new();
+    };
+    let mut bar = desktop::menu_bar(&items, false);
+    menu.labels.title_menus(&mut bar);
+    // A role's item shows the label and shortcut the platform gives it.
+    fn roles(items: &mut [desktop::MenuItem], labels: &desktop::MenuLabels) {
+        for item in items {
+            match item {
+                desktop::MenuItem::Action(action) => {
+                    if let Some(role) = action.role {
+                        if action.label.is_empty() {
+                            action.label = labels.label(role).to_owned();
+                        }
+                        if action.shortcut.is_none() {
+                            action.shortcut = role.shortcut(false);
+                        }
+                    }
+                }
+                desktop::MenuItem::Submenu { items, .. } => roles(items, labels),
+                desktop::MenuItem::Separator => {}
+            }
+        }
+    }
+    roles(&mut bar, &menu.labels);
+    bar
+}
+
+/// Chooses `item` of [`application_menu`], as the platform's menu bar does:
+/// its role ([`perform_menu_role`]) or its handler (the app's `onSelect`,
+/// in Rust or JS).
+pub fn choose_application_menu_item(item: &desktop::MenuAction) {
+    match item.role {
+        Some(role) => perform_menu_role(role),
+        None if item.id != 0 => super::act(super::task::Action::ChooseMenuItem(item.id)),
+        None => {}
+    }
+}
+
+/// Performs `role` as the application menu's item of that role does: copy,
+/// paste and the other edit roles act on the focused view, window roles on
+/// the focused window, `quit` asks as the Quit item does (TS:
+/// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
+/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+pub fn perform_menu_role(role: crate::desktop::MenuRole) {
+    if desktop_os() {
+        super::desktop_command(DesktopCommand::PerformMenuRole(role));
+    }
 }
 
 pub use super::quit::QUIT_TIMEOUT;
@@ -1013,9 +1253,9 @@ where
 /// the app decides: it asks the user, saves, or waits for work to finish,
 /// then calls [`quit`]. Without one they quit as before. The system ending
 /// the app (logging out, shutting down) runs [`on_app_quit`] without asking
-/// by default. On macOS, [`set_quit_request_options`] can include system
-/// requests and main-window closes; answer with [`quit`] or
-/// [`cancel_quit_request`]. Standalone apps on macOS, Windows and Linux;
+/// by default. On macOS, Windows and Linux (with a session manager), [`set_quit_request_options`] can
+/// include system requests (and main-window closes on macOS); answer with
+/// [`quit`] or [`cancel_quit_request`]. Standalone apps on macOS, Windows and Linux;
 /// a view embedded in another app leaves the app's lifecycle to that app. On the web, the
 /// user leaving the page (closing its tab, reloading) is the request: `f`
 /// runs then, and a [`quit`] it calls at once lets the page go without a
@@ -1039,6 +1279,30 @@ pub fn on_quit_request(f: impl Fn() + 'static) {
     cleanup(move || drop(subscription));
 }
 
+/// Runs `f` each time the OS asks the app to show itself (TS:
+/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, or a
+/// later launch on Windows and Linux. The app opens or focuses the window
+/// it wants; nothing shows implicitly. Removed with the current owner.
+pub fn on_reopen(f: impl Fn() + 'static) {
+    let owner = Owner::current();
+    let listener: super::quit::ReopenListener = Rc::new(move || owner.run(&f));
+    let subscription = add_reopen_listener(listener);
+    cleanup(move || drop(subscription));
+}
+
+/// Runs `f` when the app's last window closes (TS:
+/// `Application.on("lastWindowClosed", …)`), after the window's own close
+/// path. The quit mode is decided at that close; a JS listener runs in a
+/// later commit, after the decision, so an app that stays alive with no
+/// windows sets `quitMode: "explicit"` before the last close.
+/// Removed with the current owner.
+pub fn on_last_window_closed(f: impl Fn() + 'static) {
+    let owner = Owner::current();
+    let listener: super::quit::LastWindowClosedListener = Rc::new(move || owner.run(&f));
+    let subscription = add_last_window_closed_listener(listener);
+    cleanup(move || drop(subscription));
+}
+
 /// Adds `listener` to what hears the user ask to quit, until the
 /// subscription drops (`Application.on("quitRequest")` keeps one per JS
 /// listener).
@@ -1048,6 +1312,26 @@ pub(crate) fn add_quit_request_listener(
     let requests = &super::ambient::executor().quit_requests;
     let id = requests.borrow_mut().add(listener);
     super::quit::Subscription::new(requests, id)
+}
+
+/// Adds `listener` to what hears the OS ask the app to show itself
+/// (`Application.on("reopen")` keeps one per JS listener).
+pub(crate) fn add_reopen_listener(
+    listener: super::quit::ReopenListener,
+) -> super::quit::Subscription<super::quit::ReopenListener> {
+    let reopens = &super::ambient::executor().reopens;
+    let id = reopens.borrow_mut().add(listener);
+    super::quit::Subscription::new(reopens, id)
+}
+
+/// Adds `listener` to what hears the app's last window close
+/// (`Application.on("lastWindowClosed")` keeps one per JS listener).
+pub(crate) fn add_last_window_closed_listener(
+    listener: super::quit::LastWindowClosedListener,
+) -> super::quit::Subscription<super::quit::LastWindowClosedListener> {
+    let closed = &super::ambient::executor().last_window_closed;
+    let id = closed.borrow_mut().add(listener);
+    super::quit::Subscription::new(closed, id)
 }
 
 /// Adds `listener` to what runs as the app quits, until the subscription
@@ -1384,10 +1668,11 @@ fn desktop_os() -> bool {
 /// Sets the application menu, a submenu per top-level item (`File`,
 /// `Edit`, ...), or with `None` restores the platform's default (TS:
 /// `Menu.setApplicationMenu`). On macOS it is the menu bar, whose first
-/// menu is the app menu (titled with the app's name); on Windows and Linux
-/// the window's menu bar, not shown while the title bar is hidden (its
-/// shortcuts still work: a title bar of the app's own shows its menus with
-/// [`popup_menu`]). Call it again to change it; in an [`effect`] it follows
+/// menu is the app menu (titled with the app's name); on Windows the menu
+/// bar of each normal [`window`], not shown while its title bar is hidden
+/// (its shortcuts still work: a title bar of the app's own shows its menus
+/// with [`popup_menu`]), whose window roles act on that window. Linux does
+/// not show it yet: it belongs to the hidden app host. Call it again to change it; in an [`effect`] it follows
 /// the signals it reads. The items' handlers run while the current owner
 /// lives: the menu stays after it, inert, until it is set again.
 ///
@@ -1438,10 +1723,12 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
 }
 
 /// Shows a context menu of `items` at the pointer (TS: `Menu.popup`). The
-/// chosen item's [`MenuItem::on_select`] runs under the current owner. The
-/// answer comes once the menu closes, chosen or dismissed (at once off
-/// desktops), so a button that opened it can look pressed until then; it
-/// need not be awaited.
+/// chosen item's [`MenuItem::on_select`] runs under the current owner; the
+/// menu closes, nothing chosen, if that owner goes while it is open (show
+/// it under a wider owner to keep it across a refresh of the view that
+/// opened it). The answer comes once the menu closes, chosen or dismissed
+/// (at once off desktops), so a button that opened it can look pressed
+/// until then; it need not be awaited.
 pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
     popup(items, None)
 }
@@ -1487,8 +1774,18 @@ fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
             let mut m = menus.borrow_mut();
             if m.popup_generation == generation {
                 let old = std::mem::take(&mut m.popup);
+                // Still open: its choices can no longer run, so it closes
+                // rather than stay on screen, inert (#4484).
+                let open = m.closed.is_some();
+                m.settle_popup();
                 drop(m);
                 drop(old);
+                if open {
+                    super::ambient::act_if_running(super::task::Action::Command(
+                        crate::ROOT_ID,
+                        Command::Desktop(Box::new(DesktopCommand::ClosePopupMenu)),
+                    ));
+                }
             }
         }
     });
@@ -1679,22 +1976,26 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
 /// the current owner, until [`unregister_global_shortcut`] or the owner
 /// goes. The keystroke is written as a [`MenuItem::shortcut`]'s
 /// (`"mod+shift+k"`). The answer is whether the system took it: `false`
-/// when another app holds it, or off desktops; it need not be awaited.
-/// Registering a keystroke again replaces its function.
+/// when another app holds it, when the keystroke is not one (a warning
+/// names why in the log, and the component goes on — keystrokes often
+/// come from user settings, where a typo must not end it), or off
+/// desktops; it need not be awaited. Registering a keystroke again
+/// replaces its function.
 ///
 /// On Linux it goes through the desktop portal
 /// (`org.freedesktop.portal.GlobalShortcuts`): the desktop may ask the
 /// user to confirm it or let them pick another keystroke, and Hyprland
 /// binds it in its own configuration
 /// (`bind = …, global, <app id>:<shortcut>`).
-///
-/// # Panics
-///
-/// When `keystroke` is not one.
 pub fn register_global_shortcut(keystroke: &str, on_press: impl Fn() + 'static) -> Answer<bool> {
     let shortcut = match Shortcut::parse(keystroke, super::os() == Os::MacOs) {
         Ok(shortcut) => shortcut,
-        Err(e) => panic!("register_global_shortcut: {e}"),
+        Err(e) => {
+            log::warn!("register_global_shortcut: {e}");
+            let (answer, slot) = Answer::new();
+            slot.borrow_mut().deliver(false);
+            return answer;
+        }
     };
     let (answer, slot) = Answer::new();
     if !desktop_os() {
@@ -1750,5 +2051,27 @@ fn unregister_where(remove: impl Fn(&super::menus::Global) -> bool) {
             slot.borrow_mut().deliver(false);
         }
         super::desktop_command(DesktopCommand::UnregisterGlobalShortcut(g.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A keystroke that is not one answers `false` where the call was
+    /// made, instead of ending the component that took it from user
+    /// settings (#2758): the answer is already there to poll.
+    #[test]
+    fn a_keystroke_that_is_not_one_answers_false() {
+        let runtime = crate::element::Runtime::default();
+        runtime.set_environment(crate::element::Environment::default());
+        let _entered = runtime.enter();
+        let answer = register_global_shortcut("ctrl+alt+notakey", || {});
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match std::pin::pin!(answer).poll(&mut cx) {
+            std::task::Poll::Ready(taken) => assert!(!taken),
+            std::task::Poll::Pending => panic!("the answer was to be delivered at once"),
+        }
     }
 }

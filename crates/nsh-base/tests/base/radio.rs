@@ -13,14 +13,14 @@ use std::{
 };
 
 use nsh_base::{radio, radio_group};
-use nsh_core::{MountItem, Size, element::Root, platform::Os, prelude::*};
+use nsh_core::{MountItem, Size, element::Root, geometry::Axis, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
 const PLANS: [&str; 4] = ["Free", "Plus", "Team", "Enterprise"];
 
 fn start<C: Component<Props = ()>>() -> Headless {
-    launch(Root::of::<C>())
+    launch(nsh_testing::windowed_root::<C>())
 }
 
 fn launch(root: Root) -> Headless {
@@ -134,7 +134,7 @@ fn arrows_move_and_check_wrapping_and_skipping_disabled_radios() {
 
 #[test]
 fn right_to_left_trades_left_and_right_and_keeps_up_and_down() {
-    let mut app = launch_in(Root::of::<Plans>(), true);
+    let mut app = launch_in(nsh_testing::windowed_root::<Plans>(), true);
     app.press_key("tab").unwrap();
     // Left is the next radio, Right the previous.
     app.press_key("left").unwrap();
@@ -148,6 +148,146 @@ fn right_to_left_trades_left_and_right_and_keeps_up_and_down() {
     app.press_key("up").unwrap();
     app.wait_for("text:plan:Plus").unwrap();
     app.wait_for("text:changes:5").unwrap();
+}
+
+/// The four plans along `axis` when the app gives one, the third disabled,
+/// none checked at first. The text says which plan is checked.
+fn axis_plans(axis: Option<Axis>) -> impl IntoElement {
+    let plan = signal(None::<usize>);
+    let option = move |i: usize| {
+        radio()
+            .checked(move || plan.get() == Some(i))
+            .disabled(i == 2)
+            .on_change(move |checked: &bool| {
+                assert!(*checked, "a radio asks to be checked");
+                plan.set(Some(i));
+            })
+            .child(text(PLANS[i]))
+    };
+    view()
+        .child(
+            radio_group()
+                .when_some(axis, |group, axis| group.axis(axis))
+                .child(option(0))
+                .child(option(1))
+                .child(option(2))
+                .child(option(3)),
+        )
+        .child(text(move || {
+            format!("plan:{}", plan.get().map_or("none", |i| PLANS[i]))
+        }))
+}
+
+#[component]
+fn NoAxisPlans() -> impl IntoElement {
+    axis_plans(None)
+}
+
+#[component]
+fn VerticalPlans() -> impl IntoElement {
+    axis_plans(Some(Axis::Vertical))
+}
+
+#[component]
+fn HorizontalPlans() -> impl IntoElement {
+    axis_plans(Some(Axis::Horizontal))
+}
+
+#[test]
+fn a_vertical_group_reports_its_axis_to_screen_readers() {
+    let app = start::<VerticalPlans>();
+    assert_eq!(
+        app.screen().accessibility_orientation("role:radiogroup"),
+        Ok(Some(Axis::Vertical))
+    );
+}
+
+#[test]
+fn a_vertical_group_moves_on_up_and_down_and_not_on_left_and_right() {
+    let mut app = start::<VerticalPlans>();
+    app.press_key("tab").unwrap();
+    // A column's Left and Right are the page's: the focus stays on Free.
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+    // Down goes to Plus; Up comes back.
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+}
+
+#[test]
+fn a_horizontal_group_moves_on_left_and_right_and_not_on_up_and_down() {
+    let mut app = start::<HorizontalPlans>();
+    app.press_key("tab").unwrap();
+    // A row's Up and Down are the page's: the focus stays on Free.
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+    // Right goes to Plus; Left comes back.
+    app.press_key("right").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+}
+
+#[test]
+fn a_group_without_an_axis_reports_none_and_keeps_both_pairs() {
+    let app = start::<NoAxisPlans>();
+    assert_eq!(
+        app.screen().accessibility_orientation("role:radiogroup"),
+        Ok(None),
+        "a group with no axis reports none"
+    );
+    let mut app = app;
+    app.press_key("tab").unwrap();
+    // Down moves as Right does.
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    // Right moves as Down does: past the disabled Team to Enterprise.
+    app.press_key("right").unwrap();
+    app.wait_for("text:plan:Enterprise").unwrap();
+    // Up moves as Left does.
+    app.press_key("up").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    // Left moves as Up does.
+    app.press_key("left").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+}
+
+#[test]
+fn an_axis_group_still_skips_disabled_radios() {
+    let mut app = start::<VerticalPlans>();
+    app.press_key("tab").unwrap();
+    // Free → Plus: Team is disabled and Down goes past it.
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Plus").unwrap();
+    // Plus → Enterprise: past the disabled Team.
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Enterprise").unwrap();
+    // Past the end, around to the first.
+    app.press_key("down").unwrap();
+    app.wait_for("text:plan:Free").unwrap();
+}
+
+#[test]
+fn a_group_declares_an_optional_axis() {
+    let declarations = nsh_core::element::declarations(&nsh_base::registry(), &[]);
+    let props = declarations
+        .split_once("export interface RadioGroupProps")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(props.contains("axis?: Axis | null;"), "{props}");
 }
 
 #[test]
@@ -268,7 +408,9 @@ fn ManyRadios(props: ManyProps) -> impl IntoElement {
 /// The mount items one Down sends in a group of `count` radios, and
 /// whether any made or removed a view.
 fn items_per_key(count: usize) -> (usize, usize) {
-    let mut app = launch(Root::new::<ManyRadios>(move || ManyProps { count }));
+    let mut app = launch(nsh_testing::windowed_root_with::<ManyRadios>(move || {
+        ManyProps { count }
+    }));
     let items = Arc::new(AtomicUsize::new(0));
     let made = Arc::new(AtomicUsize::new(0));
     let (seen, created) = (items.clone(), made.clone());
@@ -314,7 +456,7 @@ mod hit_slop {
     use std::sync::{Arc, Mutex};
 
     use nsh_base::{radio, radio_group};
-    use nsh_core::{EdgeInsets, MountBatch, MountItem, NodeId, Size, element::Root, prelude::*};
+    use nsh_core::{EdgeInsets, MountBatch, MountItem, NodeId, Size, prelude::*};
     use nsh_engine::EngineConfig;
     use nsh_testing::Headless;
 
@@ -324,7 +466,7 @@ mod hit_slop {
     fn start<C: Component<Props = ()>>() -> (Headless, Seen) {
         let config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
-            ..EngineConfig::new(Root::of::<C>())
+            ..EngineConfig::new(nsh_testing::windowed_root::<C>())
         };
         let mut app = Headless::start(config).unwrap();
         let seen = Seen::default();
@@ -416,4 +558,39 @@ mod hit_slop {
         // A radio without `hitSlop` never gets one.
         assert_eq!(hit_slop(&seen, widen), EdgeInsets::default());
     }
+}
+
+/// A named group the app describes by its help line.
+#[component]
+fn DescribedPlans() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            radio_group()
+                .accessibility_label("Plan")
+                .accessibility_described_by(help)
+                .child(radio().checked(true).child(text("Free")))
+                .child(radio().child(text("Plus"))),
+        )
+        .child(text("You can change plans later.").element_ref(&help))
+}
+
+#[test]
+fn a_groups_help_line_is_read_on_each_radio() {
+    let app = start::<DescribedPlans>();
+    let screen = app.screen();
+    let help = screen.id("text:You can change plans later.").unwrap();
+    for radio in ["role:radio[Free]", "role:radio[Plus]"] {
+        assert_eq!(screen.accessibility_described_by(radio), Ok(Some(help)));
+        assert_eq!(
+            screen.accessibility_description(radio),
+            Ok(Some("You can change plans later.".to_owned()))
+        );
+    }
+    // The radios take the focus, not the set (a group is no element of
+    // its own for VoiceOver on iOS), so it is not read twice.
+    assert_eq!(
+        screen.accessibility_described_by("role:radiogroup[Plan]"),
+        Ok(None)
+    );
 }

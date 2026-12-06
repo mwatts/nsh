@@ -9,7 +9,12 @@ use nsh_core::{
 use nsh_engine::EngineControl;
 use ratatui_core::layout::Position;
 
-use crate::{Handled, key_scheme::Action, mount::Mounter, render::Geometry};
+use crate::{
+    Handled,
+    key_scheme::{Action, typed_text},
+    mount::Mounter,
+    render::Geometry,
+};
 
 /// A link of a text that is a stop of Tab (`TextLink::focus_stop`): no
 /// view of its own, it stands after its text `view` in the focus order,
@@ -265,13 +270,17 @@ impl Keyboard {
                 input_scope(tree, g.id) == scope
                     && tree.get(g.id).is_some_and(|view| {
                         let editable = view.input.as_ref().is_some_and(|config| config.editable);
+                        let subcell_input = editable
+                            || (view.input.is_some() && view.props.focusable == Some(true));
                         // A field narrower than a Cell (an editor's sink
                         // at its caret, 1 pt wide) is laid out without
-                        // columns, yet takes the typing as on the other
-                        // platforms; a control without Cells is not there.
+                        // columns, yet takes focus and keyboard navigation
+                        // as on the other platforms (including when
+                        // read-only and explicitly focusable); a control
+                        // without Cells is not there.
                         !view.props.accessibility.state.disabled
                             && view.props.focus_stop(has_press(view.events) || editable)
-                            && (editable
+                            && (subcell_input
                                 || (g.bounds.right > g.bounds.left
                                     && g.bounds.bottom > g.bounds.top))
                     })
@@ -298,6 +307,19 @@ impl Keyboard {
         tree: &mut Mounter,
         control: &EngineControl,
     ) {
+        self.focus_field(id, tree, control, true);
+    }
+
+    /// Focuses `id`; a field that takes the focus selects its whole text
+    /// (`selectTextOnFocus`) unless `select` is false: a Shift-press keeps
+    /// the selection it extends.
+    pub(crate) fn focus_field(
+        &mut self,
+        id: Option<NodeId>,
+        tree: &mut Mounter,
+        control: &EngineControl,
+        select: bool,
+    ) {
         let old = self.focused;
         let left = self.left;
         let old_span = tree.focused_span.filter(|&span| Some(span) == old);
@@ -315,11 +337,18 @@ impl Keyboard {
             {
                 field.focused = false;
             }
-            if let Some(field) = id
-                .and_then(|id| tree.get_mut(id))
-                .and_then(|v| v.field.as_mut())
+            if let Some(view) = id.and_then(|id| tree.get_mut(id))
+                && let Some(field) = view.field.as_mut()
             {
                 field.focused = true;
+                if select
+                    && view
+                        .input
+                        .as_ref()
+                        .is_some_and(|config| config.select_text_on_focus)
+                {
+                    field.select_all();
+                }
                 field.report(id.unwrap(), control, false);
             }
         }
@@ -877,13 +906,60 @@ impl Keyboard {
         found.consumed()
     }
 
+    /// A key no binding took (`stroke`, or none the keymap can name) that
+    /// types `key` (the terminal's character, in its case and layout:
+    /// [`typed_text`]) goes to the app's bindings of typed characters (a
+    /// list's typeahead, [`nsh_core::keymap::Keymap::find_typed`]); one
+    /// that fires is reported with the text. True when the key is consumed.
+    /// The terminal composes text itself: only what it committed comes.
+    pub(crate) fn typed(
+        &self,
+        tree: &Mounter,
+        key: &str,
+        stroke: Option<Keystroke>,
+        modifiers: nsh_core::keymap::Modifiers,
+        repeat: bool,
+        control: &EngineControl,
+    ) -> bool {
+        if !tree.keymap.takes_typed() {
+            return false;
+        }
+        let Some(text) = typed_text(key) else {
+            return false;
+        };
+        let editing = self
+            .focused
+            .and_then(|id| tree.get(id))
+            .is_some_and(|v| v.kind == ViewKind::Input);
+        // A binding passing the key through took it.
+        if stroke.is_some_and(|stroke| tree.keymap.find(stroke, editing, repeat) != KeyMatch::None) {
+            return false;
+        }
+        let mut focus = nsh_core::keymap::KeyFocus::default();
+        focus.editing = editing;
+        match tree
+            .keymap
+            .find_typed(ROOT_ID, text, modifiers, focus, repeat, false)
+        {
+            KeyMatch::Fire(id) => {
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    nsh_core::keymap::typed_payload(id, text),
+                );
+                true
+            }
+            KeyMatch::Held => true,
+            KeyMatch::None | KeyMatch::Notify(_) => false,
+        }
+    }
+
     pub(crate) fn action(
         &mut self,
         action: Action,
         tree: &mut Mounter,
         geometry: &[Geometry],
         control: &EngineControl,
-        modifiers: nsh_core::keymap::Modifiers,
     ) -> Handled {
         match action {
             Action::Next | Action::Previous | Action::Left | Action::Right => {
@@ -1010,18 +1086,14 @@ impl Keyboard {
                 if !has_press(events) {
                     return Handled::Ignored;
                 }
-                let position =
-                    nsh_core::Point::new(g.frame.size.width / 2.0, g.frame.size.height / 2.0);
-                let payload = EventPayload::Press(nsh_core::PressEvent {
-                    position,
-                    page_position: g.frame.origin + position,
-                    modifiers,
-                    // A keyboard activation, not a click.
-                    clicks: 0,
-                });
+                // A keyboard activation has no pointer to report: no
+                // payload, as the other backends and the headless driver
+                // press a control from the keyboard, so an app's listener
+                // reads it the same way everywhere (typed listeners and
+                // scripts get `PressEvent::default()`, no clicks).
                 for event in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
                     if events.contains(event) {
-                        control.dispatch_event(g.id, event, payload.clone());
+                        control.dispatch_event(g.id, event, EventPayload::None);
                     }
                 }
                 Handled::Yes

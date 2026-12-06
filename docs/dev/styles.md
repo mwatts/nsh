@@ -73,7 +73,9 @@
   `data-range-start`; names of lower case letters, digits and `-`; the value form `data-[state=open]:` is unknown;
   after the `aria-*` variants, by name, as Tailwind registers them; `deps::DATA`, and a node whose classes read none
   sends nothing when its attributes change), `group-*:` (named groups `group/name`; `group-data-<name>:` too), `first:` / `last:` /
-  `odd:` / `even:` / `only:`, `placeholder:` / `selection:` (a color only, the pseudo-element's: `placeholder:text-*` / `selection:bg-*`, the
+  `odd:` / `even:` / `only:` (the place among the parent's element children; a view that only wraps its content, as an
+  `each` row's root around a `dynamic`, hands its own place to its children with `Element::__pass_position`,
+  `Prop::PassPosition`), `placeholder:` / `selection:` (a color only, the pseudo-element's: `placeholder:text-*` / `selection:bg-*`, the
   `placeholderColor` / `selectionColor` style keys; other utilities under them are unknown), `!` (important). The state classes have style props of their own (`activeStyle`, `hoverStyle`,
   `focusStyle`, `focusVisibleStyle`, `focusWithinStyle`, `disabledStyle`, `checkedStyle`, `indeterminateStyle`, `expandedStyle`,
   `pressedStyle`, a `Button`'s `selectedStyle`), resolved the same way: later states win, `disabled` over all. A nested `<Text>` takes `hover:` and `active:` from the pointer over its characters (`text.md`
@@ -84,7 +86,8 @@
   `focus`, `active` (gpui-base's order of value states); the `aria-*` variants are above them (`aria-busy`,
   `aria-checked`, `aria-expanded`, `aria-invalid`, `aria-pressed`, `aria-selected`, by name), as Tailwind's `aria-*` variants come
   after its pseudo-classes, so an open popup's trigger keeps its look while hovered or pressed. `disabled` (any element) applies `disabled:` and drops
-  the node's press listeners from what is mounted, so it shows no press feedback either. A part of a Rust component
+  the node's press listeners from what is mounted. Its own hover, active and focus variants do not match while disabled;
+  value variants such as `checked:` still match. A part of a Rust component
   shows its control's `checked`, `indeterminate` and `disabled` to its own classes and state styles
   (`Interactive::project_checked`, `project_indeterminate`, `project_disabled`, and `project_focused` for the part the keys act on; `Prop::ProjectedStates`; `project_data` its `data-*` attributes, `Prop::ProjectedData`): a switch's thumb styled `checked:translate-x-4`, with no accessibility
   state or press change on the part, so screen readers hear the control alone. A part shows its control's press
@@ -120,10 +123,20 @@
   `font-sans` / `font-mono`, when the theme sets them, are what the `font-sans` / `font-mono` utilities set
   (`ClassTokens::replaces`), and `font-sans` is the default font of every text (Tailwind's `--font-sans`, a page's
   preflight). Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
-  when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. When the design
+  when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
+  a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
+  `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
+  value is replaced the same way (`rounded-[var(--radius)]` is `rounded-[12px]`); other functions there stay as
+  written. When the design
   tokens the app draws with change (`Core::set_tokens`, `set_host_tokens`; a host's keep the app's names they lack,
   `Tokens::over`), `Core::class_tokens_changed` drops the cached strings that name tokens and resolves
-  their nodes (and the app's classes on Rust components) again; when the names change, every class. `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
+  their nodes (and the app's classes on Rust components) again; when the names change, every class.
+  Nodes whose classes resolve alike share one resolved style (`Core::resolved_styles`, keyed by the `ClassList` and
+  the inputs its `deps()` read: appearance, motion, pointer, terminal, window size, direction, states, position,
+  inherited `currentColor`): its layout, view, text, paint and node-prop records are `Rc`s installed by pointer
+  through the same `Core::install_style` as a node's own style. A node whose style reads more than that (an inline
+  style, `group-*`, `data-*`, `ch`, a `space-*` parent, `env()`, insets, an input) resolves alone. A theme or platform
+  change clears the cache; a token change drops the entries naming tokens. `nsh build` / `nsh dev` warn about unknown static classes in app code (`file:line:col:
   unknown class '...'`, target `nsh::build`); the core logs each unknown class once at run time. Settings
   that are props in React Native are style keys here, as in CSS (`numberOfLines`, `textOverflow`, `userSelect`,
   `pointerEvents`, `objectFit`; `line-clamp-*`, `truncate`, `text-ellipsis`, `select-*`, `pointer-events-*`,
@@ -157,14 +170,14 @@
   context isolates it); `block` boxes never collapse margins with their children (an unset `align-content` resolves to
   `flex-start`, which makes taffy's block a formatting context); strings keep their whitespace (`whitespace-*` sets
   wrapping only; the JSX compiler collapses literal JSX text); `transition` / `transition-all` animate their groups
-  (`TransitionProps`: colors, opacity, transform, shadows, shape), and filters, backdrop filters, gradients and layout
+  (`TransitionProps`: colors, opacity, transform, shadows, shape; `transition-all` adds the clip path and the mask), and filters, backdrop filters, gradients and layout
   take their new values at once; `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
   Tab, a group's arrows and a shortcut show it, a press or a tap does not, a move the app makes (`focus()`, a calendar
   or a dialog opening) shows it after a key and not after a press, and a key typed while the focus does not show
-  shows it. `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
+  shows it. Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
   control keeping the platform's focus) also shows `focus-visible:` while the focus shows, so on such a part
   `focus:` is the cursor and `focus-visible:` the cursor the keyboard is on.
 - **Layout values**: `box-content` / `box-border` select Taffy's content-box / border-box sizing. Width and
@@ -180,17 +193,25 @@
   layout the core gives it a range of travel in the offsets of the nearest scroll view or own list around it (from its
   place less its `top`, or `left` in a horizontal one, to where its end meets its parent's content box) and sends it
   with that view's sticky list rows (`core/sticky.rs`, `MountItem::StickyCells`), which the platforms pin on every
-  scroll. It draws above its siblings of the same `zIndex` (`Node::stack_rank`), as above a page's in-flow boxes.
-  An animated `top` (`left`) is where it sticks, followed every frame: the core keeps it out of the view's bindings
-  (`AnimationProp::StickyTop` / `StickyLeft`, warned once on a view that is not sticky) and sends it as the range's
-  `StickyCell::offset`, which the platforms add as they pin, as for a list's animated `stickyHeaderOffset`. `bottom` /
-  `right` stickiness and a zoomable scroll view are not supported. The `sticky` class sets it, as Tailwind's does.
+  scroll. A `bottom` (`right`) inset instead holds it at the viewport's end less the inset and its size while its
+  normal place is past it, never before its parent's content box's start; when both insets on an axis are set, only
+  the start one applies and the end one is ignored (CSS applies both, letting the start one win only where they
+  conflict). It draws above its siblings of the same `zIndex` (`Node::stack_rank`), as above a page's
+  in-flow boxes. An animated `top` (`left`) is where it sticks, followed every frame: the core keeps it out of the
+  view's bindings (`AnimationProp::StickyTop` / `StickyLeft`, warned once on a view that is not sticky) and sends it as
+  the range's `StickyCell::offset`, which the platforms add as they pin, as for a list's animated
+  `stickyHeaderOffset`. A zoomable scroll view does not pin sticky views. The `sticky` class sets it, as Tailwind's
+  does.
 - **Line heights**: unitless values inherit as multipliers. Percentages and `em` resolve against the element's
   font size before inheritance, so descendants inherit a computed length (`TextStyle::line_height_em`).
-- **`cursor`** keeps resize axes in the core: `nwse-resize` / `nw-resize` / `se-resize` are `Cursor::NwseResize`,
-  `nesw-resize` / `ne-resize` / `sw-resize` are `Cursor::NeswResize`. Windows, Linux, Android, the web and GPUI use
-  the corresponding diagonal cursors. AppKit uses its frame resize cursors on macOS 15 and later; macOS 14 keeps
-  the open-hand fallback. iPad and Mac Catalyst use UIKit's pointer effects.
+- **`cursor`** keeps every resize keyword in the core, as CSS draws them: `col-resize` / `row-resize` are a
+  divider's (arrows on both sides of a bar), `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or
+  corner's both ways (no bar), `n-resize` … `sw-resize` one edge or corner moving outward (#4535). The web and GTK
+  take the CSS names. AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
+  the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
+  styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
+  iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
+  cursor as a divider.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
@@ -201,8 +222,9 @@
 - **`currentColor`**: a border, an outline or a ring whose classes set a width and no color (`border`, `outline-2`,
   `ring`; preflight's `border: 0 solid`) is drawn in the node's text color: its inline style's, its classes', else the one
   it inherits, else black (`CurrentColor`, `Decl::CurrentColor`; such classes depend on `deps::CURRENT_COLOR`). Each node
-  keeps the color it inherits (`inherited_color`): an insert compares it with its new parent's, and a change of a node's
-  color passes down to the descendants that set none (`Core::inherit_color`), restyling those that read it. A style
+  keeps the color it inherits (`Inherited`, "Text style inheritance" below): an insert compares it with its new
+  parent's, and a change of a node's color passes down to the descendants that set none (`Core::inherit`), restyling
+  those that read it. A style
   that sets a border or an outline width and not its color does the same (`StyleDecl::CurrentColor`, applied before
   the classes by `StylePatch::apply_defaults`; such a node is styled as one with classes, and again when its inherited
   color changes). So does a style's `boxShadow` / `textShadow` layer that names no color (`StyleDecl::CurrentColor(BoxShadow)`, the layers in `Pending`, filled in by `Style::apply_current_color` once the node's text color is known),
@@ -230,12 +252,24 @@
   nothing (they inherit already).
 - **Accent** (`accentColor`, Tailwind's `accent-*`): CSS's `accent-color`, the color a system control shows its state in.
   The core passes a native component's own `accentColor` to it as its `accentColor` prop (`Core::sync_accent`), and
-  the control prefers it over the theme color it is otherwise given. Set on the control, not inherited. `nsh/mobile`'s
-  `Switch` reads it (its track when on); the system's segmented control and tab bar could later.
+  the control prefers it over the theme color it is otherwise given. Set on the control, not inherited. NSH's own
+  views do not read it: it is for the native components of apps and nshm, such as a system switch's track when on.
 - **Text style inheritance** (CSS-like): a view's text properties (color, font, size, alignment, ...) pass to the texts and inputs
-  inside it, so `class="text-white"` on a button styles its label. So do its `whitespace-*` / `text-wrap` / `text-nowrap`
-  (and `truncate`'s no wrapping) and `select-*` classes, as CSS's `white-space` and `user-select: auto` (`Core::inherited_text_props`:
-  the text's own, else the nearest view's that says; `select-auto` says none, so it takes the view's). Inset padding / margin (set by Rust
+  inside it, so `class="text-white"` on a button styles its label. So do its `whitespace-*` / `text-wrap` / `text-nowrap` / `text-pretty`
+  (and `truncate`'s no wrapping; typed `.whitespace_nowrap()` / `.whitespace_normal()` / `.text_pretty()`, which have no
+  style key) and `select-*` classes, as CSS's `white-space` and `user-select: auto` (`Core::inherited_text_props`:
+  the text's own, else the nearest view's that says; `select-auto` says none, so it takes the view's). As in CSS,
+  a `nowrap` text that clips and sets an ellipsis is clamped to one line like `truncate` (`Core::rebuild_text`).
+  Each node keeps what it inherits (`Inherited`: the text color and style, the wrapping and selection classes, the
+  alignment and indent, and the paint properties), as CSS computes each element's style, and its texts, inputs and
+  drawings read it there (`Core::inherited_text_style`, `Core::resolved_paint`). A change of what a view passes on
+  (`Core::passed_on`) goes down as far as it changes what the nodes below take (`Core::inherit`), building again the
+  texts and inputs and drawing again the canvases and `currentColor` SVG images that read what changed. An insert
+  compares what the node took where it was with what its new parent passes on: a node moved, or removed and put back,
+  under views passing the same makes nothing again, and one put under views passing something else takes it (a Rust
+  component's children built before its view is made, a `Collapsible`'s content kept while it is closed). Out of the
+  tree a node keeps what it took where it was.
+  Inset padding / margin (set by Rust
   components with `.inset_padding(..)` / `.inset_margin(..)`) and `env()` terms ("Environment variables") are added to the resolved padding / margin, so classes and
   styles keep their own.
 - **Effects** (styles and classes; `effects.rs`): `boxShadow` (CSS syntax, several, `inset`; also `shadow-*` / `ring-*`; a style also takes its layers, `[{ x, y, blur, spread, color, inset }]`, which `nsh-js`'s `shadow_list` writes as the same CSS, so both forms mean one thing),
@@ -265,7 +299,10 @@
   (Apple's Liquid Glass, drawn in the `backdropFilter`'s place on iOS 26 and macOS 26 and later (`UIGlassEffect`, `NSGlassEffectView`, both looked up at run time) and nowhere else, so give a glass
   view a blur to fall back to), `glassTintColor` (the tint of the native glass on iOS 26 and macOS 26;
   `null` restores its native default, an explicit transparent color remains a tint, and the earlier-system blur fallback is unchanged), `maskImage` (a gradient whose alpha decides how much of the view is drawn, its backdrop
-  filter included; iOS, macOS, Android, Linux and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
+  filter included; iOS, macOS, Android, Linux, Windows and web, the topmost layer of several. A masked `backdropFilter` blurs by its exact radius on iOS and macOS, without the material's tint (`PlainBlur` in their `visual.rs`), so layers of them stack into a progressive blur; `Gradient::lerp` transitions it stop by stop between gradients of the same kind and stop count, through the shared `transition.rs` on macOS and Linux, while iOS, Android and web still change it at once), `clipPath` (CSS's `inset()` shape only, a rounded rectangle and no arbitrary
+  path: `ClipInset` in `effects.rs` resolves it against the view's size and is what every backend clips drawing and hit
+  testing to, `HitArea::clipped` for the desktops; it transitions between two insets and changes at once to or from
+  `none`), `mixBlendMode`, `outline*`, `visibility`, `cursor`, `transition*` (CSS: property groups,
   duration, delay, easing) and `animation*` (Tailwind's `spin` / `ping` / `pulse` / `bounce`), `display: grid` with
   `gridTemplateColumns/Rows` (line names: `grid.rs` turns them into taffy's `grid_template_*_names`, one set per
   line between components, a `repeat()` counting as one), `gridAutoFlow/Columns/Rows`, `gridColumn/Row(Start/End)` (by
@@ -289,9 +326,12 @@
   `UIVisualEffectView` (a system material at a fraction: an approximation), text decorations other than solid single lines are
   drawn by `TextView`. Android: `Decor` draws shadows, gradients and outlines; filters are `RenderEffect`s (API 31+; below, only
   color filters through a layer paint), blend modes a layer paint (API 29+), transitions / keyframes `ValueAnimator`s,
-  backdrop blur (API 31+) a `RenderNode` recorded before each frame with what lies behind the view (`Backdrop.java`: each
-  ancestor's background and the siblings drawn before the next ancestor, never the view itself) and blurred by a
-  `RenderEffect`, drawn clipped under the view's background.
+  backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
+  ancestor's background and the siblings drawn before the next ancestor, never the view itself; at the size where the
+  blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
+  view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
+  WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
+  filter layer's viewport. The layer is released when no backdrop samples the page; ordinary WebViews keep no extra layer.
   Known limits: iOS has no CSS filters on views (only `opacity`, `brightness` ≤ 1 and `drop-shadow`; images take every color filter
   and `blur`, applied while decoding); iOS texts draw no gradients or inset shadows; Android has no backdrop blur, `blur` or
   `drop-shadow` before API 31; Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
@@ -313,7 +353,7 @@
   the `transform`): a style's `scale` replaces a class's scale and leaves its rotation. The list keeps how many steps
   each property holds (`Pending::transform_counts`), so setting one moves the animated bindings of those after it.
   Applied right to left like CSS; Android has no skew, `zIndex` (stable order of the native views), `boxShadow`
-  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
+  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a
   longhand wins over its shorthand whatever the key order (`StylePatch::set`, `StyleKey::longhands`: border widths and
@@ -443,9 +483,9 @@ scroll view too; **grids** take their columns from the template
   their header converts exactly (the nearest row), not by the spacing rule above. A **native component** takes its
   explicit size: the platform draws a component registered with it there and leaves the Cells of others blank. A
   **text input** keeps one column after its text, where the caret is when the text fills a line.
-- A **divider the user drags** (a view whose cursor is `col-resize` or `row-resize`: a resizable panel's handle, a
-  dock's split) is one Cell across its axis, as long as its parent lays it out along it, and never left out; what it
-  holds is laid out as hidden (the platform draws its line). One pinned on its parent's edge (absolute at `right: 0`,
+- A **divider the user drags** (a view whose cursor is `col-resize`, `row-resize` or another horizontal or vertical
+  resize cursor: a resizable panel's handle, a dock's split) is one Cell across its axis, as long as its parent lays
+  it out along it, and never left out; what it holds is laid out as hidden (the platform draws its line). One pinned on its parent's edge (absolute at `right: 0`,
   a column header's resize handle) is that edge's line: its Cell is out of the parent's content, as a border's.
 - A **frame around one frame** and nothing else (a bordered box without padding of its own whose only child, through
   boxes without border or padding, is a bordered box: a pane around a bordered list) draws one line, the inner one,
@@ -458,10 +498,13 @@ scroll view too; **grids** take their columns from the template
   text's explicit width rounds up: it was set to hold its line in a GUI's font, and the Cell it would round off
   keeps the line's last column (curve names 84pt wide hold "cubic inOut").
 - What a terminal cannot show well is never emulated. At an icon's size (an explicit width and height both at most
-  48pt) images, videos, web views, shaders and canvases are `display: none`, so they take no Cells, no frame and no
-  hits, and their margins and the gaps beside them go with them (`Core::grid_role`). Larger, they keep their box: a
-  canvas is drawn in braille, the others stay blank (their fill too), and the labels around them stay where the box
-  puts them instead of closing up over it. An empty box in flow (no control) with an explicit size of two Cells or
+  48pt) videos, web views, shaders and canvases are `display: none`, so they take no Cells, no frame and no hits, and
+  their margins and the gaps beside them go with them (`Core::grid_role`). Larger, they keep their box: a canvas is
+  drawn in braille, the others stay blank (their fill too), and the labels around them stay where the box
+  puts them instead of closing up over it. An image keeps its box at every size, as the terminal draws pictures
+  (`LeftOut::Picture`); a box holding only absolute layers in flow (an avatar holding its picture once its initials
+  went) fills its parent's explicit height, as an image filling it does. A box holding a scroll view in flow that grows into what is left and
+  states no height (a picker's grid under its search field) keeps its explicit height, which the scroll view fills. An empty box in flow (no control) with an explicit size of two Cells or
   more each way and a border draws its outline, as its size is its own: a code cell waiting for its digit (an absolute
   one, a selection's box over its items, draws none). So is
   a view with nothing in it smaller than a row both ways and not growing (a status dot in a row, a swatch), except a
@@ -562,5 +605,5 @@ gpui-kit's `Colorize` methods are inherent methods of `Hsla` (no trait to import
 ## Android differences
 
 - **Android differences**: shadows need a background (no content shadows, e.g. text with a transparent background); odd corner
-  radii clip by path before API 33; pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
+  radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
   `decelerationRate` only shapes snapping glides.

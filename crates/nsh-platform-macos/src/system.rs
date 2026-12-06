@@ -45,6 +45,8 @@
 //!   follows the embedding app's, which is the application;
 //! - the wake count (`wakeCount()`): one more on every
 //!   `NSWorkspaceDidWakeNotification`, for every surface;
+//! - the network (`network()`): the system's path monitor
+//!   (`nsh_platform_apple::network`), live;
 //! - the pixel ratio: the window's backing scale factor;
 //! - the window's bounds, mode and display ([`crate::window_state`]), and
 //!   the displays, sent again when they change;
@@ -77,8 +79,8 @@ use std::{
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use nsh_core::{
-    Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
-    geometry::px, platform::clipboard,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    ROOT_ID, geometry::px, platform::clipboard,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
@@ -100,7 +102,7 @@ use objc2_app_kit::{
     NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
     NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
     NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSWorkspace,
+    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
@@ -123,6 +125,19 @@ struct Shown {
     order: Vec<usize>,
     /// Where it shows.
     shows: Shows,
+    /// Where the keyboard focus was in the surface's window when it
+    /// showed: the view (an input or another key stop), or `None` for no
+    /// view (the root or the window). It goes back there when the alert
+    /// closes, as on Linux and in AppKit's own panels; else AppKit's key
+    /// window change can hand it to the window's first key view (the
+    /// first text field, a settings page's search).
+    focus_before: Option<FocusBefore>,
+}
+
+/// The focus to restore when an alert closes ([`Shown::focus_before`]).
+struct FocusBefore {
+    window: objc2::rc::Weak<objc2_app_kit::NSWindow>,
+    view: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Where an alert shows ([`show_dialog`]).
@@ -250,6 +265,14 @@ fn install(mtm: MainThreadMarker) {
                 ),
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(NSCurrentLocaleDidChangeNotification),
+                None,
+                Some(&queue),
+                &block,
+            ),
+            // The route to the network changed (`network()`): posted by
+            // the shared path monitor on the main thread.
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(&nsh_platform_apple::network::changed_name()),
                 None,
                 Some(&queue),
                 &block,
@@ -409,7 +432,8 @@ fn update(surface: &Surface) {
     env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
     env.screen_reader = workspace.isVoiceOverEnabled();
     env.rtl = preferred_language_rtl();
-    env.pixel_ratio = pixel_ratio(surface);
+    env.pixel_ratio =
+        crate::window::primary(surface).map_or_else(|| pixel_ratio(surface), |(_, scale)| scale);
     env.os = Os::MacOs;
     env.os_version = os_version();
     env.idiom = Idiom::Desktop;
@@ -417,6 +441,7 @@ fn update(surface: &Surface) {
     env.keyboard_height = px(0.0);
     env.lifecycle = lifecycle(surface.mtm, surface.testing());
     env.window_state = crate::window_state::read(surface);
+    env.network = nsh_platform_apple::network::network(surface.mtm);
     surface.set_environment(env);
 }
 
@@ -630,6 +655,15 @@ fn os_version() -> (u16, u16) {
     })
 }
 
+/// Reports a clipboard write's result (`clipboard_write_result`).
+fn clipboard_written(surface: &Rc<Surface>, written: bool) {
+    surface.event(
+        ROOT_ID,
+        EventKind::ClipboardWrite,
+        EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+    );
+}
+
 /// A command not addressed to a kind of view.
 pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
@@ -660,18 +694,20 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             let pasteboard = NSPasteboard::generalPasteboard();
             pasteboard.clearContents();
             // SAFETY: an immutable AppKit constant.
-            pasteboard
+            let written = pasteboard
                 .setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+            clipboard_written(surface, written);
         }
         Command::SetClipboardItem(item) => {
             let pasteboard = NSPasteboard::generalPasteboard();
             pasteboard.clearContents();
             // SAFETY: immutable AppKit constants.
             let (string, kind_html) = unsafe { (NSPasteboardTypeString, NSPasteboardTypeHTML) };
-            pasteboard.setString_forType(&NSString::from_str(&item.text), string);
+            let mut written = pasteboard.setString_forType(&NSString::from_str(&item.text), string);
             if let Some(html) = &item.html {
-                pasteboard.setString_forType(&NSString::from_str(html), kind_html);
+                written &= pasteboard.setString_forType(&NSString::from_str(html), kind_html);
             }
+            clipboard_written(surface, written);
         }
         Command::ReadClipboard { id, has_only } => read_clipboard(surface, *id, *has_only),
         Command::SetClipboardImage(uri) => set_clipboard_image(uri),
@@ -684,7 +720,6 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             crate::file_requests::pick_files(surface, *id, request);
         }
         Command::PickScreenColor { id } => crate::screen_color::pick_screen_color(surface, *id),
-        Command::Share { id, sheet } => crate::share::schedule(surface, *id, sheet),
         Command::RenderCanvas {
             id,
             drawing,
@@ -700,7 +735,6 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             *scale,
             *format,
         ),
-        Command::Speech(command) => surface.control(|c| crate::speech::command(c, command)),
         Command::Audio(command) => surface.control(|c| {
             let base = surface.asset_base.borrow().clone();
             crate::audio::command(&surface.audio, c, command, base.as_ref())
@@ -742,7 +776,11 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress => {}
-        other => log::debug!("macos: command {other:?} is not supported"),
+        // The app's design tokens, for the platform's own controls: here
+        // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
+        // look, and the app's views already have the tokens resolved.
+        Command::Tokens(_) => {}
+        other => nsh_core::platform::warn_unsupported("macos", &other),
     }
 }
 
@@ -895,7 +933,7 @@ impl DialogAnswer {
 
 /// The text field of `dialog`'s input, made to be `alert`'s accessory view
 /// (an alert's only), focused as it shows.
-fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>> {
+fn text_field(alert: &NSAlert, dialog: &AlertDialogRequest) -> Option<Retained<NSTextField>> {
     let input = dialog.input.as_ref().filter(|_| !dialog.sheet)?;
     let mtm = MainThreadMarker::from(alert);
     let field = NSTextField::textFieldWithString(&NSString::from_str(&input.text), mtm);
@@ -916,7 +954,12 @@ fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>>
 /// text as it takes the focus, so without `select_all` the caret goes
 /// after it once the alert shows; while a required field is empty only
 /// the cancel buttons are enabled (`order` as in [`Shown::order`]).
-fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: &DialogAnswer) {
+fn follow_text_field(
+    alert: &NSAlert,
+    dialog: &AlertDialogRequest,
+    order: &[usize],
+    answer: &DialogAnswer,
+) {
     let (Some(field), Some(input)) = (&answer.field, &dialog.input) else {
         return;
     };
@@ -985,7 +1028,7 @@ fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: 
 /// its window) shows its alert on its own too, app-modal in the app that
 /// embeds it, as the open and save panels do. Answers the button's index;
 /// -1 when it closes without one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let mtm = surface.mtm;
     let alert = NSAlert::new(mtm);
     let answer = Rc::new(DialogAnswer {
@@ -1059,6 +1102,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
             alert: alert.clone(),
             answer,
             order,
+            focus_before: focus_before(surface),
             shows: if window.is_some() {
                 Shows::Sheet
             } else {
@@ -1091,7 +1135,76 @@ fn closed(alert: &NSAlert, response: NSModalResponse) {
         Some(s.dialogs.remove(at))
     });
     if let Some(shown) = shown {
+        // Before the answer: a focus the app moves in answer to it wins.
+        if let (Some(surface), Some(before)) = (shown.surface.upgrade(), &shown.focus_before) {
+            restore_focus(&surface, before);
+        }
         shown.answer.answer(answered_index(&shown.order, response));
+    }
+}
+
+/// The NSH view holding the keyboard focus in `window`: the first
+/// responder's view or, for a field's field editor, its nearest NSH
+/// ancestor (the input). `None` when the window or no view holds it.
+fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let mut view = responder.downcast::<NSView>().ok()?;
+    loop {
+        if crate::view::NshView::from_ns(&view).is_some() {
+            return Some(view);
+        }
+        view = crate::view::superview(&view)?;
+    }
+}
+
+/// Where the focus is in `surface`'s window as an alert shows
+/// ([`Shown::focus_before`]); `None` for a surface in no window.
+fn focus_before(surface: &Surface) -> Option<FocusBefore> {
+    let window = surface.root.ns().window()?;
+    let root = crate::input::root_in(surface, &window);
+    let view = focused_view(&window).filter(|v| !std::ptr::eq(&**v, root.ns()));
+    Some(FocusBefore {
+        window: objc2::rc::Weak::from_retained(&window),
+        view: view.map(|v| objc2::rc::Weak::from_retained(&v)),
+    })
+}
+
+/// Puts the focus back where it was when the alert showed: in the view
+/// that had it, the caret of an input at the end (as `focus()` puts it,
+/// AppKit would select its whole text), or on the root when no view had it
+/// or that view is gone, hidden or no longer focusable.
+fn restore_focus(surface: &Surface, before: &FocusBefore) {
+    let Some(window) = before.window.load() else {
+        return;
+    };
+    let root = crate::input::root_in(surface, &window);
+    let previous = before
+        .view
+        .as_ref()
+        .and_then(|w| w.load())
+        .filter(|v| {
+            v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
+                && !v.isHiddenOrHasHiddenAncestor()
+        })
+        .and_then(|v| crate::view::NshView::from_ns(&v));
+    let now = focused_view(&window);
+    if let Some(view) = previous {
+        if now.as_deref().is_some_and(|n| std::ptr::eq(n, view.ns())) {
+            return;
+        }
+        if view.kind() == nsh_core::ViewKind::Input {
+            if view.seen_by_keys() {
+                crate::text_input::focus(&view);
+                return;
+            }
+        } else if crate::input::is_key_stop(&view)
+            && crate::popup::make_first_responder(&window, Some(view.ns()))
+        {
+            return;
+        }
+    }
+    if now.is_some_and(|v| !std::ptr::eq(&*v, root.ns())) {
+        crate::popup::make_first_responder(&window, Some(root.ns()));
     }
 }
 
@@ -1268,7 +1381,7 @@ pub(crate) fn answer_dialog(surface: &Rc<Surface>, button: Option<&str>) -> Resu
 
 /// The pasteboard types of images NSH reads and writes, by MIME type, in
 /// the order they are read: the first one the pasteboard holds wins.
-const IMAGE_TYPES: [(&str, &str); 6] = [
+pub(crate) const IMAGE_TYPES: [(&str, &str); 6] = [
     ("image/png", "public.png"),
     ("image/jpeg", "public.jpeg"),
     ("image/gif", "com.compuserve.gif"),
@@ -1358,30 +1471,63 @@ pub(crate) fn pasted(pasteboard: &NSPasteboard) -> nsh_core::PasteEvent {
             .unwrap_or_default(),
     );
     paste.html = pasted_html(pasteboard).unwrap_or_default();
-    let file_url = NSString::from_str("public.file-url");
     for item in pasteboard
         .pasteboardItems()
         .map(|i| i.to_vec())
         .unwrap_or_default()
     {
-        if let Some(uri) = item.stringForType(&file_url) {
-            paste.uris.extend(crate::file_drop::local_file_uri(&uri));
-            continue;
-        }
-        let image = IMAGE_TYPES.iter().find_map(|(mime, kind)| {
-            item.dataForType(&NSString::from_str(kind))
-                .map(|data| (*mime, data.to_vec()))
-        });
-        let Some((mime, bytes)) = image else {
-            continue;
-        };
-        let bytes = match mime {
-            "image/tiff" | "image/bmp" => to_png(&bytes).unwrap_or(bytes),
-            _ => bytes,
-        };
-        paste.files.push(nsh_core::PastedFile::image(bytes));
+        paste_item(&item, &mut paste);
     }
     paste
+}
+
+fn paste_item(item: &objc2_app_kit::NSPasteboardItem, paste: &mut nsh_core::PasteEvent) {
+    let uri = item
+        .stringForType(ns_string!("public.file-url"))
+        .and_then(|uri| crate::file_drop::local_file_uri(&uri));
+    if let Some(uri) = &uri {
+        let types = item.types();
+        // Finder can supply a file icon alongside the URL. Only probe
+        // the file when this item offers a possible image fallback.
+        if types.containsObject(ns_string!("com.apple.finder.node"))
+            || types.containsObject(ns_string!("com.apple.finder.noderef"))
+            || !IMAGE_TYPES
+                .iter()
+                .any(|(_, kind)| types.containsObject(&NSString::from_str(kind)))
+            || nsh_core::access::file_url_path(uri).is_none_or(|path| prefer_file_url(&path))
+        {
+            paste.uris.push(uri.clone());
+            return;
+        }
+    }
+    let image = IMAGE_TYPES.iter().find_map(|(mime, kind)| {
+        item.dataForType(&NSString::from_str(kind))
+            .filter(|data| data.length() > 0)
+            .map(|data| (*mime, data.to_vec()))
+    });
+    let Some((mime, bytes)) = image else {
+        paste.uris.extend(uri);
+        return;
+    };
+    let bytes = match mime {
+        "image/tiff" | "image/bmp" => to_png(&bytes).unwrap_or(bytes),
+        _ => bytes,
+    };
+    paste.files.push(nsh_core::PastedFile::image(bytes));
+}
+
+/// Keep directories and special files as URLs. Opening a regular file
+/// checks the current process's read access without reading its contents.
+pub(crate) fn prefer_file_url(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    if path.metadata().is_ok_and(|metadata| !metadata.is_file()) {
+        return true;
+    }
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .is_ok()
 }
 
 /// The pasteboard's formatted content as HTML: `public.html` as browsers,
@@ -1505,21 +1651,14 @@ fn attributed_html(text: &NSAttributedString) -> Option<String> {
     Some(String::from_utf8_lossy(&data.to_vec()).into_owned())
 }
 
-/// Whether `pasteboard` holds what a text view's own paste leaves out:
-/// images or local files (reading the types is no paste: no privacy
-/// notice).
-pub(crate) fn has_pasted_files(pasteboard: &NSPasteboard) -> bool {
-    pasteboard.types().is_some_and(|types| {
-        IMAGE_TYPES
-            .iter()
-            .map(|(_, kind)| *kind)
-            .chain(["public.file-url"])
-            .any(|kind| types.containsObject(&NSString::from_str(kind)))
-    })
+/// Whether `pasteboard` holds any type (reading the types is no paste:
+/// no privacy notice).
+pub(crate) fn has_pasted_types(pasteboard: &NSPasteboard) -> bool {
+    pasteboard.types().is_some_and(|types| !types.is_empty())
 }
 
 /// Encoded image `bytes` (a TIFF) encoded again as PNG.
-fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
     // SAFETY: an empty dictionary of properties is valid for every type.
     let png = unsafe {
@@ -1591,7 +1730,7 @@ mod tests {
         NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
     };
 
-    use super::{Shows, answered_index, next_alone, pasted_html};
+    use super::{Shows, answered_index, has_pasted_types, next_alone, paste_item, pasted_html};
 
     #[test]
     fn alerts_on_their_own_show_one_at_a_time_oldest_first() {
@@ -1638,6 +1777,69 @@ mod tests {
         board.clearContents();
         board.setData_forType(Some(&NSData::with_bytes(bytes)), &NSString::from_str(kind));
         board
+    }
+
+    #[test]
+    fn paste_prefers_files_with_an_inline_image_fallback() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        use objc2_app_kit::NSPasteboardItem;
+        use objc2_foundation::NSURL;
+
+        let (_, bytes) = nsh_core::image::decode_data_uri("data:;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==").unwrap();
+        let readable = "file:///etc/hosts";
+        let denied = std::env::temp_dir().join(format!("nsh-paste-{}.png", std::process::id()));
+        std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o000)
+            .open(&denied)
+            .unwrap();
+        let denied_url = NSURL::fileURLWithPath(&NSString::from_str(denied.to_str().unwrap()))
+            .absoluteString()
+            .unwrap()
+            .to_string();
+        let can_read = std::fs::File::open(&denied).is_ok();
+        let missing = "file:///dev/null/nsh-inaccessible.png";
+        for (uri, finder, image, expect_image) in [
+            (Some(denied_url.as_str()), false, true, !can_read),
+            (Some(missing), false, true, true),
+            (Some(readable), false, true, false),
+            (Some(missing), true, true, false),
+            (Some(missing), false, false, false),
+            (None, false, true, true),
+        ] {
+            let item = NSPasteboardItem::new();
+            if let Some(uri) = uri {
+                item.setString_forType(
+                    &NSString::from_str(uri),
+                    &NSString::from_str("public.file-url"),
+                );
+            }
+            if finder {
+                item.setData_forType(
+                    &NSData::with_bytes(&[]),
+                    &NSString::from_str("com.apple.finder.node"),
+                );
+            }
+            if image {
+                item.setData_forType(
+                    &NSData::with_bytes(&bytes),
+                    &NSString::from_str(if finder { "public.tiff" } else { "public.png" }),
+                );
+            }
+            let mut event = nsh_core::PasteEvent::new("");
+            paste_item(&item, &mut event);
+            if expect_image {
+                assert!(event.uris.is_empty());
+                assert_eq!(event.files.len(), 1);
+                assert_eq!(event.files[0].data, bytes);
+            } else {
+                assert_eq!(event.uris, [uri.unwrap()]);
+                assert!(event.files.is_empty());
+            }
+        }
+        std::fs::remove_file(denied).unwrap();
     }
 
     #[test]
@@ -1691,5 +1893,26 @@ mod tests {
     fn no_formatted_content() {
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
+    }
+
+    #[test]
+    fn pasteboard_types_include_custom_and_exclude_empty() {
+        let empty = NSPasteboard::pasteboardWithUniqueName();
+        empty.clearContents();
+        assert!(!has_pasted_types(&empty));
+
+        let custom = board("com.example.custom-content", br#"{"text":"hi"}"#);
+        assert!(has_pasted_types(&custom));
+
+        let image = board("public.png", b"\x89PNG");
+        assert!(has_pasted_types(&image));
+
+        let file = board("public.file-url", b"file:///tmp/a.txt");
+        assert!(has_pasted_types(&file));
+
+        for pb in [&empty, &custom, &image, &file] {
+            // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
+            let _: () = unsafe { objc2::msg_send![pb, releaseGlobally] };
+        }
     }
 }

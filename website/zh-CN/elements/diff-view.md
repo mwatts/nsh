@@ -11,21 +11,10 @@ demo: el-diff-view
 
 `DiffView` 负责行为，并带有一套由主题令牌构成的默认外观：主题的 `font-mono`，13pt 字号、20pt 行高，行号用 `muted-foreground`，新增的行染上绿色、删除的行染上红色，改动的单词颜色更深，每个改动行的行号栏边缘有一条竖条，分隔行在 `muted` 底色上。每个部件都在这些默认值之上接受应用的样式（`classes` 和 `styles`）。Rust 用 `nsh_base::diff_view()` 创建它，TSX 用 `nsh/base` 中的 `<DiffView>`。
 
-```rust tabs
-use nsh_base::diff_view;
-use nsh_core::prelude::*;
-
-const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
-const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
-
-fn review() -> impl IntoElement {
-    diff_view().old_value(OLD).new_value(NEW).language("rust").flex_1()
-}
-```
-
 ```tsx tabs
 import { mount } from "nsh";
 import { DiffView } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 const OLD = `fn total(prices: &[u32]) -> u32 {
     prices.iter().sum()
@@ -40,10 +29,26 @@ function App() {
   return <DiffView oldValue={OLD} newValue={NEW} language="rust" class="flex-1" />;
 }
 
-mount(App);
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
 ```
 
-视图填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。
+```rust tabs
+use nsh_base::diff_view;
+use nsh_core::prelude::*;
+
+const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
+const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
+
+fn review() -> impl IntoElement {
+    diff_view().old_value(OLD).new_value(NEW).language("rust").flex_1()
+}
+```
+
+视图填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。断行位置与 [`Editor`](./editor.md) 相同：代码和拉丁文字在空格处换行；中日韩文字按 Unicode 的断行规则换行，可以在字与字之间换行，`，` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
 
 <a id="two-texts-or-a-patch"></a>
 
@@ -127,6 +132,16 @@ const files = signal<DiffFile[]>([]);
 
 ```tsx
 <DiffView oldValue={before()} newValue={after()} language="md" layout="unified" inline="word" indicators="classic" class="flex-1" />
+```
+
+<a id="ignoring-whitespace"></a>
+
+## 忽略空白
+
+`ignoreWhitespace` 在比较行时去掉行内的空白，所以只在空格、制表符或缩进上有变化的行不算改动，与 `git diff -w` 和代码评审工具的 “Hide whitespace” 相同。这些行仍按原样显示，只有空白变化的行读起来像未改动的上下文。换行符不算空白：末尾缺少换行符仍然是一处改动。补丁中的每个 hunk 也按同样方式比较；只有空白变化的 hunk 保留它的标题和行，但不计入改动。
+
+```tsx
+<DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
 <a id="collapsed-lines"></a>
@@ -262,6 +277,53 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
 
 把它们合起来，就能在视图旁边做一个代码编辑器里那样的概览标尺：每处改动一个标记，一个滑块盖住视野中的行，点击或拖动即可滚动到那里。下面的标尺与视图等高：
 
+```tsx tabs
+import { Each, signal, View, type ViewRef } from "nsh";
+import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
+
+let diff!: DiffViewRef;
+let ruler!: ViewRef;
+let rulerTop = 0;
+const rows = signal({ y: 0, height: 0, view: 0 });
+const marks = signal<DiffHunkBounds[]>([]);
+// Points of the rows per point of the ruler.
+const scale = () => Math.max(rows().height, 1) / Math.max(rows().view, 1);
+// The thumb's middle at the pointer.
+const follow = (pageY: number) => diff.setScrollOffset({ x: 0, y: (pageY - rulerTop) * scale() - rows().view / 2 });
+
+<View class="flex-1 flex-row">
+  <DiffView
+    ref={diff}
+    oldValue={before()}
+    newValue={after()}
+    onScroll={({ offset, contentSize, size }) => rows.set({ y: offset.y, height: contentSize.height, view: size.height })}
+    onHunkBoundsChange={({ hunkBounds }) => marks.set(hunkBounds)}
+    class="flex-1"
+  />
+  <View
+    ref={ruler}
+    class="w-3 bg-muted"
+    onStartShouldSetResponder={() => true}
+    onResponderGrant={async (e) => {
+      const y = e.pageY;
+      rulerTop = (await ruler.measure())?.pagePosition.y ?? 0;
+      follow(y);
+    }}
+    onResponderMove={(e) => follow(e.pageY)}
+  >
+    <Each of={marks()}>
+      {(mark) => (
+        <View
+          class="absolute inset-x-0 bg-amber-500"
+          style={{ top: mark().bounds.origin.y / scale(), height: Math.max(mark().bounds.size.height / scale(), 2) }}
+        />
+      )}
+    </Each>
+    <View class="absolute inset-x-0 bg-foreground/20" style={{ top: rows().y / scale(), height: rows().view / scale() }} />
+  </View>
+</View>
+```
+
 ```rust tabs
 use nsh_base::{DiffHunkBounds, DiffView, DiffViewApi, DiffViewEvent, diff_view, theme};
 use nsh_core::prelude::*;
@@ -342,53 +404,6 @@ fn review(old: SharedString, new: SharedString) -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { Each, signal, View, type ViewRef } from "nsh";
-import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
-
-let diff!: DiffViewRef;
-let ruler!: ViewRef;
-let rulerTop = 0;
-const rows = signal({ y: 0, height: 0, view: 0 });
-const marks = signal<DiffHunkBounds[]>([]);
-// Points of the rows per point of the ruler.
-const scale = () => Math.max(rows().height, 1) / Math.max(rows().view, 1);
-// The thumb's middle at the pointer.
-const follow = (pageY: number) => diff.setScrollOffset({ x: 0, y: (pageY - rulerTop) * scale() - rows().view / 2 });
-
-<View class="flex-1 flex-row">
-  <DiffView
-    ref={diff}
-    oldValue={before()}
-    newValue={after()}
-    onScroll={({ offset, contentSize, size }) => rows.set({ y: offset.y, height: contentSize.height, view: size.height })}
-    onHunkBoundsChange={({ hunkBounds }) => marks.set(hunkBounds)}
-    class="flex-1"
-  />
-  <View
-    ref={ruler}
-    class="w-3 bg-muted"
-    onStartShouldSetResponder={() => true}
-    onResponderGrant={async (e) => {
-      const y = e.pageY;
-      rulerTop = (await ruler.measure())?.pagePosition.y ?? 0;
-      follow(y);
-    }}
-    onResponderMove={(e) => follow(e.pageY)}
-  >
-    <Each of={marks()}>
-      {(mark) => (
-        <View
-          class="absolute inset-x-0 bg-amber-500"
-          style={{ top: mark().bounds.origin.y / scale(), height: Math.max(mark().bounds.size.height / scale(), 2) }}
-        />
-      )}
-    </Each>
-    <View class="absolute inset-x-0 bg-foreground/20" style={{ top: rows().y / scale(), height: rows().view / scale() }} />
-  </View>
-</View>
-```
-
 标记的 `index` 就是该改动在 `hunks()` 中的序号，它的 `oldLines` 和 `newLines` 可以区分新增的改动（没有旧行）和删除的改动（没有新行），用来给标记上色。
 
 <a id="selecting-the-code"></a>
@@ -401,7 +416,7 @@ const follow = (pageY: number) => diff.setScrollOffset({ x: 0, y: (pageY - ruler
 
 ## 评审评论
 
-行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line }`）。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
+行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line, number }`：回传给 `DiffAnnotation`、`DiffLineRange` 或 `setSelectedLines` 时使用 0 基 `line`；用于展示或对应源文件/补丁行号时使用包含补丁偏移的 1 基 `number`）。开启 `selectLineOnPress` 后，点击代码也会同样选中该行并触发 `onLineNumberPress`，长按仍归文本选择。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
 
 `annotations` 把应用的内容放在行的下方：每个 `{ id, side, line }` 由 `renderAnnotation` 绘制，横跨所在行的一侧（合并显示时横跨整个视图），高度就是它布局后的高度，所在的行显示时它也显示。`renderAddAnnotation` 是应用用来添加批注的控件，显示在指针所在行和最后一个选中行的行号栏右侧；所在行被选中时它拿到选中的各行，否则拿到这一行。
 
@@ -485,6 +500,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `newValue` | `.new_value(..)` | `string` | | 新文本。 |
 | `patch` | `.patch(..)` | `string` | | 一个或多个文件的统一 diff，在未设置 `oldValue` 和 `newValue` 时显示。 |
 | `language` | `.language(..)` | `string` | 纯文本（补丁：每个文件的语言） | 语言的名称、别名、扩展名或文件名。 |
+| `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | 只有空白不同的行不算改动。 |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | 并排或一列。 |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | 改动行内高亮的内容。 |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | 在行号旁如何标记改动的行。 |
@@ -498,6 +514,8 @@ const drafting = signal<DiffLineRange | null>(null);
 | `renderSeparator` | `.render_separator(..)` | `(separator: DiffSeparator) => JSX.Element` | | 绘制折叠行的分隔行。 |
 | `renderHunkActions` | `.render_hunk_actions(..)` | `(hunk: DiffHunk) => JSX.Element` | | 应用在每处改动上的操作。 |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | 长行在这一侧的宽度处换行。 |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动内容中差异行周围的额外留白（例如 `top` 让内容滚到半透明顶栏下方，`bottom` 为底部悬浮控件留白，`left`/`right` 为左右留白）。 |
+| `selectLineOnPress` | `.select_line_on_press(..)` | `boolean` | `false` | 点击代码时像点击行号一样选中该行并触发 `onLineNumberPress`（长按仍归文本选择）。 |
 | `annotations` | `.annotations(..)` | `DiffAnnotation[]` | `[]` | 放在行下方的应用内容：`{ id, side, line }`。 |
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | 在所在行的下方绘制一条批注。 |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | 应用用来添加批注的控件，在指针所在行和最后一个选中行旁边。 |
@@ -513,7 +531,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | 一处改动被保留或撤销：`{ change }`，现在的两段文本（`{ oldValue, newValue }`）。 |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号被点击：`{ line }`，一个 `{ side, line }`。 |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号（或开启 `selectLineOnPress` 时的代码行）被点击：`{ line }`，一个 `{ side, line, number }`。 |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | 选中的行变了：`{ range }`，一个 `{ side, start, end }` 或 `null`。 |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | 统计数字变了：`{ stats }`，一个 `{ added, deleted, hunks }`。视图创建时触发一次，之后每次比较文本得到不同的数字时再触发，用于显示“+8 −8 · 5 处改动”这样的一行。 |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 补丁中的一个文件被折叠或展开（通过它的标题或 ref）：`{ file }`，现在的 `DiffFile`。 |

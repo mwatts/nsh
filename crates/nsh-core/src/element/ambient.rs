@@ -24,15 +24,15 @@ use super::{
     reactive::with_data,
     signal_with,
     task::{
-        self, Action, Answer, ClipboardImage, ClipboardItem, DialogAnswer, Executor, FileAnswer,
-        ImageSize,
+        self, Action, Answer, ClipboardImage, ClipboardItem, ClipboardWrite, DialogAnswer,
+        Executor, FileAnswer, ImageSize,
     },
 };
 use crate::{
-    Command, Dialog, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
+    AlertDialogRequest, Command, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
     canvas::CanvasFont,
     color::Hsla,
-    platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Os},
+    platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Network, Os},
     time::Instant,
 };
 
@@ -53,6 +53,12 @@ pub(crate) struct Ambient {
     storage: Option<crate::storage::Store>,
     /// The app's own data directory ([`data_dir`]).
     data_dir: Option<std::path::PathBuf>,
+    /// The app as it was built ([`app_info`]).
+    app_info: Option<crate::platform::AppInfo>,
+    /// What the app may do ([`access`]).
+    access: Option<Arc<crate::access::Access>>,
+    /// Which engine this is ([`engine_id`]).
+    pub(super) engine_id: Option<EngineId>,
     /// What `nsh/updater` checks with for Rust code
     /// ([`crate::runtime::prompt_for_update`]).
     updater: Option<std::sync::Arc<dyn crate::runtime::UpdaterHost>>,
@@ -64,6 +70,9 @@ pub(crate) struct Ambient {
     /// What the performance monitor measured last, as the engine reports
     /// it ([`perf_stats`]).
     perf_stats: Option<Signal<Option<crate::platform::PerfStats>>>,
+    /// What the user last gave the surface input with, as the platform
+    /// reports it ([`input_modality`]).
+    input_modality: Option<Signal<Option<crate::platform::InputModality>>>,
     /// The main window's close presses: how many, and the last one's
     /// reason ([`crate::element::desktop::WindowRef::on_close_press`]).
     main_close_press: Option<Signal<(u64, crate::desktop::CloseReason)>>,
@@ -86,6 +95,7 @@ struct EnvSignals {
     horizontal_size_class: Memo<crate::platform::SizeClass>,
     vertical_size_class: Memo<crate::platform::SizeClass>,
     safe_area: Memo<EdgeInsets>,
+    reserved_regions: Memo<crate::platform::ReservedRegions>,
     title_bar: Memo<crate::geometry::Edges<crate::geometry::Points>>,
     window_state: Memo<Option<crate::desktop::WindowState>>,
     keyboard_height: Memo<Points>,
@@ -100,6 +110,7 @@ struct EnvSignals {
     locale_settings: Memo<LocaleSettings>,
     lifecycle: Memo<Lifecycle>,
     wake_count: Memo<u32>,
+    network: Memo<Network>,
     screen_color: Memo<bool>,
     shaders: Memo<bool>,
 }
@@ -131,6 +142,7 @@ impl EnvSignals {
                     })
                 }),
                 safe_area: part!(safe_area),
+                reserved_regions: part!(reserved_regions),
                 title_bar: part!(title_bar),
                 window_state: part!(window_state),
                 keyboard_height: part!(keyboard_height),
@@ -145,6 +157,7 @@ impl EnvSignals {
                 locale_settings: part!(locale_settings),
                 lifecycle: part!(lifecycle),
                 wake_count: part!(wake_count),
+                network: part!(network),
                 screen_color: part!(screen_color),
                 shaders: part!(shaders),
             }
@@ -177,6 +190,18 @@ impl super::Runtime {
     pub(crate) fn set_data_dir(&self, dir: Option<std::path::PathBuf>) {
         let _entered = self.enter();
         with_data(|d| d.ambient.data_dir = dir);
+    }
+
+    /// The app as it was built ([`app_info`]).
+    pub(crate) fn set_app_info(&self, info: Option<crate::platform::AppInfo>) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.app_info = info);
+    }
+
+    /// What the app may do ([`access`]).
+    pub(crate) fn set_access(&self, access: Arc<crate::access::Access>) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.access = Some(access));
     }
 
     /// What Rust code checks for updates with ([`updater_host`]).
@@ -233,6 +258,16 @@ impl super::Runtime {
         let signal = perf_stats_signal();
         if signal.get_untracked() != stats {
             signal.set(stats);
+        }
+    }
+
+    /// What the user last gave the surface input with: what read it runs
+    /// again.
+    pub(crate) fn set_input_modality(&self, modality: crate::platform::InputModality) {
+        let _entered = self.enter();
+        let signal = input_modality_signal();
+        if signal.get_untracked() != Some(modality) {
+            signal.set(Some(modality));
         }
     }
 
@@ -299,7 +334,7 @@ pub(super) fn executor() -> Rc<Executor> {
     with_data(|d| d.ambient.executor.clone()).expect("the core sets the executor")
 }
 
-fn act(action: Action) {
+pub(crate) fn act(action: Action) {
     executor().act(action);
 }
 
@@ -334,6 +369,16 @@ pub fn vertical_size_class() -> crate::platform::SizeClass {
 /// The edges system UI covers: notch, home indicator (TS: `safeArea()`).
 pub fn safe_area() -> EdgeInsets {
     env(|e| e.safe_area)
+}
+
+/// The parts of the surface the device reserves inside the safe area, in
+/// the surface's points (reactive; TS: `reservedRegions()`): the fold of a
+/// partly folded display ([`crate::platform::ReservedRegionKind::Division`]),
+/// a camera that shows through it. Keep what matters clear of them, with
+/// small adjustments rather than a new layout. Empty where the platform
+/// reports none.
+pub fn reserved_regions() -> crate::platform::ReservedRegions {
+    env(|e| e.reserved_regions)
 }
 
 /// The software keyboard's height over the surface, 0 when hidden (TS:
@@ -461,6 +506,24 @@ pub fn lifecycle() -> Lifecycle {
 /// to the background, which [`lifecycle`] reports.
 pub fn wake_count() -> u32 {
     env(|e| e.wake_count)
+}
+
+/// How the device reaches the network now (TS: `network()`): the kind of
+/// link its default route takes
+/// ([`NetworkKind::None`](crate::platform::NetworkKind::None) offline),
+/// whether that link costs the user or the user asked to save data on it,
+/// and on iOS whether the user lets the app use cellular data. Reading it
+/// subscribes, so an effect that reads it runs again when the route
+/// changes: a request that failed offline can wait for
+/// [`Network::online`] and try again at once, and one refused while
+/// [`CellularData::Restricted`](crate::platform::CellularData::Restricted)
+/// points the user to the system's settings instead of retrying. iOS and
+/// macOS follow the system's path monitor, Android its default network,
+/// the web `navigator.onLine` and `navigator.connection`; elsewhere it
+/// stays [`NetworkKind::Unknown`](crate::platform::NetworkKind::Unknown),
+/// which counts as online.
+pub fn network() -> Network {
+    env(|e| e.network)
 }
 
 /// The operating system (TS: `platform.os`); it does not change.
@@ -631,7 +694,7 @@ pub(crate) fn insets_of(host: NodeId) -> EdgeInsets {
 ///
 /// The core's part of `nsh_base::alert_dialog`, which apps use.
 #[doc(hidden)]
-pub fn dialog(dialog: Dialog) -> DialogAnswer {
+pub fn dialog(dialog: AlertDialogRequest) -> DialogAnswer {
     let (answer, slot) = DialogAnswer::new();
     act(Action::Dialog(dialog, slot));
     answer
@@ -675,17 +738,80 @@ pub(crate) fn with_storage<R>(f: impl FnOnce(&crate::storage::Store) -> R) -> R 
     f(&storage)
 }
 
-/// The app's own data directory (TS: `process.dataDir`): where its files
-/// are kept, `<data_dir>/<app id>` of the engine, beside its
-/// `storage.json`, on every platform. `None` when the host keeps no files
-/// for the app (the web). The directory may not exist yet: create it
-/// before writing.
+/// The NSH app's data directory, also reported by `process.dataDir` in TSX.
+/// By default, NSH keeps the app's `storage.json` here. Returns `None` when
+/// the host has no data directory, such as on the web. Create the directory
+/// before writing to it.
 ///
-/// ```ignore
-/// let db = data_dir().map(|dir| dir.join("app.sqlite"));
-/// ```
+/// [`crate::data_dir`] gives the same path in native module calls outside
+/// the reactive runtime.
+///
+/// # Panics
+///
+/// Panics when called outside the reactive runtime.
 pub fn data_dir() -> Option<std::path::PathBuf> {
     with_data(|d| d.ambient.data_dir.clone())
+}
+
+/// The app as it was built (TS: `appInfo()`): its id, name, version and
+/// build number, and whether it is a development build
+/// ([`crate::platform::AppInfo`]). `None` in a TSX app, whose JS
+/// `appInfo()` reports it, and where the runner gave none.
+///
+/// ```ignore
+/// if let Some(version) = app_info().and_then(|info| info.version) {
+///     log::info!("version {version}");
+/// }
+/// ```
+pub fn app_info() -> Option<crate::platform::AppInfo> {
+    with_data(|d| d.ambient.app_info.clone())
+}
+
+/// What the app the calling code runs in may do: its capabilities (its
+/// `nsh.json` declaration and what the embedding app grants), as the
+/// engine checks them. A native module that guards a capability of its own
+/// checks it here for Rust callers, as its JS face does with the calling
+/// VM's [`System::access`](super::System) (`nsh-extra`'s `Speech` checks
+/// `speech`). `None` when the calling code does not run on an engine's
+/// thread (a thread of the module's own or of a library, a platform
+/// callback, a test without an engine): no app's grant applies there,
+/// though the code may well act for one. Rust code is trusted, so such a
+/// caller is not limited here; a module that must tie it to an app reads
+/// the access on the engine's thread first and carries it along.
+///
+/// ```ignore
+/// if access().is_some_and(|access| !access.allows_speech()) {
+///     return Err(not_allowed());
+/// }
+/// ```
+pub fn access() -> Option<Arc<crate::access::Access>> {
+    super::reactive::try_with_data(|d| d.ambient.access.clone()).flatten()
+}
+
+/// An engine of the process ([`engine_id`]): opaque, and never the same
+/// for two engines of one process, even after one goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EngineId(std::num::NonZeroU64);
+
+impl EngineId {
+    /// One no engine had before.
+    pub(crate) fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(std::num::NonZeroU64::new(id).expect("engine ids do not run out"))
+    }
+}
+
+/// The engine the calling code runs in: what a native module whose state
+/// is the process's (one microphone, one device) tells its engines'
+/// requests apart with. `None` outside an engine's Rust code (a thread of
+/// the module's own, a test without an engine).
+///
+/// ```ignore
+/// let displaced_by_another_app = running.owner != engine_id();
+/// ```
+pub fn engine_id() -> Option<EngineId> {
+    super::reactive::try_with_data(|d| d.ambient.engine_id).flatten()
 }
 
 /// What Rust code checks for updates with: the engine's, `None` where the
@@ -722,22 +848,32 @@ pub fn open_url(url: impl Into<String>) -> Answer<bool> {
     answer
 }
 
-/// Puts `text` on the system clipboard (TS: `Clipboard.writeText`).
-pub fn set_clipboard(text: impl Into<String>) {
-    act(super::services::set_clipboard(text.into()));
+/// Puts `text` on the system clipboard (TS: `Clipboard.writeText`). The
+/// answer says whether the system clipboard took it
+/// ([`ClipboardWrite`]); drop it when that does not matter, the write
+/// happens either way.
+pub fn set_clipboard_text(text: impl Into<String>) -> Answer<ClipboardWrite> {
+    let (answer, action) = super::services::set_clipboard(text.into());
+    act(action);
+    answer
 }
 
 /// Puts `item` on the system clipboard (TS: `Clipboard.write`): its
 /// text, and its HTML as the platform's HTML type, which apps that read
 /// formatting paste. Where the platform has no HTML on the clipboard (a
 /// terminal) the text only.
-pub fn set_clipboard_item(item: ClipboardItem) {
-    act(super::services::set_clipboard_item(item));
+///
+/// The answer says whether the system clipboard took it
+/// ([`ClipboardWrite`]); drop it when that does not matter.
+pub fn set_clipboard_item(item: ClipboardItem) -> Answer<ClipboardWrite> {
+    let (answer, action) = super::services::set_clipboard_item(item);
+    act(action);
+    answer
 }
 
 /// The text on the system clipboard, `""` when it holds none (TS:
 /// `Clipboard.readText`), to await in a task.
-pub fn clipboard_string() -> Answer<String> {
+pub fn clipboard_text() -> Answer<String> {
     let (answer, action) = super::services::clipboard_string();
     act(action);
     answer
@@ -753,7 +889,7 @@ pub(crate) fn clipboard_checked_string() -> Answer<Option<String>> {
 }
 
 /// Whether the system clipboard holds text (TS: `Clipboard.hasText`).
-pub fn clipboard_has_string() -> Answer<bool> {
+pub fn clipboard_has_text() -> Answer<bool> {
     let (answer, action) = super::services::clipboard_has_string();
     act(action);
     answer
@@ -816,72 +952,6 @@ pub fn can_pick_screen_color() -> bool {
 pub fn pick_screen_color() -> Answer<Option<crate::Hsla>> {
     let (answer, action) = super::services::pick_screen_color();
     act(action);
-    answer
-}
-
-/// Shows the system's share sheet for `request` (TS: `Share.show`;
-/// [`crate::share`]): text, a link or local files the user sends to
-/// another app, a message or mail. To await in a task: the
-/// [`ShareOutcome`](crate::share::ShareOutcome) says whether the user
-/// shared or dismissed it; it fails with the
-/// [`ShareError`](crate::share::ShareError) `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
-/// where the platform shows no share sheet ([`share_available`]),
-/// `ERR_ACCESS_DENIED` where the app's capabilities do not grant `share`,
-/// and with no code for a request [`ShareRequest::check`](crate::share::ShareRequest::check)
-/// refuses or the platform could not share.
-pub fn share(
-    request: crate::share::ShareRequest,
-) -> Answer<Result<crate::share::ShareOutcome, crate::share::ShareError>> {
-    let (answer, action) = super::services::share(request);
-    act(action);
-    answer
-}
-
-/// Opens a web sign-in session for `request` ([`crate::auth_session`]):
-/// the provider's sign-in page, which redirects to a URL of the request's
-/// callback scheme when the user is done. iOS shows it in an
-/// `ASWebAuthenticationSession`, Android in a Custom Tab, other platforms
-/// in the system browser. To await in a task: the
-/// [`AuthSessionOutcome`](crate::auth_session::AuthSessionOutcome) is the
-/// callback URL, or a cancellation (the user closed the page or came back
-/// without signing in, or a later session replaced it). Outside iOS the
-/// callback comes back as a link of a scheme the app claims (`nsh.json`
-/// `schemes`), which the session takes instead of
-/// [`next_url_scheme_open`]; where neither brings it back, the session
-/// fails with the [`AuthSessionError`](crate::auth_session::AuthSessionError)
-/// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. It fails with `ERR_ACCESS_DENIED`
-/// where the app's `openUrl` capability does not grant the page's URL, and
-/// with no code for a request
-/// [`AuthSessionRequest::check`](crate::auth_session::AuthSessionRequest::check)
-/// refuses or a page the platform could not show.
-pub fn open_auth_session(
-    request: crate::auth_session::AuthSessionRequest,
-) -> Answer<Result<crate::auth_session::AuthSessionOutcome, crate::auth_session::AuthSessionError>>
-{
-    let (answer, slot) = Answer::new();
-    act(Action::AuthSession(request, slot));
-    answer
-}
-
-/// Closes the app's web sign-in session ([`open_auth_session`]) while it
-/// still waits, as when the app learned the user signed in some other way
-/// (a device code approved on the page, which never redirects back): its
-/// answer resolves now as
-/// [`Cancelled`](crate::auth_session::AuthSessionOutcome::Cancelled), and
-/// iOS and Android take the page off the screen, bringing the app back.
-/// A page in the system browser elsewhere stays open. Only the app's own
-/// session closes; with none waiting, nothing happens.
-pub fn close_auth_session() {
-    act(Action::CloseAuthSession);
-}
-
-/// Whether the system's share sheet shows here (TS: `Share.available()`):
-/// the platform has one (iOS, Android, macOS, browsers with
-/// `navigator.share`) and the app's capabilities grant `share`. To await
-/// in a task.
-pub fn share_available() -> Answer<bool> {
-    let (answer, slot) = Answer::new();
-    act(Action::ShareAvailable(slot));
     answer
 }
 
@@ -1003,15 +1073,6 @@ pub fn pick_files(
     answer
 }
 
-/// Whether speech can be recognized here (TS: `Speech.available()`): the
-/// platform recognizes speech (macOS, iOS), or the embedding app gave the
-/// core its own recognizer. To await in a task.
-pub fn speech_available() -> Answer<bool> {
-    let (answer, slot) = Answer::new();
-    act(Action::Speech(super::SpeechAction::Available(slot)));
-    answer
-}
-
 /// Whether the app may show notifications (TS: `Notifications.permission`),
 /// without asking the user. To await in a task.
 pub fn notification_permission() -> Answer<crate::notifications::NotificationPermission> {
@@ -1090,8 +1151,9 @@ pub fn next_notification_press() -> Answer<String> {
 /// launch or while it runs, as absolute paths. Those that came before
 /// anything listened, the files that launched the app included, come at
 /// once (at most [`crate::file_type::MAX_PENDING`]). Links of the app's
-/// schemes come apart ([`next_url_scheme_open`]). One call waits at a time,
-/// as with [`next_url_scheme_open`]. To await in a task.
+/// schemes come apart ([`next_url_scheme_open`]). One call waits at a time:
+/// a newer call takes the next files and the one before gets none. To
+/// await in a task.
 pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
     let (answer, slot) = Answer::new();
     act(Action::NextOpenFiles(slot));
@@ -1102,8 +1164,8 @@ pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
 /// ...)`): with `nsh.json` `"singleInstance": true`, a second launch on
 /// Windows or Linux hands the running instance its arguments and working
 /// directory and exits; those that came before anything listened first
-/// ([`crate::single_instance`]). The main window is already brought
-/// forward. Never on macOS (Launch Services activates the running app
+/// ([`crate::single_instance`]). The app has already heard `reopen`;
+/// nothing is brought forward implicitly. Never on macOS (Launch Services activates the running app
 /// instead), iOS, Android or the web. To await in a task.
 pub fn next_second_instance() -> Answer<crate::single_instance::SecondInstance> {
     let (answer, slot) = Answer::new();
@@ -1112,12 +1174,55 @@ pub fn next_second_instance() -> Answer<crate::single_instance::SecondInstance> 
 }
 
 /// The next link that opens the app (TS: `UrlScheme.on("open", ...)`): a
-/// URL of a scheme the app claims (`nsh.json` `schemes`), those
-/// that came before anything listened first, the one that launched the app
-/// included ([`crate::url_scheme`]). To await in a task.
+/// URL of a scheme the app claims (`nsh.json` `schemes`,
+/// [`crate::url_scheme`]). Every call waiting when a link comes gets it, as
+/// TS's `open` listeners all do.
+///
+/// A task that called it is a listener for as long as it lives: its next
+/// call first gets the links that came since its last one, at most the
+/// last [`crate::url_scheme::MAX_PENDING`] (16). So a loop hears every
+/// link, those that came while it handled the one before included. Await
+/// it in a loop, or in a task that ends once it stops listening: a task
+/// that calls it again much later gets every link that came meanwhile,
+/// though others may have handled them long ago.
+///
+/// Links that came while nothing listened, the one that launched the app
+/// included, go to the first call that asks (at most 16 are kept); a
+/// listener that starts later does not get the links that came before it.
+/// A link a call of [`next_url_scheme_open_for`] waits for goes to that
+/// call alone. To await in a task.
 pub fn next_url_scheme_open() -> Answer<String> {
     let (answer, slot) = Answer::new();
-    act(Action::NextUrlSchemeOpen(slot));
+    let executor = executor();
+    let listener = executor.current_task();
+    executor.act(Action::NextUrlSchemeOpen(listener, slot));
+    answer
+}
+
+/// The next link of `scheme` (without `:`, compared ignoring case) that
+/// opens the app while this call waits, for the caller alone: a module
+/// that waits for one link, as a sign-in session for the provider's
+/// redirect, takes it without the app hearing it and without taking the
+/// app's other links. While it waits, a link of `scheme` goes to it and to
+/// no [`next_url_scheme_open`] or `UrlScheme.on("open", ...)` listener,
+/// and it does not become the app's address ([`app_url`]); links of other
+/// schemes go to the app as before. Links that came before the call are
+/// the app's, never this call's. Calls waiting for the same scheme take
+/// its links in the order they were made. The app must claim `scheme`
+/// (`nsh.json` `schemes`, or `https` with its web links), else no link of
+/// it comes. The wait claims the whole scheme: waiting for `https` takes
+/// every `https` link of the app meanwhile (its Universal Links and App
+/// Links), so a callback should use a scheme of the app's own; matching by
+/// host or path would be another function. The wait starts at the call,
+/// not at the first poll, so a module calls it before it opens what will
+/// send the link. Dropping the answer (a task cancelled, the losing branch
+/// of a `select!`) ends the wait. To await in a task.
+pub fn next_url_scheme_open_for(scheme: impl Into<String>) -> Answer<String> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextUrlSchemeOpenFor(
+        scheme.into().to_ascii_lowercase(),
+        slot,
+    ));
     answer
 }
 
@@ -1127,10 +1232,10 @@ pub fn next_url_scheme_open() -> Answer<String> {
 /// the user typed ([`crate::url_scheme::AppUrlChange`]). [`app_url`] reads
 /// it already. Moves while nothing listened since the app started are not
 /// kept; once something listened, at most
-/// [`crate::url_scheme::MAX_PENDING`] wait. One call waits at a time, as
-/// with [`next_url_scheme_open`]: a newer call takes the next move and the
-/// one before gets none, so an app awaits it in one task (TS's `change`
-/// listeners share one). To await in a task.
+/// [`crate::url_scheme::MAX_PENDING`] wait. One call waits at a time: a
+/// newer call takes the next move and the one before gets none, so an app
+/// awaits it in one task (TS's `change` listeners share one). To await in a
+/// task.
 pub fn next_app_url_change() -> Answer<crate::url_scheme::AppUrlChange> {
     let (answer, slot) = Answer::new();
     act(Action::NextAppUrlChange(slot));
@@ -1187,7 +1292,7 @@ pub(crate) fn set_app_url_from_js(url: String, history: crate::url_scheme::Histo
 
 /// Whether a web view's ref gives its page trusted input here (TS:
 /// `WebView.inputAvailable()`, [`ElementRef::send_input`](super::ElementRef::send_input)):
-/// the platform delivers it (macOS) and the app's capabilities grant
+/// the platform delivers it (macOS, Windows) and the app's capabilities grant
 /// `webview.input`. Elsewhere `send_input` does nothing. To await in a
 /// task.
 pub fn web_input_available() -> Answer<bool> {
@@ -1221,119 +1326,97 @@ pub fn web_view_available() -> Answer<bool> {
     answer
 }
 
-/// Starts recognizing what the user says (dictation; TS: `Speech.start`),
-/// as `request` asks: the session's events come from
-/// [`SpeechRecognition::next`], in a task. One session runs at a time:
-/// starting another ends this one (its [`SpeechEvent::End`](crate::speech::SpeechEvent::End),
-/// without an error). The core refuses it (an end with
-/// [`SpeechError::NotAllowed`](crate::speech::SpeechError::NotAllowed))
-/// when the app's capabilities do not grant `speech`, and ends it with
-/// [`SpeechError::Unavailable`](crate::speech::SpeechError::Unavailable)
-/// where nothing recognizes speech ([`speech_available`]).
-pub fn recognize_speech(request: crate::speech::SpeechRequest) -> SpeechRecognition {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (sink, events) = crate::speech::channel();
-    let executor = executor();
-    executor.act(Action::Speech(super::SpeechAction::Start {
-        id,
-        request,
-        sink,
-    }));
-    SpeechRecognition {
-        id,
-        events,
-        executor: Rc::downgrade(&executor),
-        ended: false,
-    }
-}
-
-/// A running speech recognition session ([`recognize_speech`]). Dropping
-/// it before its end aborts it.
-#[must_use = "a dropped recognition is aborted"]
-pub struct SpeechRecognition {
-    id: u32,
-    events: crate::speech::SpeechEvents,
-    executor: std::rc::Weak<Executor>,
-    ended: bool,
-}
-
-impl std::fmt::Debug for SpeechRecognition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpeechRecognition")
-            .field("id", &self.id)
-            .field("ended", &self.ended)
-            .finish_non_exhaustive()
-    }
-}
-
-impl SpeechRecognition {
-    /// The session's next event; `None` after its end.
-    pub async fn next(&mut self) -> Option<crate::speech::SpeechEvent> {
-        std::future::poll_fn(|cx| self.poll_next(cx)).await
-    }
-
-    /// Polls for the session's next event ([`Self::next`]).
-    pub fn poll_next(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<crate::speech::SpeechEvent>> {
-        let poll = self.events.poll_next(cx);
-        if let std::task::Poll::Ready(None | Some(crate::speech::SpeechEvent::End { .. })) = poll {
-            self.ended = true;
-        }
-        poll
-    }
-
-    /// Stops listening: the recognizer finishes what it heard (a last,
-    /// final result), then the session ends.
-    pub fn stop(&self) {
-        if !self.ended {
-            self.act(super::SpeechAction::Stop(self.id));
-        }
-    }
-
-    /// Ends the session at once, without an error; what was not reported
-    /// is dropped.
-    pub fn abort(&self) {
-        if !self.ended {
-            self.act(super::SpeechAction::Abort(self.id));
-        }
-    }
-
-    fn act(&self, action: super::SpeechAction) {
-        if let Some(executor) = self.executor.upgrade() {
-            executor.act(Action::Speech(action));
-        }
-    }
-}
-
-impl Drop for SpeechRecognition {
-    fn drop(&mut self) {
-        self.abort();
-    }
-}
-
-/// The value function `name` of the embedding app returns for `args`
-/// (TS: `host.call`), to await in a task.
-pub(crate) fn host_call(
-    name: String,
+/// Calls function `name` of the app's host with `args` (TS: `host.call`),
+/// to await in a task: what it returns, or why the call failed. The host
+/// is the embedding app (the native app around the view, whose handlers
+/// answer: `HostChannel::handle` in Rust, `handle` in Swift and Java), or
+/// on the web the page that runs the app (`createPlayer`'s `host`, the
+/// module nsh.json's `web.host` names). A call waits
+/// [`DEFAULT_CALL_TIMEOUT`](crate::host_channel::DEFAULT_CALL_TIMEOUT)
+/// ([`host_call_with`] says otherwise), on the app's clock. `name` must
+/// be granted by `capabilities.host` in nsh.json ([`HostError::Denied`]);
+/// where nothing embeds the app it fails with [`HostError::Unavailable`].
+///
+/// [`HostError::Denied`]: crate::host_channel::HostError::Denied
+/// [`HostError::Unavailable`]: crate::host_channel::HostError::Unavailable
+pub async fn host_call(
+    name: impl Into<String>,
     args: crate::JsonValue,
-) -> Answer<Result<crate::JsonValue, super::JsError>> {
-    let (answer, action) = super::services::host_call(name, args);
+) -> Result<crate::JsonValue, crate::host_channel::HostError> {
+    host_call_with(name, args, crate::host_channel::HostCallOptions::default()).await
+}
+
+/// [`host_call`] as `options` say (TS: `host.call(name, args, options)`).
+pub async fn host_call_with(
+    name: impl Into<String>,
+    args: crate::JsonValue,
+    options: crate::host_channel::HostCallOptions,
+) -> Result<crate::JsonValue, crate::host_channel::HostError> {
+    use crate::host_channel::HostError;
+    let name = name.into();
+    // One so long the clock never gets there waits as `ZERO` does.
+    let timeout = options.timeout;
+    let deadline = (!timeout.is_zero())
+        .then(|| crate::time::now().checked_add(timeout))
+        .flatten();
+    let (answer, action) = super::services::host_call(name.clone(), args);
     act(action);
-    answer
+    let Some(at) = deadline else {
+        return answer.await;
+    };
+    // On the app's clock, as its timers: a manual clock moves it.
+    let answered = {
+        let mut answer = std::pin::pin!(answer);
+        let mut delay = std::pin::pin!(timer_until(at));
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(result) = answer.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(result));
+            }
+            if delay.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(None);
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    };
+    answered.unwrap_or_else(|| {
+        // The answer went with the block: the core drops its slot now,
+        // and a late reply finds none (`Core::answer_host`).
+        act(Action::ForgetHostCalls);
+        Err(HostError::TimedOut { name, timeout })
+    })
 }
 
-/// Hands `args` to function `name` of the embedding app, with no answer
-/// (TS: `host.post`).
-pub(crate) fn host_post(name: String, args: crate::JsonValue) {
-    act(Action::HostPost { name, args });
+/// Hands `args` to function `name` of the app's host, with no answer (TS:
+/// `host.post`): its handler of `name` gets it, as [`host_call`]'s calls.
+/// Where nothing embeds the app, or the host has no handler of `name`, the
+/// post goes nowhere; a name `capabilities.host` does not grant, or no
+/// valid one, is refused and logged.
+pub fn host_post(name: impl Into<String>, args: crate::JsonValue) {
+    act(Action::HostPost {
+        name: name.into(),
+        args,
+    });
 }
 
-/// Forgets the host calls whose answers were dropped (they timed out).
-pub(crate) fn forget_host_calls() {
-    act(Action::ForgetHostCalls);
+/// Runs `listener` with the data of every event `event` the app's host
+/// sends while the current owner lives (TS: `host.on`): the embedding
+/// app's (`HostChannel::send` in Rust, `send` in Swift and Java) and on
+/// the web the page's (`player.hostEvent`). An event that comes while no
+/// listener of its name is there is kept (at most
+/// [`MAX_QUEUED_EVENTS`](crate::host_channel::MAX_QUEUED_EVENTS), the
+/// oldest going first) until one is added, which hears it after the
+/// render that added it: a listener added once the app loaded something
+/// still hears what the host sent at its start. An event a listener heard
+/// is not replayed to the ones added later. Events need no capability.
+pub fn on_host_event(event: impl Into<String>, listener: impl Fn(&crate::JsonValue) + 'static) {
+    let owner = Owner::current();
+    let listener: super::host_events::HostListener =
+        Rc::new(move |data: &crate::JsonValue| owner.run(|| listener(data)));
+    let listeners = &executor().host_events;
+    let id = listeners.borrow_mut().add(event.into(), listener);
+    let subscription = super::host_events::HostSubscription::new(listeners, id);
+    cleanup(move || drop(subscription));
 }
 
 /// The size in pixels of the image at `src` (TS: `Image.getSize`).
@@ -1368,6 +1451,13 @@ pub fn fetch(request: impl Into<crate::platform::HttpRequest>) -> super::Fetch {
 /// Asks for the app to show in `locale` ([`crate::i18n::set_locale`]).
 pub(crate) fn act_locale(locale: Option<crate::platform::Locale>) {
     act(Action::Locale(locale));
+}
+
+/// Tells the core that translations changed in place
+/// ([`crate::i18n::add_translations`]), so menus can re-localize if the
+/// selected language changed.
+pub(crate) fn act_translations_changed(before: crate::i18n::Translations) {
+    act_if_running(Action::TranslationsChanged(before));
 }
 
 /// Shows the surface in `appearance` whatever the system's (TS:
@@ -1607,9 +1697,7 @@ impl Future for Delay {
 /// `requestAnimationFrame` waits for). Awaited in a loop, it runs once per
 /// frame.
 pub fn next_frame() -> Answer<Instant> {
-    let (answer, action) = super::services::frame();
-    act(action);
-    answer
+    executor().next_frame()
 }
 
 /// Runs `f` once the app has handled every event emitted so far
@@ -1635,6 +1723,24 @@ pub fn next_frame() -> Answer<Instant> {
 pub fn after_answer(f: impl FnOnce() + 'static) {
     executor().after_answer(task::AfterAnswer {
         owner: Owner::current(),
+        f: Box::new(f),
+    });
+}
+
+/// Runs `f`, with no owner, once the components of the commit being made
+/// (the one in progress, else the next) have rendered, before its batch
+/// goes out: after every view the update made or took down, so `f` sees the
+/// whole update. What it asks for (an announcement) and what it changes
+/// go out in the same batch. A task or a timer runs a commit later, too
+/// late for what has to go with the views it is about.
+///
+/// The core's part of `nsh_base::Toast`'s announcement, which tells a
+/// toast the app moved (took down and made again in one update) from a
+/// new one.
+#[doc(hidden)]
+pub fn after_render(f: impl FnOnce() + 'static) {
+    executor().after_render(task::AfterAnswer {
+        owner: Owner::detached(),
         f: Box::new(f),
     });
 }
@@ -1707,6 +1813,8 @@ pub fn component_ref<C: super::Component>() -> super::ComponentRef<C> {
 /// options).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyOptions {
+    /// Where it fires ([`KeyScope`]).
+    pub scope: KeyScope,
     /// While a text input (or a web view) has the keyboard focus: by
     /// default unless the input uses the keystroke itself.
     pub when: crate::keymap::When,
@@ -1725,6 +1833,29 @@ pub struct KeyOptions {
     /// give way to the control the focus is on (default)
     /// ([`crate::keymap::KeyBinding::for_focus`]).
     pub for_focus: bool,
+    /// What it takes from the control with the keyboard focus
+    /// ([`crate::keymap::OverFocused`]; default: nothing, a focused
+    /// component's own bindings and press win). `Always`: it comes before
+    /// the views' bindings of the keystroke, so it takes a key a focused
+    /// component binds itself (a query editor's mod+enter over the
+    /// editor's own) while it is kept. `Pointer`: Return and Space from a
+    /// control a pointer gave the focus (a press, a popup a press used
+    /// giving it back), where they would press it; one the keyboard
+    /// focused still takes them.
+    pub over_focused: crate::keymap::OverFocused,
+}
+
+/// Where a keyboard shortcut fires ([`on_key_with`]; TS: `keymap.bind`'s
+/// `scope`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyScope {
+    /// The window the shortcut is made in: the window around the component,
+    /// or the window the core finds its component in. A shortcut made in the
+    /// app root (outside every window) is app-wide.
+    #[default]
+    Window,
+    /// Every window: the app's own shortcuts, made in the app root.
+    App,
 }
 
 /// Whether shortcuts follow Apple's conventions here (`mod` is Command):
@@ -1748,15 +1879,23 @@ pub fn try_apple_keys() -> Option<bool> {
 /// lives (TS: `keymap.bind`): `"mod+k"` (`mod` is Command on Apple
 /// platforms, Control elsewhere), `"shift+mod+l"`, `"escape"`, ... (the
 /// keystrokes of `nsh/keymap`). The handler gets the keystroke as written.
-/// It belongs to the window bound in ([`super::desktop::current_window`];
-/// in a component JS places in a window, that window) and fires only for
-/// keys pressed there; a key it does not take goes on as usual. Desktop
-/// platforms fire them; elsewhere they are kept but no key does.
+/// By default it belongs to the window bound in ([`super::desktop::current_window`];
+/// in a component JS places in a window, that window), or to every window
+/// when bound in the app root; [`KeyOptions::scope`] makes the choice
+/// explicit. It fires only for keys pressed there, and a key it does not
+/// take goes on as usual. Desktop platforms fire them; elsewhere they are
+/// kept but no key does.
 ///
 /// # Panics
 ///
 /// On a keystroke that is not one, or one the platform keeps (Command+Q
 /// on Apple platforms, Alt+F4 elsewhere, ...), as TS's `bind` throws.
+///
+/// The panic is not fatal to the app: like any panic in a component, it
+/// ends the component that made the call (its error boundary hears it, or
+/// it is logged) and the engine goes on. To take keystrokes from user
+/// settings, check them first with
+/// [`Shortcut::parse`](crate::desktop::Shortcut::parse).
 #[track_caller]
 pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
     on_key_with(keystroke, KeyOptions::default(), handler);
@@ -1779,19 +1918,88 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
     let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
     // It belongs to the window whose tree binds it (`current_window`); with
     // no window around it in Rust (a component JS placed in a `Window`),
-    // the core finds the window its owner's component shows in.
-    let window = super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root());
+    // the core finds the window its owner's component shows in. An app-wide
+    // binding (`KeyScope::App`) belongs to every window.
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
     let keys = executor().keys.clone();
     let id = keys.borrow_mut().add(
         |id| {
             crate::keymap::KeyBinding::new(id, parsed, options.when, options.repeat)
                 .passing_through(options.pass_through)
                 .focus_keys(options.for_focus)
+                .over_focused(options.over_focused)
         },
         keystroke.into(),
         handler,
         window,
+        app,
         owner,
+        false,
+    );
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let removed = keys.borrow_mut().remove(id);
+            drop(removed);
+        }
+    });
+}
+
+/// Runs `handler` with the characters a key types while no text input
+/// edits and the current owner lives: what the key types on the layout in
+/// use, in its case (Shift+A is `"A"`, a French layout's key `"é"`, a
+/// Russian layout's `"ж"`), as the DOM's `key` of a printable key, GPUI's
+/// `key_char`, AppKit's `characters` or Windows' `WM_CHAR` give it. A
+/// list's typeahead takes them, which no keystroke can name.
+///
+/// Only text comes: a key a binding of [`on_key`] takes goes there; Space
+/// alone, named keys and control characters do not come; nor a key typed
+/// with Command, or with Control or Alt unless AltGr typed it (Option,
+/// which types characters on Apple platforms, does); nor anything while an
+/// input method composes or a text input has the focus. The key is
+/// consumed. The newest binding of the window takes it, as with `on_key`;
+/// `options` say which window ([`KeyOptions::scope`]) and whether a held
+/// key's auto-repeats come ([`KeyOptions::repeat`]); its `when`,
+/// `pass_through`, `for_focus` and `over_focused` do not apply. Desktop
+/// platforms and browsers deliver it; elsewhere it is kept but nothing
+/// comes.
+pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let owner = Owner::current();
+    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
+    // Its keystroke is not matched: any stands in.
+    let stroke = crate::keymap::Keystroke {
+        modifiers: crate::keymap::Modifiers::default(),
+        key: crate::keymap::Key::Char(' '),
+    };
+    let keys = executor().keys.clone();
+    let id = keys.borrow_mut().add(
+        |id| {
+            crate::keymap::KeyBinding::new(
+                id,
+                stroke,
+                crate::keymap::When::NotEditing,
+                options.repeat,
+            )
+        },
+        "".into(),
+        handler,
+        window,
+        app,
+        owner,
+        true,
     );
     let weak = Rc::downgrade(&keys);
     cleanup(move || {
@@ -1955,6 +2163,12 @@ fn add_watch(target: Rc<dyn Fn() -> Option<NodeId>>, handler: super::watch::Scro
 /// # Panics
 ///
 /// On a keystroke that is not one.
+///
+/// The panic is not fatal to the app: like any panic in a component, it
+/// ends the component that made the call (its error boundary hears it, or
+/// it is logged) and the engine goes on. To take keystrokes from user
+/// settings, check them first with
+/// [`Shortcut::parse`](crate::desktop::Shortcut::parse).
 #[track_caller]
 pub fn key_label(keystroke: &str) -> String {
     let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple_keys())
@@ -1988,7 +2202,25 @@ pub fn on_back_press(f: impl Fn() -> bool + 'static) {
     let listener: super::back::BackListener = Rc::new(move || owner.run(&f));
     let back = &executor().back;
     let id = back.borrow_mut().add(listener);
-    let subscription = super::back::BackSubscription::new(back, id);
+    let subscription = super::back::Subscription::new(back, id);
+    cleanup(move || drop(subscription));
+}
+
+/// Follows the system's back gesture while the current owner lives (TS:
+/// `BackHandler.on("progress", f)`): `f` hears each step of a gesture no
+/// modal takes, from its start to its end (the back press follows, as
+/// [`on_back_press`]'s listeners hear it) or its cancel, as AndroidX's
+/// `OnBackPressedCallback` does. While one listens, the stacks leave the
+/// gesture to the app: none previews its pop, so a view the app moves with
+/// the finger (a drawer closing, a sheet going down) is the only one that
+/// does. Android 14 and later (predictive back) report it; elsewhere it
+/// never comes.
+pub fn on_back_progress(f: impl Fn(&crate::BackProgressEvent) + 'static) {
+    let owner = Owner::current();
+    let listener: super::back::BackProgressListener = Rc::new(move |e| owner.run(|| f(e)));
+    let progress = &executor().back_progress;
+    let id = progress.borrow_mut().add(listener);
+    let subscription = super::back::Subscription::new(progress, id);
     cleanup(move || drop(subscription));
 }
 
@@ -2048,6 +2280,42 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
     signal
 }
 
+/// What the user last gave the surface input with (TS: `inputModality()`):
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
+/// down, `None` before either. It is the input `focus-visible:` follows.
+/// Reading it in a binding subscribes it, and it changes only when the
+/// user switches between the two.
+///
+/// The platform reports each input before it acts on it, so a handler
+/// reads the input that caused its event: a press reads `Pointer`, the
+/// Return or Space that pressed a focused control `Keyboard`. A menu that
+/// closes on a choice can give the focus back by it: to its trigger when
+/// the keyboard chose (WAI-ARIA's menu button pattern), wherever the app
+/// wants it when a pointer did.
+///
+/// On phones and tablets a finger is a pointer and a hardware keyboard's
+/// keys are the keyboard. Typing on an on-screen keyboard is not a choice
+/// of the keyboard: whether its keys count is the platform's (a browser
+/// counts every `keydown` it reports), so do not rely on either value
+/// while the user types there.
+///
+/// [`InputModality::Keyboard`]: crate::platform::InputModality::Keyboard
+/// [`InputModality::Pointer`]: crate::platform::InputModality::Pointer
+pub fn input_modality() -> Option<crate::platform::InputModality> {
+    input_modality_signal().get()
+}
+
+/// The input modality's signal, `None` until the platform reports one.
+fn input_modality_signal() -> Signal<Option<crate::platform::InputModality>> {
+    if let Some(signal) = with_data(|d| d.ambient.input_modality) {
+        return signal;
+    }
+    let signal = Owner::detached().run(|| super::signal(None));
+    with_data(|d| d.ambient.input_modality = Some(signal));
+    signal
+}
+
 /// How the performance monitor shows (TS: `setFpsMode`), now and whenever it
 /// shows later: its whole panel ([`crate::FpsMode::Expanded`], the
 /// default), collapsed to its frame rate, or nothing while it still
@@ -2088,6 +2356,16 @@ pub(crate) fn desktop_command(command: crate::desktop::DesktopCommand) {
         crate::ROOT_ID,
         Command::Desktop(Box::new(command)),
     ));
+}
+
+/// Sets the distance every overlay without a `margin` of its own (menus,
+/// submenus, popovers, tooltips, hover cards, popups) keeps from the edges
+/// of the window's safe area: placed, flipped and shrunk within it, so
+/// none touches the window's edge. Default
+/// [`crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN`] (8 points); `0` lets them
+/// reach the edges. TS: `setSnapToWindowMargin(points)` from `nsh`.
+pub fn set_snap_to_window_margin(margin: crate::geometry::Points) {
+    act(Action::SnapToWindowMargin(margin));
 }
 
 /// Asks the core whether the app launches at login (`enabled` `None`) or

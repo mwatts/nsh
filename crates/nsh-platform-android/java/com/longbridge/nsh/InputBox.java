@@ -31,6 +31,13 @@ final class InputBox extends FrameLayout implements Node {
     final int id;
     final Decor decor = new Decor();
 
+    // `clipPath`: what it draws shows, and touches reach it and its
+    // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
+    @Override
+    public void draw(android.graphics.Canvas canvas) {
+        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+    }
+
     /** An outer box shadow draws outside the bounds, and compositing the
      * view at alpha < 1 into the bounds-clipped offscreen buffer would cut
      * it; such a view reports no overlapping rendering, so the alpha
@@ -46,11 +53,18 @@ final class InputBox extends FrameLayout implements Node {
     /** The text as last reported or set. */
     private String known = "";
     private boolean multiline;
+    /** Not `readOnly`: the user (and `insertText`) can edit it. */
+    private boolean editable = true;
     /** What return does (`submitBehavior`, resolved by the core; encode.rs's codes). */
     private static final int SUBMIT_AND_BLUR = 1, NEWLINE = 2;
     private int submit = SUBMIT_AND_BLUR;
     private boolean applying;
     private boolean configured;
+
+    /** It has had its first props (an `autoFocus` then focuses it). */
+    boolean isConfigured() {
+        return configured;
+    }
     /** The composition last seen (`onCompositionChange` reports its changes). */
     private boolean inComposition;
     private String composed = "";
@@ -64,19 +78,33 @@ final class InputBox extends FrameLayout implements Node {
     private boolean watching;
     /** `pasteBehavior` is `"insert"`: a paste inserts its text. */
     boolean pasteInserts = true;
+    /** `pasteMaxSize`: the largest pasted file read, in bytes (-1: any up to {@code Integer.MAX_VALUE}). */
+    int pasteMaxSize = -1;
+    /** The EditText's own floating text toolbar (its selection or insertion action mode), while it is open. */
+    private android.view.ActionMode textActions;
     /** Whether the EditText shows a vertical scroll bar of its own by default. */
     private final boolean defaultVerticalBar;
     /** Platform hint colors before any explicit `placeholderTextColor` override. */
     private final android.content.res.ColorStateList defaultHintColors;
     /**
-     * A built-in bar replaces the scroll indicator (`InputConfig::replaced`):
+     * A bar of the app's follows the text (`InputConfig::report_scroll`):
      * how far the text scrolled is reported to the engine.
      */
-    private boolean replaced;
+    private boolean reportsScroll;
     /** What was last reported (px): offset, text height, viewport width and height; -1 for nothing. */
     private int reportedY = -1, reportedContent = -1, reportedWidth = -1, reportedHeight = -1;
     /** `pointerEvents` (`Box`'s codes): `none` and `box-none` let touches through to the views below. */
     int pointerEvents;
+
+    /** Press handling, once the input listens to presses. */
+    Pressable press;
+
+    /**
+     * A touch that went down on the padding: how far its events move to land in the field, the same for each of
+     * them until it lifts, so the field sees the whole touch where it went down (a finger's small moves stay in it).
+     */
+    private boolean padTouch;
+    private float padDx, padDy;
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
@@ -84,7 +112,41 @@ final class InputBox extends FrameLayout implements Node {
         // selection's handles): the touch goes to the views below. It
         // still takes focus and typed text.
         if (pointerEvents == 1 || pointerEvents == 2) return false;
-        return super.dispatchTouchEvent(e);
+        // Where its clip path cuts it away, the touch goes to the views below.
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
+        // Under a sibling box that takes touches there, the touch is that box's (Box.covered).
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            // A touch on the padding is the field's, at the nearest point
+            // in it, as on the other platforms: the field takes the focus
+            // and the caret, and no view around hears a press.
+            padTouch = !onField(e.getX(), e.getY());
+            padDx = clamp(e.getX(), edit.getLeft(), edit.getRight() - 1) - e.getX();
+            padDy = clamp(e.getY(), edit.getTop(), edit.getBottom() - 1) - e.getY();
+        }
+        boolean handled;
+        if (padTouch) {
+            MotionEvent inside = MotionEvent.obtain(e);
+            inside.offsetLocation(padDx, padDy);
+            handled = super.dispatchTouchEvent(inside);
+            inside.recycle();
+        } else {
+            handled = super.dispatchTouchEvent(e);
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) padTouch = false;
+        // After the field: its press comes after the focus a tap gives it.
+        if (press != null) press.onTouchEvent(e);
+        return handled;
+    }
+
+    /** Whether ({@code x}, {@code y}) is on the field, not on the padding around it. */
+    private boolean onField(float x, float y) {
+        return x >= edit.getLeft() && x < edit.getRight() && y >= edit.getTop() && y < edit.getBottom();
+    }
+
+    private static float clamp(float v, float min, float max) {
+        return Math.max(min, Math.min(max, v));
     }
 
     InputBox(Context context, Mounter mounter, int id) {
@@ -125,18 +187,29 @@ final class InputBox extends FrameLayout implements Node {
             }
 
             @Override
+            public boolean onCheckIsTextEditor() {
+                return editable && super.onCheckIsTextEditor();
+            }
+
+            @Override
             public InputConnection onCreateInputConnection(EditorInfo info) {
+                if (!editable) return null;
                 InputConnection connection = super.onCreateInputConnection(info);
                 // TextView hides the action key of multiline inputs; one that
                 // submits shows it, as React Native does.
                 if (multiline && submit != NEWLINE) info.imeOptions &= ~EditorInfo.IME_FLAG_NO_ENTER_ACTION;
+                // In landscape an input method may otherwise go full screen,
+                // its own edit box covering the app (its layout, accessory
+                // view and action key with it), as Compose's and Flutter's
+                // fields keep it from doing.
+                info.imeOptions |= EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
                 return connection == null ? null : new KeyConnection(connection);
             }
 
             @Override
             protected void onSelectionChanged(int start, int end) {
                 super.onSelectionChanged(start, end);
-                if (mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
+                if (!applying && mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
                     reportSelection(this, start, end);
                 }
                 // Called while the EditText is made, before `edit` is set.
@@ -144,24 +217,45 @@ final class InputBox extends FrameLayout implements Node {
             }
 
             @Override
+            public boolean onDragEvent(android.view.DragEvent event) {
+                // Files go to the file drop destination around the input
+                // (`FileDrops`), never in as their content URIs' text.
+                if (event.getAction() == android.view.DragEvent.ACTION_DRAG_STARTED
+                        && FileDrops.offersFiles(event.getClipDescription())) {
+                    return false;
+                }
+                return super.onDragEvent(event);
+            }
+
+            @Override
             public boolean onTextContextMenuItem(int item) {
+                if (item != android.R.id.paste && item != android.R.id.pasteAsPlainText) {
+                    return super.onTextContextMenuItem(item);
+                }
                 // Before Android 12 a paste comes here (the menu, Ctrl+V);
                 // from then on `receiveContent` hears it.
-                if (Build.VERSION.SDK_INT < 31
-                        && (item == android.R.id.paste || item == android.R.id.pasteAsPlainText)) {
+                boolean done = false;
+                if (Build.VERSION.SDK_INT < 31) {
                     android.content.ClipboardManager board = (android.content.ClipboardManager)
                             getContext().getSystemService(Context.CLIPBOARD_SERVICE);
                     android.content.ClipData clip = board == null ? null : board.getPrimaryClip();
-                    if (clip != null && pasted(clip) && !pasteInserts) return true;
+                    done = clip != null && pasted(clip) && !pasteInserts;
                 }
-                return super.onTextContextMenuItem(item);
+                if (!done) done = super.onTextContextMenuItem(item);
+                // TextView ends its toolbar when an edit changes the text, so
+                // a paste of text closes it; one whose content was taken
+                // without inserting anything (an image `onPaste` received,
+                // `pasteBehavior="report"`) leaves the text, and the toolbar
+                // with Paste on it, as they were. A paste ends it either way.
+                finishTextActions();
+                return done;
             }
 
             @Override
             protected void onScrollChanged(int left, int top, int oldLeft, int oldTop) {
                 super.onScrollChanged(left, top, oldLeft, oldTop);
                 reportCaret(this);
-                if (replaced) reportScroll();
+                if (reportsScroll) reportScroll();
             }
 
             @Override
@@ -170,21 +264,21 @@ final class InputBox extends FrameLayout implements Node {
                 // The text wraps again once laid out at the new size.
                 post(() -> {
                     reportCaret(this);
-                    if (replaced) reportScroll();
+                    if (reportsScroll) reportScroll();
                 });
             }
 
             @Override
             protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
                 super.onLayout(changed, left, top, right, bottom);
-                if (replaced) reportScroll();
+                if (reportsScroll) reportScroll();
             }
 
             @Override
             protected void onTextChanged(CharSequence text, int start, int before, int after) {
                 super.onTextChanged(text, start, before, after);
                 // The text's height is known once it is laid out again.
-                if (replaced) post(InputBox.this::reportScroll);
+                if (reportsScroll) post(InputBox.this::reportScroll);
             }
         };
         edit.setBackground(new ColorDrawable(0));
@@ -247,7 +341,11 @@ final class InputBox extends FrameLayout implements Node {
                 // stays, committed (the keyboard may not say so).
                 edit.clearComposingText();
                 syncComposition();
+            } else if (!editable) {
+                hideKeyboard();
             }
+            // Moving to the activity made again: the field keeps the focus for the app.
+            if (mounter != null && mounter.moving) return;
             mounter.inputFocused(this, focused);
             mounter.reportState(id, Mounter.STATE_FOCUSED, focused);
             if (focused) {
@@ -262,6 +360,32 @@ final class InputBox extends FrameLayout implements Node {
             }
         });
         addView(edit, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        // Keeps the EditText's toolbar at hand for a paste to end
+        // (`finishTextActions`); its items and their handling stay TextView's.
+        android.view.ActionMode.Callback textActionsTracker = new android.view.ActionMode.Callback() {
+            @Override
+            public boolean onCreateActionMode(android.view.ActionMode m, android.view.Menu menu) {
+                textActions = m;
+                return true;
+            }
+
+            @Override
+            public boolean onPrepareActionMode(android.view.ActionMode m, android.view.Menu menu) {
+                return true;
+            }
+
+            @Override
+            public boolean onActionItemClicked(android.view.ActionMode m, android.view.MenuItem item) {
+                return false;
+            }
+
+            @Override
+            public void onDestroyActionMode(android.view.ActionMode m) {
+                if (textActions == m) textActions = null;
+            }
+        };
+        edit.setCustomSelectionActionModeCallback(textActionsTracker);
+        edit.setCustomInsertionActionModeCallback(textActionsTracker);
         if (Build.VERSION.SDK_INT >= 31) {
             InputContent.install(edit, this);
         }
@@ -269,13 +393,25 @@ final class InputBox extends FrameLayout implements Node {
 
     /**
      * Reports what {@code clip} holds (`onPaste`), if the app listens: its text,
-     * its images' bytes (read from their content URIs as the user pastes) and local
-     * files' URLs. True when it reported.
+     * its images' bytes (opened from their content URIs as the user pastes and
+     * read by the engine into native memory; one larger than {@link
+     * #pasteMaxSize} or than memory holds is not read, only its name, type and
+     * size reported) and local files' URLs. True when it reported.
      */
     boolean pasted(android.content.ClipData clip) {
         if (!mounter.wants(id, Native.PASTE)) return false;
+        java.util.ArrayList<Picker.Opened> images = new java.util.ArrayList<>();
+        try {
+            pasted(clip, images);
+        } finally {
+            Picker.Opened.closeAll(images);
+        }
+        return true;
+    }
+
+    /** {@link #pasted(android.content.ClipData)}, the images it opens kept in {@code images} for it to close. */
+    private void pasted(android.content.ClipData clip, java.util.ArrayList<Picker.Opened> images) {
         StringBuilder text = new StringBuilder();
-        java.util.ArrayList<byte[]> images = new java.util.ArrayList<>();
         java.util.ArrayList<String> uris = new java.util.ArrayList<>();
         android.content.ContentResolver resolver = getContext().getContentResolver();
         for (int i = 0; i < clip.getItemCount(); i++) {
@@ -292,35 +428,30 @@ final class InputBox extends FrameLayout implements Node {
             }
             String type = resolver.getType(uri);
             if (type != null && type.startsWith("image/")) {
-                try (java.io.InputStream in = resolver.openInputStream(uri)) {
-                    if (in != null) images.add(readAll(in));
-                } catch (java.io.IOException | SecurityException e) {
-                    android.util.Log.w("nsh", "a pasted image could not be read: " + e);
+                try {
+                    images.add(Picker.open(resolver, uri));
+                } catch (Exception e) {
+                    android.util.Log.w("nsh", "a pasted image could not be opened: " + e);
                 }
             } else {
                 CharSequence t = item.coerceToText(getContext());
                 if (t != null) text.append(t);
             }
         }
-        mounter.paste(id, text.toString(), images.toArray(new byte[0][]), uris.toArray(new String[0]));
-        return true;
-    }
-
-    private static byte[] readAll(java.io.InputStream in) throws java.io.IOException {
-        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] buffer = new byte[64 * 1024];
-        for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
-        return out.toByteArray();
+        int maxBytes = pasteMaxSize < 0 ? Integer.MAX_VALUE : pasteMaxSize;
+        mounter.paste(id, text.toString(), images, maxBytes, uris.toArray(new String[0]));
     }
 
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
                    int align, String placeholder, boolean hasPlaceholderColor, int placeholderColor,
                    boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect,
-                   boolean multiline, int maxLength, boolean editable, boolean autoFocus,
+                   boolean multiline, int maxLength, boolean editable, boolean autoFocus, boolean selectOnFocus,
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
                    int submit, boolean rtl, int fontVariant) {
-        boolean restart = this.submit != submit && multiline && configured;
+        boolean wasEditable = this.editable;
+        boolean restart = ((this.submit != submit && multiline) || (!wasEditable && editable)) && configured;
         this.multiline = multiline;
+        this.editable = editable;
         this.submit = submit;
         edit.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontSizeDp * mounter.density);
         edit.setTextColor(color);
@@ -363,7 +494,7 @@ final class InputBox extends FrameLayout implements Node {
         } else if (secure && (type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER) {
             type |= InputType.TYPE_NUMBER_VARIATION_PASSWORD;
         }
-        int selection = edit.getSelectionEnd();
+        int selectionStart = edit.getSelectionStart(), selectionEnd = edit.getSelectionEnd();
         // Before the input type: setSingleLine replaces a password's
         // transformation (the text would show).
         edit.setSingleLine(!multiline);
@@ -371,7 +502,11 @@ final class InputBox extends FrameLayout implements Node {
         edit.setInputType(type);
         // After the input type: password types reset the typeface to monospace.
         edit.setTypeface(TextLayouts.typeface(family, weight, italic));
-        if (selection >= 0 && selection <= edit.length()) edit.setSelection(selection);
+        // The whole selection, not only its end: an update while the text is
+        // selected (`selectTextOnFocus`, then a prop set from `onFocus`) keeps it.
+        if (selectionStart >= 0 && selectionEnd >= 0 && Math.max(selectionStart, selectionEnd) <= edit.length()) {
+            edit.setSelection(selectionStart, selectionEnd);
+        }
         int ime;
         switch (returnKey) {
             case 1: ime = EditorInfo.IME_ACTION_DONE; break;
@@ -389,6 +524,7 @@ final class InputBox extends FrameLayout implements Node {
         if (!editable) {
             edit.setKeyListener(null);
             edit.setTextIsSelectable(true);
+            if (edit.hasFocus()) hideKeyboard();
         } else if (edit.isTextSelectable()) {
             edit.setTextIsSelectable(false);
             edit.setInputType(type);
@@ -397,6 +533,7 @@ final class InputBox extends FrameLayout implements Node {
             edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
             edit.setFocusableInTouchMode(true);
         }
+        edit.setShowSoftInputOnFocus(editable);
         if (hasCaretColor && Build.VERSION.SDK_INT >= 29) {
             edit.setTextCursorDrawable(new ColorDrawable(caretColor) {
                 @Override
@@ -405,13 +542,16 @@ final class InputBox extends FrameLayout implements Node {
                 }
             });
         }
+        // TextView's own `selectAllOnFocus`: any focus (a tap, a key, `requestFocus`) selects the text; a tap that
+        // focuses keeps that selection rather than placing the caret, and one on the focused field places it.
+        edit.setSelectAllOnFocus(selectOnFocus);
         edit.setHighlightColor(hasSelectionColor ? (selectionColor & 0x00ffffff) | 0x55000000 : 0x5533b5e5);
         tintHandles(hasSelectionColor ? selectionColor : null);
         boolean first = !configured;
         configured = true;
         if (first && autoFocus) post(this::focus);
         // The keyboard reads the action key when the input connects.
-        if (restart && edit.hasFocus()) {
+        if (restart && editable && edit.hasFocus()) {
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.restartInput(edit);
         }
@@ -789,6 +929,52 @@ final class InputBox extends FrameLayout implements Node {
         if (m != null) m.finish();
     }
 
+    /** Ends the EditText's own toolbar, if it is open. */
+    private void finishTextActions() {
+        android.view.ActionMode m = textActions;
+        textActions = null;
+        if (m != null) m.finish();
+    }
+
+    /**
+     * `insertText`: {@code text} in place of the selection, as the user's edit. The change goes through the
+     * EditText's filters, so `maxLength` clips it and TextView's undo history records it as a step of its own (an
+     * edit from outside the keyboard is never merged into the typing before it); the text watcher reports it
+     * (`onChangeText`) and no key is reported. A composition in progress is committed first, as the text the
+     * keyboard composed stays. A single-line input gets the line breaks as spaces, as a paste does there.
+     */
+    void insertText(String text) {
+        if (!editable) {
+            android.util.Log.w("nsh", "insertText: the input is read-only");
+            return;
+        }
+        Editable content = edit.getText();
+        if (content == null) return;
+        if (BaseInputConnection.getComposingSpanStart(content) >= 0) {
+            BaseInputConnection.removeComposingSpans(content);
+            syncComposition();
+            // The keyboard drops the word it was composing rather than editing it on.
+            InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.restartInput(edit);
+        }
+        text = text.replace("\r\n", "\n").replace('\r', '\n');
+        if (!multiline) {
+            int end = text.length();
+            while (end > 0 && text.charAt(end - 1) == '\n') end--;
+            text = text.substring(0, end).replace('\n', ' ');
+        }
+        int a = Math.max(0, edit.getSelectionStart()), b = Math.max(0, edit.getSelectionEnd());
+        int start = Math.min(a, b), end = Math.max(a, b), before = content.length();
+        content.replace(start, end, text);
+        // The caret after what went in (as much as `maxLength` let in), as a paste leaves it: replacing a selection
+        // that starts at the replaced range would otherwise leave the new text selected, and the next insert would
+        // replace it.
+        int caret = Math.max(start, Math.min(content.length(), end + content.length() - before));
+        edit.setSelection(caret);
+        // An edit ends the EditText's toolbar, as its own paste does.
+        finishTextActions();
+    }
+
     /** Selects {@code start..end} (clamped to the text). */
     void select(int start, int end) {
         int length = edit.length();
@@ -812,35 +998,51 @@ final class InputBox extends FrameLayout implements Node {
     /**
      * Sets the text from JS unless the user typed since JS saw `count`. During
      * a composition the newest value waits for its end (see
-     * {@link #syncComposition}), where `count` is checked again.
+     * {@link #syncComposition}), where `count` is checked again. True when it
+     * is dropped as stale now: a selection JS set with it is stale too.
      */
-    void setValue(String text, int count) {
+    boolean setValue(String text, int count) {
         if (inComposition) {
             pendingText = text;
             pendingCount = count;
-            return;
+            return false;
         }
         // A newer value replaces one still waiting for the composition's end.
         pendingText = null;
-        if (count != this.count || text.contentEquals(edit.getText())) return;
+        if (count != this.count) return true;
+        if (text.contentEquals(edit.getText())) return false;
         applying = true;
         known = text;
-        int selection = edit.getSelectionEnd();
+        int start = edit.getSelectionStart(), selection = edit.getSelectionEnd();
+        // A caret at the end stays at the end, as UIKit's and the web's do:
+        // a value that grows (an editor's hidden input holding the text
+        // before its caret) keeps the caret after it, where an input method
+        // reads the text it moves through.
+        boolean atEnd = start == selection && selection == edit.length();
         edit.setText(text);
-        edit.setSelection(Math.min(Math.max(selection, 0), text.length()));
+        edit.setSelection(atEnd ? text.length() : Math.min(Math.max(selection, 0), text.length()));
         applying = false;
+        // `setText` puts the caret at 0 on the way, which is not a move to
+        // report: only where it ends up, when that changed.
+        int newStart = edit.getSelectionStart(), newEnd = edit.getSelectionEnd();
+        if ((newStart != start || newEnd != selection) && mounter != null
+                && mounter.wants(id, Native.SELECTION_CHANGE)) {
+            mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
+                    new Object[] {(double) newStart, (double) newEnd});
+        }
+        return false;
     }
 
     /**
      * `InputConfig`'s `scrollbarVisible` (whether the text's own scroll bar
-     * shows; the text scrolls either way) and `replaced` (a built-in bar takes
-     * its place: how far the text scrolled is reported, at once and on every
-     * change).
+     * shows; the text scrolls either way) and `reportScroll` (a bar of the
+     * app's follows the text: how far it scrolled is reported, at once and on
+     * every change).
      */
-    void setScrollbar(boolean visible, boolean replaced) {
+    void setScrollbar(boolean visible, boolean reportScroll) {
         edit.setVerticalScrollBarEnabled(visible && defaultVerticalBar);
-        this.replaced = replaced;
-        if (!replaced) return;
+        this.reportsScroll = reportScroll;
+        if (!reportScroll) return;
         reportedY = reportedContent = reportedWidth = reportedHeight = -1;
         // After the rest of the config (multiline, font) is applied.
         post(this::reportScroll);
@@ -855,7 +1057,7 @@ final class InputBox extends FrameLayout implements Node {
 
     /** Reports how far the text scrolled when that, its height or the viewport changed. */
     private void reportScroll() {
-        if (!replaced || mounter == null) return;
+        if (!reportsScroll || mounter == null) return;
         int y = edit.getScrollY(), content = textHeight(), width = edit.getWidth(), height = edit.getHeight();
         if (y == reportedY && content == reportedContent && width == reportedWidth && height == reportedHeight) {
             return;
@@ -900,7 +1102,8 @@ final class InputBox extends FrameLayout implements Node {
     void focus() {
         if (edit.isShown() && edit.hasWindowFocus() && edit.getWidth() > 0) {
             edit.requestFocus();
-            showKeyboard();
+            if (editable) showKeyboard();
+            else hideKeyboard();
             return;
         }
         // A field focused as it mounts (`autoFocus`, or `ref.focus()` from a
@@ -914,8 +1117,12 @@ final class InputBox extends FrameLayout implements Node {
                 if (!edit.isShown() || !edit.hasWindowFocus() || edit.getWidth() <= 0) return;
                 cancelPendingFocus();
                 edit.requestFocus();
-                // The IME serves the field once the focus change is dispatched.
-                edit.post(InputBox.this::showKeyboard);
+                if (editable) {
+                    // The IME serves the field once the focus change is dispatched.
+                    edit.post(InputBox.this::showKeyboard);
+                } else {
+                    hideKeyboard();
+                }
             }
         };
         getViewTreeObserver().addOnGlobalLayoutListener(pendingFocus);
@@ -963,11 +1170,12 @@ final class InputBox extends FrameLayout implements Node {
      * no show flags (as React Native does), so the keyboard still rises.
      */
     private void showKeyboard() {
+        if (!editable) return;
         InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm == null) return;
         if (imm.showSoftInput(edit, 0)) return;
         edit.post(() -> {
-            if (!edit.hasFocus()) return;
+            if (!editable || !edit.hasFocus()) return;
             InputMethodManager again = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (again != null) again.showSoftInput(edit, 0);
         });
@@ -984,7 +1192,9 @@ final class InputBox extends FrameLayout implements Node {
 
     private void hideKeyboard() {
         InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-        imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+        if (imm != null && edit.getWindowToken() != null) {
+            imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+        }
     }
 
     @Override

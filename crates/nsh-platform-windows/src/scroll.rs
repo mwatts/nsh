@@ -82,9 +82,15 @@ impl ScrollHost for Host<'_> {
         self.surface.control(|c| c.key_scrolled(id, key_move));
     }
 
+    fn report_zoom(&self, scale: f32) {
+        let id = self.view.id();
+        self.surface.control(|c| c.zoom(id, scale));
+    }
+
     fn moved(&self, offset: Point<Points>) {
         self.view.moved();
         pin_sticky(self.surface, self.view);
+        crate::text_input::focused_scrolled(self.surface);
         let scrolled =
             self.surface
                 .anim
@@ -136,6 +142,16 @@ impl ScrollHost for Host<'_> {
             // refresh spinner), or input it waits for (a touchpad's end).
             shared::deadline(&host, now).map_or(Next::Frame, |ms| Next::At(ms / 1000.0))
         });
+    }
+
+    fn wake_after(&self, ms: u64) -> bool {
+        let weak = Rc::downgrade(self.surface);
+        let view = self.view.clone();
+        crate::input::after_ms(ms, move || {
+            if let Some(surface) = weak.upgrade() {
+                shared::hold_ended(&Host::new(&surface, &view));
+            }
+        })
     }
 
     fn settled(&self) {
@@ -330,6 +346,32 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
 
 // Input.
 
+/// Whether a pinch over `view` zooms it: a scroll view the app lets zoom.
+pub(crate) fn pinches(surface: &Rc<Surface>, view: &NshView) -> bool {
+    view.kind() == ViewKind::Scroll && shared::pinches(&Host::new(surface, view))
+}
+
+/// A pinch (two fingers, or a touchpad's or Ctrl + wheel's) over `view`
+/// ([`pinches`]) began.
+pub(crate) fn pinch_begin(surface: &Rc<Surface>, view: &NshView) {
+    shared::pinch_begin(&Host::new(surface, view));
+}
+
+/// The pinch is at `scale` times the zoom it began at, around `(x, y)`
+/// (`view`'s coordinates); past the limits it rubber-bands.
+pub(crate) fn pinch(surface: &Rc<Surface>, view: &NshView, scale: f32, x: f32, y: f32) {
+    shared::pinch(
+        &Host::new(surface, view),
+        scale,
+        point(Points(x), Points(y)),
+    );
+}
+
+/// The pinch around `(x, y)` ended: past the limits it springs back.
+pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
+    shared::pinch_end(&Host::new(surface, view), point(Points(x), Points(y)));
+}
+
 /// A finger or pen drag starts scrolling `view` (the mouse never drags
 /// content).
 pub(crate) fn drag_begin(surface: &Rc<Surface>, view: &NshView) {
@@ -345,6 +387,13 @@ pub(crate) fn drag_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
 /// The drag ended with a velocity (points per second): a glide follows.
 pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) {
     shared::drag_end(&Host::new(surface, view), vx, vy);
+}
+
+/// The scroll view left the tree: cancel any active drag, thumb, wheel, or
+/// zoom gesture without firing release actions or duplicating frame callbacks,
+/// clamping rubber-banded zoom and offset back to rest limits.
+pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
+    shared::cancel_input(&Host::new(surface, view));
 }
 
 /// True when [`draw_indicator`] may draw something for `state` (its
@@ -401,7 +450,14 @@ pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewSt
     if let Some((center, progress)) =
         s.spinner(size.width, state.events.contains(EventKind::Refresh))
     {
-        draw_spinner(cx, center.x.0, center.y.0, progress, s.live.spin);
+        draw_spinner(
+            cx,
+            center.x.0,
+            center.y.0,
+            progress,
+            s.spinner_opacity(),
+            s.live.spin,
+        );
     }
     if !s.indicator || s.live.alpha <= 0.0 {
         return;
@@ -418,7 +474,11 @@ pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewSt
     // A knob with a thin border of the opposite tone, as UIKit's default
     // indicator style: the appearance says what the window is, not what
     // the content under the knob is, which may be light in a dark app.
-    let a = s.live.alpha;
+    draw_knob(cx, x, y, rw, rh, s.live.alpha);
+}
+
+/// Draws an indicator's knob at `(x, y, w, h)` with `alpha` (0..=1).
+pub(crate) fn draw_knob(cx: &DrawCx<'_>, x: f32, y: f32, rw: f32, rh: f32, a: f32) {
     let (knob, border) = if cx.dark {
         (
             Color::rgba(255, 255, 255, (140.0 * a) as u8),
@@ -444,7 +504,15 @@ pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewSt
 }
 
 /// Fills a rounded rectangle with the pass's solid brush.
-fn fill_rounded(cx: &DrawCx<'_>, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+pub(crate) fn fill_rounded(
+    cx: &DrawCx<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Color,
+) {
     let rr = D2D1_ROUNDED_RECT {
         rect: rect_f(x, y, w, h),
         radiusX: radius,
@@ -455,7 +523,14 @@ fn fill_rounded(cx: &DrawCx<'_>, x: f32, y: f32, w: f32, h: f32, radius: f32, co
 }
 
 /// The activity spinner's spokes ([`shared::spokes`]) at `(x, y)`.
-fn draw_spinner(cx: &mut DrawCx<'_>, x: f32, y: f32, progress: Percentage, spin: Radians) {
+fn draw_spinner(
+    cx: &mut DrawCx<'_>,
+    x: f32,
+    y: f32,
+    progress: Percentage,
+    opacity: f32,
+    spin: Radians,
+) {
     let base = if cx.dark { 255.0 } else { 64.0 };
     let world = cx.transform;
     for (angle, fade) in shared::spokes(progress, spin) {
@@ -472,14 +547,14 @@ fn draw_spinner(cx: &mut DrawCx<'_>, x: f32, y: f32, progress: Percentage, spin:
             2.5,
             5.5,
             1.25,
-            Color::rgba(gray, gray, gray, (fade * 255.0) as u8),
+            Color::rgba(gray, gray, gray, (fade * opacity * 255.0) as u8),
         );
     }
     cx.set_transform(world);
 }
 
 /// A wheel or touchpad scroll starts on `view` (a touchpad gesture: it
-/// ends with [`wheel_end`]).
+/// ends with [`wheel_settle`]).
 pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     shared::wheel_begin(&Host::new(surface, view));
 }
@@ -490,10 +565,36 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// The wheel scroll ended (velocity in points per second; 0 for wheels
-/// without momentum).
-pub(crate) fn wheel_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) {
-    shared::wheel_end(&Host::new(surface, view), vx, vy);
+/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
+/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
+/// a `smoothWheel` view unless the system reduces motion. `None` once it
+/// glides, else the notch for the platform's own wheel to take.
+pub(crate) fn wheel_notch(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    dx: f32,
+    dy: f32,
+    line: Point<Points>,
+) -> Option<(f32, f32)> {
+    let host = Host::new(surface, view);
+    let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
+    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
+        shared::wheel_smooth(&host, d);
+        return None;
+    }
+    Some((d.x.0, d.y.0))
+}
+
+/// A mouse wheel's notch, `(dx, dy)` points: an animated scroll, which
+/// later notches retarget.
+pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
+    shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));
+}
+
+/// The touchpad scroll ended, its system glide spent: a snapping view
+/// settles on its nearest snap point.
+pub(crate) fn wheel_settle(surface: &Rc<Surface>, view: &NshView) {
+    shared::wheel_settle(&Host::new(surface, view));
 }
 
 // The keyboard.
@@ -550,10 +651,10 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
 
 /// Keyboard scrolling (arrows by a line, Page Up / Page Down and Space /
 /// Shift+Space by a page, Home / End to the edges) of the innermost
-/// scroll view under `(x, y)` (root coordinates; the middle of the window
-/// when the pointer is outside it) that can move that way. Fields keep
-/// their keys, also those they do not use: Down in a one-line field is no
-/// scroll. True when handled.
+/// scroll view under `(x, y)` (in the window the key came to, as the
+/// pointer's input; its middle when the pointer is outside it) that can
+/// move that way. Fields keep their keys, also those they do not use: Down
+/// in a one-line field is no scroll. True when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bool {
     let Some((horizontal, m)) = key_move(event) else {
         return false;
@@ -561,14 +662,20 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
     if crate::text_input::focused(surface).is_some() {
         return false;
     }
-    let root = &surface.root;
-    let (w, h) = surface.size();
+    // The root of the window the key came to, as for the pointer's input:
+    // in a window of the app's own (`<Window>`, the main one included) a
+    // pick from the surface's root stops at the window's node.
+    let root = surface.input_root();
+    let (w, h) = {
+        let size = root.state().frame.size;
+        (size.width.0, size.height.0)
+    };
     let (x, y) = if x >= 0.0 && y >= 0.0 && x < w && y < h {
         (x, y)
     } else {
         (w / 2.0, h / 2.0)
     };
-    let Some(view) = pick(root, x, y).and_then(|v| key_scroll_view(&v, horizontal, m.sign()))
+    let Some(view) = pick(&root, x, y).and_then(|v| key_scroll_view(&v, horizontal, m.sign()))
     else {
         return false;
     };
@@ -619,16 +726,20 @@ fn pick(view: &NshView, x: f32, y: f32) -> Option<NshView> {
     if !inside && (state.clips() || state.overflow.is_none()) {
         return None;
     }
+    // Outside its clip path, neither it nor anything in it.
+    if state.style.clip_path().is_some_and(|c| {
+        !c.contains(
+            state.frame.size,
+            nsh_core::geometry::point(Points(x), Points(y)),
+        )
+    }) {
+        return None;
+    }
     let hit = view.with_children(|children| {
         children.iter().rev().find_map(|child| {
             let local = {
                 let cs = child.state();
-                let (ox, oy) = state.child_origin(cs.frame, cs.shift);
-                let m = Mat4::new().translate(ox, oy);
-                match cs.transform() {
-                    Some(t) => Mat4::mul(&t, &m),
-                    None => m,
-                }
+                state.child_matrix(&cs)
             };
             let (cx, cy) = local.unproject(x, y)?;
             pick(child, cx, cy)
@@ -705,6 +816,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         }
     }
 

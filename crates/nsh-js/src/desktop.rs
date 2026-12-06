@@ -3,7 +3,9 @@
 //! accessor), the windows (`crate::window`) and `Menu`, `Tray` and
 //! `GlobalShortcut`, whose items call the app's functions: the menus are decoded natively
 //! into [`MenuItem`]s with an id per item, the functions kept by id, and
-//! the platform's [`EventKind::Menu`] calls the chosen item's.
+//! the platform's [`EventKind::Menu`] calls the chosen item's. Replacing
+//! the application menu keeps its previous functions for one replacement
+//! so queued clicks can still resolve their original items.
 
 use std::{
     cell::{Cell, RefCell},
@@ -13,8 +15,8 @@ use std::{
 };
 
 use nsh_core::{
-    Command, EventKind, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageSource, Op, Prop,
-    ROOT_ID, ScreenProp,
+    Command, EventKind, HeaderItem, HeaderItemContent, HeaderSystemItem, ImageSource, NodeId, Op,
+    Prop, ROOT_ID, ScreenProp,
     desktop::{
         DesktopCommand, MenuAction, MenuBarMode, MenuItem, MenuRole, Shortcut, Tray,
         TrayTitlePlacement, TrayTitleRun,
@@ -39,14 +41,28 @@ const UNDEFINED: JsValue = qjs::JS_UNDEFINED;
 /// Menu items' functions: (id, owned function).
 type Functions = Vec<(u32, JsValue)>;
 
+/// Whose functions an entry of [`Menus::header`] keeps, for one node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Handlers {
+    /// A screen's `ios.headerLeftItems`.
+    HeaderLeft,
+    /// A screen's `ios.headerRightItems`.
+    HeaderRight,
+    /// A view's `selectionMenu`.
+    SelectionMenu,
+}
+
 /// The menus' part of a context's state.
 pub(crate) struct Menus {
     /// The application menu's functions (id, owned function).
     app: RefCell<Vec<(u32, JsValue)>>,
+    /// The previous application menu's functions, for queued clicks.
+    retired: RefCell<Vec<(u32, JsValue)>>,
     /// The last context menu's functions.
     popup: RefCell<Vec<(u32, JsValue)>>,
-    /// Trailing iOS header bar button functions, by screen node id.
-    header: RefCell<std::collections::HashMap<u32, Vec<(u32, JsValue)>>>,
+    /// iOS header bar button functions, by screen node id and side, and a
+    /// selection menu's, by its view's id.
+    header: RefCell<std::collections::HashMap<(u32, Handlers), Functions>>,
     /// Resolves the promise of the context menu shown (owned), once the
     /// platform reports it closed.
     closed: Cell<JsValue>,
@@ -66,6 +82,7 @@ impl Default for Menus {
     fn default() -> Self {
         Menus {
             app: RefCell::default(),
+            retired: RefCell::default(),
             popup: RefCell::default(),
             header: RefCell::default(),
             tray: RefCell::default(),
@@ -142,6 +159,7 @@ impl Menus {
             .app
             .get_mut()
             .drain(..)
+            .chain(self.retired.get_mut().drain(..))
             .chain(self.popup.get_mut().drain(..))
             .chain(self.tray.get_mut().drain(..))
             .chain(
@@ -437,11 +455,25 @@ fn keep(cx: *mut JsContext, slot: &RefCell<Vec<(u32, JsValue)>>, functions: Vec<
     }
 }
 
+/// Keeps one replaced application menu alive for clicks already queued.
+fn keep_app(cx: *mut JsContext, functions: Vec<(u32, JsValue)>) {
+    let m = menus(cx);
+    let retired = m.retired.replace(m.app.replace(functions));
+    for (_, f) in retired {
+        free(cx, f);
+    }
+}
+
 fn send(cx: *mut JsContext, command: DesktopCommand) -> Result<(), JsValue> {
+    send_to(cx, ROOT_ID, command)
+}
+
+/// Queues `command` for node `id`.
+fn send_to(cx: *mut JsContext, id: NodeId, command: DesktopCommand) -> Result<(), JsValue> {
     dom::push_op(
         cx,
         Op::Command {
-            id: ROOT_ID,
+            id,
             command: Command::Desktop(Box::new(command)),
         },
     )
@@ -473,12 +505,12 @@ unsafe extern "C" fn set_application_menu(
     }
     let list = arg(argc, argv, 0);
     let result = if nullish(list) {
-        keep(cx, &menus(cx).app, Vec::new());
+        keep_app(cx, Vec::new());
         send(cx, DesktopCommand::SetMenu(None))
     } else {
         match decode(cx, list) {
             Ok((items, functions)) => {
-                keep(cx, &menus(cx).app, functions);
+                keep_app(cx, functions);
                 let items = MenuItem::with_inline_expanded(&items).into();
                 listen(cx).and_then(|()| send(cx, DesktopCommand::SetMenu(Some(items))))
             }
@@ -547,7 +579,16 @@ unsafe fn popup_menu(
     } else {
         None
     };
-    match listen(cx).and_then(|()| send(cx, DesktopCommand::PopupMenu { items, at })) {
+    // On Windows a popup belongs to the window the app is working in, not
+    // the hidden app host: its HWND owns the menu and its client origin
+    // places `at`. macOS and Linux show the app's menus as one app menu, so
+    // the app root keeps them there. The app root (the host) also remains
+    // the target when no window is focused.
+    let target = match os(cx) {
+        Os::Windows => crate::window::focused_node(cx).unwrap_or(ROOT_ID),
+        _ => ROOT_ID,
+    };
+    match listen(cx).and_then(|()| send_to(cx, target, DesktopCommand::PopupMenu { items, at })) {
         Ok(()) => promise,
         Err(e) => {
             free(cx, promise);
@@ -598,7 +639,7 @@ unsafe extern "C" fn on_menu(
         return UNDEFINED;
     }
     let m = menus(cx);
-    let f = [&m.app, &m.popup, &m.tray]
+    let f = [&m.app, &m.retired, &m.popup, &m.tray]
         .into_iter()
         .find_map(|slot| {
             slot.borrow()
@@ -673,22 +714,25 @@ fn next_id(cx: *mut JsContext) -> u32 {
     id
 }
 
-/// Decodes `ios.headerRightItems` for screen `screen`: assigns menu /
-/// press ids, keeps their functions by screen id, and returns the
-/// platform items (or an error to throw).
-pub(crate) fn decode_header_right_items(
+/// Decodes `ios.headerLeftItems` / `ios.headerRightItems` (`prop`,
+/// `side`) for screen `screen`: assigns menu / press ids, keeps their
+/// functions by screen id and side, and returns the platform items (or an
+/// error to throw).
+pub(crate) fn decode_header_items(
     cx: *mut JsContext,
     screen: u32,
+    side: Handlers,
+    prop: &str,
     list: JsValue,
 ) -> Result<Vec<HeaderItem>, JsValue> {
     listen(cx)?;
     if nullish(list) {
-        clear_header(cx, screen);
+        clear_header(cx, screen, side);
         return Ok(Vec::new());
     }
     // SAFETY: an inline tag check.
     if !unsafe { qjs::JS_IsArray(list) } {
-        return Err(throw(cx, "nsh: ios.headerRightItems is an array of items"));
+        return Err(throw(cx, &format!("nsh: ios.{prop} is an array of items")));
     }
     let mut len: i64 = 0;
     // SAFETY: the length of a live array.
@@ -707,31 +751,39 @@ pub(crate) fn decode_header_right_items(
                 for (_, f) in functions {
                     free(cx, f);
                 }
-                return Err(throw(cx, &format!("nsh: ios.headerRightItems: {message}")));
+                return Err(throw(cx, &format!("nsh: ios.{prop}: {message}")));
             }
         }
     }
-    keep_header(cx, screen, functions);
+    keep_header(cx, screen, side, functions);
     Ok(items)
 }
 
-/// Drops the header handlers of screen `screen` (the prop was cleared).
-pub(crate) fn clear_header(cx: *mut JsContext, screen: u32) {
-    if let Some(old) = menus(cx).header.borrow_mut().remove(&screen) {
+/// Drops the `side` handlers of node `id` (the prop was cleared).
+pub(crate) fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
+    if let Some(old) = menus(cx).header.borrow_mut().remove(&(id, side)) {
         for (_, f) in old {
             free(cx, f);
         }
     }
 }
 
-/// As [`clear_header`], from a finalizer (no live context).
-pub(crate) fn clear_header_rt(rt: *mut qjs::JSRuntime, screen: u32) {
+/// As [`clear_header`] for every side of node `id`, from a finalizer (no
+/// live context).
+pub(crate) fn clear_header_rt(rt: *mut qjs::JSRuntime, id: u32) {
     let Some(state) = crate::state::of_runtime(rt) else {
         return;
     };
     // SAFETY: the state's menus, while the runtime lives.
     let menus = unsafe { &(*state).menus };
-    if let Some(old) = menus.header.borrow_mut().remove(&screen) {
+    for side in [
+        Handlers::HeaderLeft,
+        Handlers::HeaderRight,
+        Handlers::SelectionMenu,
+    ] {
+        let Some(old) = menus.header.borrow_mut().remove(&(id, side)) else {
+            continue;
+        };
         for (_, f) in old {
             // SAFETY: owned values; no JS runs from a finalizer.
             unsafe { qjs::JS_FreeValueRT(rt, f) };
@@ -739,11 +791,11 @@ pub(crate) fn clear_header_rt(rt: *mut qjs::JSRuntime, screen: u32) {
     }
 }
 
-fn keep_header(cx: *mut JsContext, screen: u32, functions: Vec<(u32, JsValue)>) {
+fn keep_header(cx: *mut JsContext, id: u32, side: Handlers, functions: Vec<(u32, JsValue)>) {
     let old = menus(cx)
         .header
         .borrow_mut()
-        .insert(screen, functions)
+        .insert((id, side), functions)
         .unwrap_or_default();
     for (_, f) in old {
         free(cx, f);
@@ -768,10 +820,13 @@ fn decode_header_item(
         .transpose()?;
     let symbol = string(cx, v, c"symbol").map(Into::into);
     let label_field = string(cx, v, c"label").map(Into::into);
-    let content = match (system, symbol, label_field.clone()) {
-        (Some(item), None, _) => HeaderItemContent::SystemItem(item),
-        (None, Some(name), _) => HeaderItemContent::Symbol(name),
-        (None, None, Some(text)) => HeaderItemContent::Label(text),
+    let title = string(cx, v, c"title").map(Into::into);
+    let content = match (system, symbol, label_field.clone(), title) {
+        (Some(item), None, _, None) => HeaderItemContent::SystemItem(item),
+        (None, Some(name), _, None) => HeaderItemContent::Symbol(name),
+        (None, Some(symbol), _, Some(title)) => HeaderItemContent::SymbolTitle { symbol, title },
+        (None, None, Some(text), None) => HeaderItemContent::Label(text),
+        (_, None, _, Some(_)) => return Err("a header item's title needs a symbol".into()),
         _ => {
             return Err("a header item needs exactly one of systemItem, symbol, or label".into());
         }
@@ -815,14 +870,17 @@ fn decode_header_item(
         free(cx, on_press);
         0
     };
-    Ok(Some(HeaderItem::from_parts(
-        string(cx, v, c"key").map(Into::into),
-        content,
-        label,
-        flag(cx, v, c"disabled").unwrap_or(false),
-        press_id,
-        menu,
-    )))
+    Ok(Some(
+        HeaderItem::from_parts(
+            string(cx, v, c"key").map(Into::into),
+            content,
+            label,
+            flag(cx, v, c"disabled").unwrap_or(false),
+            press_id,
+            menu,
+        )
+        .with_shares_background(flag(cx, v, c"sharesBackground").unwrap_or(true)),
+    ))
 }
 
 fn header_system_item(name: &str) -> Option<HeaderSystemItem> {
@@ -841,18 +899,26 @@ fn header_system_item(name: &str) -> Option<HeaderSystemItem> {
     })
 }
 
-/// Sets `ios.headerRightItems` on screen `id` from JS value `value`.
-pub(crate) fn set_header_right_items(
+/// Sets `ios.headerLeftItems` (`leading`) or `ios.headerRightItems` on
+/// screen `id` from JS value `value`.
+pub(crate) fn set_header_items(
     cx: *mut JsContext,
     id: u32,
+    leading: bool,
     value: JsValue,
 ) -> Result<(), JsValue> {
-    let items = decode_header_right_items(cx, id, value)?;
+    let prop = if leading {
+        let items = decode_header_items(cx, id, Handlers::HeaderLeft, "headerLeftItems", value)?;
+        ScreenProp::HeaderLeftItems(items)
+    } else {
+        let items = decode_header_items(cx, id, Handlers::HeaderRight, "headerRightItems", value)?;
+        ScreenProp::HeaderRightItems(items)
+    };
     dom::push_op(
         cx,
         Op::SetProp {
             id,
-            prop: Prop::Screen(ScreenProp::HeaderRightItems(items)),
+            prop: Prop::Screen(prop),
         },
     )
 }
@@ -868,7 +934,7 @@ pub(crate) fn set_selection_menu(
 ) -> Result<(), JsValue> {
     listen(cx)?;
     let items = if nullish(value) {
-        clear_header(cx, id);
+        clear_header(cx, id, Handlers::SelectionMenu);
         Vec::new()
     } else {
         let mut decoder = Decoder {
@@ -880,7 +946,12 @@ pub(crate) fn set_selection_menu(
         };
         match decoder.items(value) {
             Ok(items) => {
-                keep_header(cx, id, std::mem::take(&mut decoder.functions));
+                keep_header(
+                    cx,
+                    id,
+                    Handlers::SelectionMenu,
+                    std::mem::take(&mut decoder.functions),
+                );
                 items
             }
             Err(message) => {
@@ -1190,10 +1261,38 @@ fn menu(cx: *mut JsContext) -> JsValue {
         qjs::JS_SetPropertyStr(cx, o, c"setApplicationMenu".as_ptr(), set);
         let pop = reactive::new_function(cx, c"popup", popup, 2);
         qjs::JS_SetPropertyStr(cx, o, c"popup".as_ptr(), pop);
+        let f = reactive::new_function(cx, c"perform", perform, 1);
+        qjs::JS_SetPropertyStr(cx, o, c"perform".as_ptr(), f);
         let bar = reactive::new_function(cx, c"setMenuBar", set_menu_bar, 1);
         qjs::JS_SetPropertyStr(cx, o, c"setMenuBar".as_ptr(), bar);
         o
     }
+}
+
+/// `Menu.perform(role)`: performs a menu role as the application menu's
+/// item of that role does.
+unsafe extern "C" fn perform(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let name = crate::dom::string_arg(cx, arg(argc, argv, 0));
+    let Some(role) = name
+        .as_deref()
+        .and_then(nsh_core::desktop::MenuRole::from_name)
+    else {
+        return throw(
+            cx,
+            "Menu.perform: expected a menu role (\"copy\", \"paste\", …)",
+        );
+    };
+    if !os(cx).is_desktop() {
+        return UNDEFINED;
+    }
+    send(cx, DesktopCommand::PerformMenuRole(role))
+        .err()
+        .unwrap_or(UNDEFINED)
 }
 
 /// `Menu.setMenuBar(mode)`: when the window's menu bar shows, where the
@@ -1227,14 +1326,14 @@ pub(crate) const EXPORTS: &[Item] = &[
     (
         "isAvailable",
         Export::Value(|cx| {
-            if os(cx).is_desktop() {
+            if crate::window::windows_supported(cx) {
                 qjs::JS_TRUE
             } else {
                 qjs::JS_FALSE
             }
         }),
         Ts::value(
-            "True where this module's window and menu APIs work: macOS, Windows and\nLinux. `platform.desktop` (desktop behavior) also holds in browsers in the\ndesktop idiom, where the browser keeps its own window and menus.",
+            "True where this module's window and menu APIs work: macOS, Windows and\nLinux, but not a terminal app (which has one surface and no windows).\n`platform.desktop` (desktop behavior) also holds in browsers in the desktop\nidiom, where the browser keeps its own window and menus.",
             "boolean",
         ),
     ),
@@ -1250,7 +1349,7 @@ pub(crate) const EXPORTS: &[Item] = &[
         "Window",
         Export::Value(crate::window::window_export),
         Ts::value(
-            "A window of the app's own (desktops), rendered from the app's one engine:\nit shares the app's signals, context and theme. Open while `open` is not\nfalse and the user has not closed it (`onOpenChange` tells the app); it\ncloses when it unmounts. `Window.open` is the same imperatively;\n`Window.get` finds an open window by id. Off the desktops `<Window>`\nrenders nothing and `Window.open` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.",
+            "A window of the app's own (desktops), rendered from the app's one engine:\nit shares the app's signals, context and theme. Open while `open` is not\nfalse and the user has not closed it (`onOpenChange` tells the app); it\ncloses when it unmounts. `Window.open` is the same imperatively;\n`Window.get` finds an open window by id. Off the desktops there are no\nwindows: `<Window>` renders its content, while open, as part of the app's\none surface, and `Window.open` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.",
             "WindowComponent",
         ),
     ),
@@ -1258,7 +1357,7 @@ pub(crate) const EXPORTS: &[Item] = &[
         "currentWindow",
         Export::Function(crate::window::current_window, 0),
         Ts::function(
-            "The window the calling component renders in: the nearest `<Window>` (or\n`Window.open`'s) around it, else the main window. Call it while\nrendering and keep the `WindowRef`: outside a component (an event\nhandler, a timer, after an `await`) it throws a `TypeError`.",
+            "The window the calling component renders in: the nearest `<Window>` (or\n`Window.open`'s) around it. Call it while rendering and keep the\n`WindowRef`: outside a component (an event handler, a timer, after an\n`await`) it throws a `TypeError`. In the app root it is the main window's\nref: the implicit first window `mount` gives a plain root, which it does\nnot open when the root declares `<Window>` scenes; off the desktops it is\nthe app's one surface.",
             &["(): WindowRef"],
         ),
     ),
@@ -1266,7 +1365,7 @@ pub(crate) const EXPORTS: &[Item] = &[
         "windows",
         Export::Function(crate::window::all_windows, 0),
         Ts::function(
-            "The open windows (reactive): the main window, then the app's own in\nthe order they opened.",
+            "The app's open windows (reactive), in the order they opened; off the\ndesktops it is the app's one surface.",
             &["(): WindowRef[]"],
         ),
     ),
@@ -1282,7 +1381,7 @@ pub(crate) const EXPORTS: &[Item] = &[
         "windowState",
         Export::Function(crate::window::window_state, 0),
         Ts::function(
-            "The current window's state (reactive): `currentWindow().state()`.\n`null` off desktops.",
+            "The current window's state (reactive): `currentWindow().state()` while\nrendering, or the open `\"main\"` window's outside a render (event\nhandlers, timers, async callbacks, for compatibility). Returns `null`\noff desktops, before the window shows, or when no matching window is\nopen. In multi-window apps, capture `currentWindow()` while rendering\nand call `win.state()`.",
             &["(): WindowState | null"],
         ),
     ),
@@ -1290,7 +1389,7 @@ pub(crate) const EXPORTS: &[Item] = &[
         "titleBar",
         Export::Function(crate::window::title_bar, 0),
         Ts::function(
-            "The current window's hidden title bar area, in points (reactive):\n`currentWindow().titleBar()`. All 0 while the system shows its title\nbar, and off desktops.",
+            "The current window's hidden title bar area, in points (reactive):\n`currentWindow().titleBar()` while rendering, or the open `\"main\"`\nwindow's outside a render (event handlers, timers, async callbacks, for\ncompatibility). All 0 while the system shows its title bar, off\ndesktops, or when no matching window is open. In multi-window apps,\ncapture `currentWindow()` while rendering and call `win.titleBar()`.",
             &["(): TitleBarArea"],
         ),
     ),
@@ -1344,7 +1443,7 @@ export interface WindowProps extends WindowOptions {
   onBoundsChange?: (event: { bounds: Bounds }) => void;
   /** It moved to another display. */
   onDisplayChange?: (event: { display: Display }) => void;
-  /** What it shows; `currentWindow()` in it is this window. */
+  /** What it shows; on the desktops `currentWindow()` in it is this window. */
   children?: JSX.Element;
   /** Takes the window's `WindowRef` once it opens (a variable, a signal or a
    * function); each opening gives a new one. */
@@ -1354,24 +1453,24 @@ export interface WindowProps extends WindowOptions {
 /** `Window`: the component, and opening and finding windows imperatively. */
 export interface WindowComponent {
   (props: WindowProps): JSX.Element;
-  /** Renders `component` in a window of its own and returns it, or returns
-   * the open window of the same `id`. Throws `ERR_ACCESS_DENIED`
+  /** Renders `component` in a window of its own and returns it, or focuses
+   * and returns the open window of the same `id`. Throws `ERR_ACCESS_DENIED`
    * (`permission: "windows"`) when the app's capabilities do not grant
    * the window, and `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` off the
    * desktops. */
   open(component: () => JSX.Element, options: WindowOptions): WindowRef;
-  /** The open window with `id` (`"main"`: the main window), or `null`
-   * (reactive). */
+  /** The open window with `id`, or `null` (reactive). */
   get(id: string): WindowRef | null;
 }
 
-/** A window: the main window or one of the app's own. Requests return
- * nothing: the platform may decline or adjust them, and `state()` reports
- * what happened. A closed window's requests do nothing. */
+/** A window of the app's own. Requests return nothing: the platform may
+ * decline or adjust them, and `state()` reports what happened. A closed
+ * window's requests do nothing. */
 export interface WindowRef {
-  /** The app's id for it (`"main"`: the main window). */
+  /** The app's id for it. */
   readonly id: string;
-  /** It is the main window. */
+  /** Its id is `"main"` (a conventional first-window id; there is no
+   * privileged window). */
   readonly main: boolean;
   /** The window that owns it, or `null`. */
   readonly parent: WindowRef | null;
@@ -1548,12 +1647,22 @@ export type MenuItem =
 export interface MenuModule {
   /** Sets the application menu, a submenu per top-level item (`File`,
    * `Edit`, …): macOS's menu bar, whose first menu is the app menu (titled
-   * with the app's name), or the window's menu bar on Windows and Linux,
-   * which is not shown while the title bar is hidden (its shortcuts still
-   * work: show its menus with `Menu.popup` from a title bar of the app's
-   * own). Call it again to change it (in an `effect`, it follows the
-   * signals it reads); `null` restores the platform's default menu. */
+   * with the app's name). On Windows it is the menu bar of each normal
+   * window (not shown while its title bar is hidden or in full screen), and
+   * its window roles act on the window whose bar or shortcut chose them. On
+   * Linux it belongs to the hidden app host and is not shown in this
+   * version (its shortcuts still work, and the app draws its own controls
+   * for the rest). Call it
+   * again to change it (in an `effect`, it follows the signals it reads);
+   * `null` restores the platform's default menu. */
   setApplicationMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
+  /** Performs `role` as the application menu's item of that role does:
+   * `"copy"`, `"paste"` and the other edit roles act on the focused view,
+   * window roles on the focused window, `"quit"` asks as the Quit item does.
+   * For menus the app draws itself, such as `MenuBar` from `nsh/base`.
+   * Standalone apps on macOS, Windows and Linux; elsewhere it does
+   * nothing. A `TypeError` for an unknown role. */
+  perform(role: MenuRole): void;
   /** When the window's menu bar shows on Windows and Linux where the app's
    * window draws the application menu as a bar (the GPUI backend):
    * `"shown"` (the default) always; `"autoHide"` only after Alt is pressed
@@ -1670,5 +1779,75 @@ mod tests {
         names.sort();
         roles.sort();
         assert_eq!(names, roles);
+    }
+
+    #[test]
+    fn a_click_queued_before_the_menu_was_replaced_still_runs() {
+        use std::{cell::Cell, ffi::c_int};
+
+        use super::{UNDEFINED, keep_app, on_menu, reactive};
+
+        thread_local! {
+            static CALLS: Cell<u32> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn record(
+            _cx: *mut super::qjs::JSContext,
+            _this: super::JsValue,
+            _argc: c_int,
+            _argv: *mut super::JsValue,
+        ) -> super::JsValue {
+            CALLS.with(|c| c.set(c.get() + 1));
+            UNDEFINED
+        }
+
+        let host = crate::Host::new().unwrap();
+        host.with_raw(|cx| {
+            CALLS.with(|c| c.set(0));
+            let event = |id: u32| {
+                // SAFETY: `cx` is the host's live context.
+                let e = unsafe { super::qjs::JS_NewObject(cx) };
+                // SAFETY: `e` is this block's live object, in `cx`.
+                unsafe {
+                    super::qjs::JS_SetPropertyStr(
+                        cx,
+                        e,
+                        c"id".as_ptr(),
+                        super::qjs::JS_NewFloat64(f64::from(id)),
+                    )
+                };
+                e
+            };
+            // SAFETY: `e` is a live object owned here; its result and
+            // `e` are freed once read.
+            let on = |id: u32| unsafe {
+                let mut e = event(id);
+                let r = on_menu(cx, UNDEFINED, 1, &mut e);
+                super::qjs::JS_FreeValue(cx, r);
+                super::qjs::JS_FreeValue(cx, e);
+            };
+            let function = || reactive::new_function(cx, c"f", record, 0);
+            let calls = || CALLS.with(|c| c.get());
+
+            // A preceding click replaced the menu while item 7's click
+            // was queued against the old menu.
+            keep_app(cx, vec![(7, function())]);
+            keep_app(cx, vec![(9, function())]);
+            on(7);
+            assert_eq!(calls(), 1, "the click's item still resolves");
+            on(9);
+            assert_eq!(calls(), 2);
+            // One replacement later, the first menu's functions retire.
+            keep_app(cx, vec![(11, function())]);
+            on(7);
+            assert_eq!(calls(), 2, "a freed function cannot run");
+            on(11);
+            assert_eq!(calls(), 3);
+            // Clearing the menu retains the previous generation too.
+            keep_app(cx, Vec::new());
+            on(11);
+            assert_eq!(calls(), 4, "a click of the previous menu still runs");
+            on(9);
+            assert_eq!(calls(), 4);
+        });
     }
 }

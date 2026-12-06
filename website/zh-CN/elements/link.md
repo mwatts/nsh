@@ -9,6 +9,29 @@ demo: el-link
 
 链接把用户带到某处：一个网页、另一个应用（`mailto:`、`tel:`），或应用自己的某个页面。它负责行为：按压、获得键盘焦点时的 Return 和 Space、禁用状态，以及屏幕阅读器读到的链接角色。外观由应用决定：`Link` 没有自己的颜色、下划线或文字，显示的是它的子元素。`href` 说明它去往哪里，是打开时用的数据，也是指针停在链接上时桌面平台显示的 URL（见[去往哪里](#去往哪里)）。
 
+```tsx tabs
+import { mount, Text } from "nsh";
+import { Link } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  return (
+    <Link
+      href="https://example.com/docs"
+      class="self-start text-primary underline hover:opacity-80 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring"
+    >
+      <Text>Read the docs</Text>
+    </Link>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{link, theme};
 use nsh_core::prelude::*;
@@ -22,24 +45,6 @@ fn docs() -> impl IntoElement {
         .focus_visible(|s| s.rounded_sm().outline(px(2.0)).outline_color(move || theme().ring))
         .child(text("Read the docs"))
 }
-```
-
-```tsx tabs
-import { mount, Text } from "nsh";
-import { Link } from "nsh/base";
-
-function App() {
-  return (
-    <Link
-      href="https://example.com/docs"
-      class="self-start text-primary underline hover:opacity-80 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring"
-    >
-      <Text>Read the docs</Text>
-    </Link>
-  );
-}
-
-mount(App);
 ```
 
 `Link` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`link()` 创建一个链接，每个 prop 有一个 setter（`.href(..)`、`.open_with(..)`），每个事件有一个监听方法（`.on_open(..)`、`.on_press(..)`），链接本身用类型化的样式方法，内容用 `.child(..)`。
@@ -70,8 +75,8 @@ import { Link } from "nsh/base";
 
 - 目的地显示为一行，在从右到左的应用里也按从左到右排列。URL 按解析后的样子显示：国际化域名显示为 ASCII 形式（`https://xn--mnchen-3ya.de`），冒充拉丁字母的其他文字字母会显示出本来面目；`user@` 之后的主机也照实显示，过长的 `user:password@` 会缩短，让主机始终可见。
 - 协议、主机和端口始终以完整宽度显示，IPv6 主机（`http://[2001:db8::1]:8080`）和很长的主机也一样。过长的路径和查询会把中间部分换成省略号，保留开头和结尾（`https://docs.example.com/guides/getting-…arch=arm64#verify`）；窗口窄到放不下这一行时，也只有路径和查询让位，同样省略中间。
-- 协议相对 URL（`//cdn.example.com/lib.js`）同样显示主机。应用自己的路径（`/settings`、`docs/intro`）或 `#anchor` 按原样显示，其中的控制字符、双向文字控制字符和不可见字符显示为百分号转义。禁用的链接不显示提示。
-- 链接的 `title` 显示在同一个提示里、目的地上方（`<Link href="https://nsh.dev/docs" title="The guide">`）。它是可选的：不设置时提示只显示目的地。它是所链接页面的名称；链接读出来的仍是其内容和 `accessibilityLabel`。
+- 协议相对 URL（`//cdn.example.com/lib.js`）同样显示主机。应用自己的路径（`/settings`、`docs/intro`）、Windows 路径（`C:/docs`）或 `#anchor` 按原样显示，其中的控制字符、双向文字控制字符和不可见字符显示为百分号转义；指向文件的路径会先解码其中的百分号转义（`/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md` 显示为 `/docs/My Docs/草稿.md`；转义的 `/`、`\`、`?`、`#`、`:` 保持原样，路径之后的 `?query`、`#fragment` 也按原样显示），这样文件名可读，长路径被缩短时也是如此。禁用的链接不显示提示。
+- 链接的 `title` 显示在同一个提示里、目的地上方（`<Link href="https://nsh.dev/docs" title="The guide">`）。它是可选的：不设置时提示只显示目的地，没有 `href` 时也会单独显示标题。它是所链接页面的名称；链接读出来的仍是其内容和 `accessibilityLabel`。
 - 文字中的链接也一样显示：[TextView](./text-view.md) 文档里的链接会在目的地上方显示 Markdown 标题（`[docs](https://example.com "The guide")`）。
 - 应用给链接设置的 [`tooltip`](./tooltip.md) 是另一个独立的浮层，不是链接的标题。它默认显示在上方，目的地显示在下方，所以通常互不遮挡；但靠近窗口边缘时任何一个都可能翻到另一侧，这时两者可能重叠。
 
@@ -87,6 +92,7 @@ import { Link } from "nsh/base";
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 不响应按压、没有按压反馈、不获得键盘焦点；应用 `disabled:` 样式，屏幕阅读器读出它不可用。 |
 | `current` | `.current(..)` | `boolean` | `false` | 导航或面包屑中指向用户所在页面的链接：屏幕阅读器读出它是当前页。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 内容说明不够时（一个图标）屏幕阅读器读出的文字。 |
+| `accessibilityHint` | `.accessibility_hint(..)` | `string` | 无 | 向屏幕阅读器说明激活链接会做什么，与视图的 `accessibilityHint` 相同。 |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | 无 | 按压在边界之外多远仍然算数，单位为点：一个数字表示每一边，或分别指定各边。与视图的 `hitSlop` 相同。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 内容：一段文字、一个图标，应用要显示的任何东西。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 链接的外观：颜色、下划线、内边距；文本属性会传给其中的文字。 |
@@ -156,6 +162,7 @@ const visited = signal(new Set<string>());
 
 ## 无障碍
 
+- 标签不能说明打开链接的结果时，设置 `accessibilityHint`。它跟随响应式值变化；设为 `undefined` 会移除提示。
 - 链接对屏幕阅读器是一个元素，角色为 `"link"`；它的标签是子元素的文字，或 `accessibilityLabel`。`href` 只是数据：屏幕阅读器读出的是标签。
 - `current` 读作当前页（ARIA 的 `aria-current="page"`），`disabled` 按平台读出不可用元素的方式读出。
 - 在 macOS 和 Web 上，链接是键盘焦点的一站：Tab 到达它，Return 和 Space 打开它，`focus-visible:` 样式显示焦点所在。
@@ -166,6 +173,6 @@ const visited = signal(new Set<string>());
 
 - iOS、Android 和 Mac Catalyst：按压是在链接上结束的一次轻点。
 - 桌面（macOS、Windows、Linux、GPUI）和 Web：按压是一次点击。在 macOS 和 Web 上，获得键盘焦点的链接也可以用 Return 和 Space 打开。指针停在链接上会显示它的 URL（见[去往哪里](#去往哪里)）。
-- Web 把带 `href` 的链接渲染为 `<a href>`（爬虫会跟随它；按住修饰键点击或用鼠标中键点击时在新标签页中打开，右键点击显示浏览器的链接菜单），没有 `href` 的渲染为带 `role="link"` 的元素。
+- Web 把带 `href` 的链接渲染为 `<a href>`（爬虫会跟随它；按住修饰键点击或用鼠标中键点击时由浏览器在新标签页或新窗口中打开，不触发 `onOpen` 和 `onPress`；右键点击显示浏览器的链接菜单），没有 `href` 的渲染为带 `role="link"` 的元素。
 - 终端：启用的链接如果 `href` 是 URL（不是应用自己的路径），其中的文字会成为指向它的 OSC 8 超链接，由终端模拟器在带修饰键的点击时自己打开，不经过 `openWith`。Linux 控制台（`TERM=linux`）显示纯文本。
 - 每个平台绘制的都是应用设置的样式。

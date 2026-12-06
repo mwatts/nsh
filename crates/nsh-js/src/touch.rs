@@ -210,7 +210,7 @@ fn free(cx: *mut JsContext, v: JsValue) {
 }
 
 /// The pointer fields of `p` on `o` (`pointerType`, `pressure`, `tiltX`,
-/// `tiltY`).
+/// `tiltY`, `eraser`, `barrel`, `coalesced`).
 fn set_pointer(cx: *mut JsContext, o: JsValue, p: &TouchPoint) {
     let name = p.pointer_type.name();
     // SAFETY: a new string the object takes.
@@ -219,6 +219,27 @@ fn set_pointer(cx: *mut JsContext, o: JsValue, p: &TouchPoint) {
     set(cx, o, c"pressure", number(p.pressure as f64));
     set(cx, o, c"tiltX", number(p.tilt_x as f64));
     set(cx, o, c"tiltY", number(p.tilt_y as f64));
+    let flag = |v: bool| if v { qjs::JS_TRUE } else { qjs::JS_FALSE };
+    set(cx, o, c"eraser", flag(p.eraser));
+    set(cx, o, c"barrel", flag(p.barrel));
+    let samples = p
+        .coalesced
+        .iter()
+        .map(|c| {
+            // SAFETY: a new object.
+            let s = unsafe { qjs::JS_NewObject(cx) };
+            set(cx, s, c"pageX", number(c.page.x.0 as f64));
+            set(cx, s, c"pageY", number(c.page.y.0 as f64));
+            set(cx, s, c"locationX", number(c.location.x.0 as f64));
+            set(cx, s, c"locationY", number(c.location.y.0 as f64));
+            set(cx, s, c"pressure", number(c.pressure as f64));
+            set(cx, s, c"tiltX", number(c.tilt_x as f64));
+            set(cx, s, c"tiltY", number(c.tilt_y as f64));
+            set(cx, s, c"timestamp", number(c.timestamp));
+            s
+        })
+        .collect();
+    set(cx, o, c"coalesced", array(cx, samples));
 }
 
 /// A touch point as JS sees it.
@@ -236,7 +257,7 @@ fn point(cx: *mut JsContext, p: &TouchPoint, timestamp: f64) -> JsValue {
     o
 }
 
-/// `Modifiers` as a press event's (`{ control, alt, shift, platform }`).
+/// `Modifiers` as a press event's (`{ control, alt, shift, platform, altGraph }`).
 fn modifiers_object(cx: *mut JsContext, m: &Modifiers) -> JsValue {
     // SAFETY: a new object.
     let o = unsafe { qjs::JS_NewObject(cx) };
@@ -245,6 +266,7 @@ fn modifiers_object(cx: *mut JsContext, m: &Modifiers) -> JsValue {
     set(cx, o, c"alt", flag(m.alt));
     set(cx, o, c"shift", flag(m.shift));
     set(cx, o, c"platform", flag(m.cmd));
+    set(cx, o, c"altGraph", flag(m.alt_graph));
     o
 }
 
@@ -529,8 +551,11 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
     let lifted = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
     let mut gesture = t.gesture.get();
     match phase {
-        // The gesture starts with the first finger.
-        TouchPhase::Start if touch.points.len() == 1 => gesture = PanGesture::begin(touch),
+        // The gesture starts with the first fingers: no other was down
+        // (two landing together come in one event).
+        TouchPhase::Start if touch.points.iter().all(|p| p.changed) => {
+            gesture = PanGesture::begin(touch)
+        }
         TouchPhase::Start | TouchPhase::Move => gesture.update(touch),
         TouchPhase::End | TouchPhase::Cancel => {}
     }
@@ -957,6 +982,29 @@ export interface TouchPoint {
    * 0 when the device does not report it. */
   tiltX: number;
   tiltY: number;
+  /** A pen used with its eraser end (`pointerType` stays `"pen"`). */
+  eraser: boolean;
+  /** A pen's barrel (side) button is held. */
+  barrel: boolean;
+  /** The samples the platform merged into this event, oldest first, as
+   * `PointerEvent.getCoalescedEvents()` without the last one (this point):
+   * a pen moves at 120-240 Hz, and a slow frame only gets its latest
+   * position. Draw them before this point for a smooth stroke. Empty when
+   * nothing was merged. */
+  coalesced: CoalescedSample[];
+}
+
+/** A pointer sample merged into a `TouchPoint` (points). */
+export interface CoalescedSample {
+  pageX: number;
+  pageY: number;
+  locationX: number;
+  locationY: number;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  /** When the device took it, in milliseconds (the clock of `timestamp`). */
+  timestamp: number;
 }
 
 /** A touch or responder event: the finger it is about, the fingers down
@@ -992,19 +1040,6 @@ export interface ResponderGestureState {
   vx: number;
   vy: number;
   numberActiveTouches: number;
-}
-
-/** When a view's pan activates (`panActivation`; react-native-gesture-handler's
- * `activeOffsetX` / `failOffsetY`), decided natively on the main thread as the
- * finger moves: past an active offset the view becomes the responder and the
- * scroll views around it can no longer take the touches; past a fail offset
- * first it never does, and they keep them. Distances in points along one axis,
- * either direction; without active offsets it activates after 10 points. */
-export interface PanActivation {
-  activeOffsetX?: number;
-  activeOffsetY?: number;
-  failOffsetX?: number;
-  failOffsetY?: number;
 }
 "#;
 
@@ -1068,6 +1103,9 @@ mod tests {
                 pressure: 0.5,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
             }],
         }))
     }

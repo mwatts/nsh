@@ -158,8 +158,29 @@ impl Clicks {
     }
 }
 
+/// The origin of the input's timestamps: when the app's input began. A
+/// terminal reports no time with its input, so a touch or key is timed when
+/// it arrives, in milliseconds since then.
+#[derive(Clone, Copy)]
+pub(crate) struct Epoch(std::time::Instant);
+
+impl Default for Epoch {
+    fn default() -> Self {
+        Epoch(std::time::Instant::now())
+    }
+}
+
+impl Epoch {
+    /// Now, in milliseconds since the origin.
+    pub(crate) fn now(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pointer {
+    /// The origin of the touches' and keys' timestamps.
+    pub(crate) epoch: Epoch,
     clicks: Clicks,
     pressed: Option<(Press<NodeId>, Point<Points>)>,
     backdrop: Option<NodeId>,
@@ -175,6 +196,8 @@ struct Drag {
     start: Point<Points>,
     page: Point<Points>,
     started: std::time::Instant,
+    /// The origin of its touches' timestamps ([`Pointer::epoch`]).
+    epoch: Epoch,
     path: Vec<NodeId>,
     candidates: Vec<(NodeId, nsh_core::input::Candidate)>,
     gate: Option<nsh_core::input::Gate>,
@@ -196,7 +219,7 @@ impl Drag {
             EventKind::Touch,
             EventPayload::Touch(Box::new(nsh_core::TouchEvent {
                 phase,
-                timestamp: self.started.elapsed().as_secs_f64() * 1000.0,
+                timestamp: self.epoch.now(),
                 modifiers: self.modifiers,
                 activated: self.activated,
                 points: vec![nsh_core::TouchPoint {
@@ -214,6 +237,9 @@ impl Drag {
                     pressure: nsh_core::TouchPoint::default_pressure(phase, true),
                     tilt_x: 0.0,
                     tilt_y: 0.0,
+                    coalesced: Vec::new(),
+                    eraser: false,
+                    barrel: false,
                 }],
             })),
         );
@@ -274,6 +300,7 @@ impl Pointer {
             start: page,
             page,
             started: std::time::Instant::now(),
+            epoch: self.epoch,
             path,
             candidates: Vec::new(),
             gate: None,
@@ -496,14 +523,7 @@ impl Pointer {
             && let Some(control) = control
         {
             if let Some((id, nsh_core::input::Candidate::Pan { .. })) = drag.active {
-                pan_event(
-                    tree,
-                    control,
-                    id,
-                    EventKind::PanEnd,
-                    drag.page - drag.start,
-                    &drag.velocity,
-                );
+                pan_event(tree, control, id, EventKind::PanEnd, &drag);
             }
             drag.report(control, nsh_core::TouchPhase::Cancel);
         }
@@ -597,7 +617,7 @@ impl Pointer {
             if tree.responder.is_some()
                 && let Some((id, nsh_core::input::Candidate::Pan { .. })) = drag.active
             {
-                pan_event(tree, control, id, EventKind::PanEnd, moved, &drag.velocity);
+                pan_event(tree, control, id, EventKind::PanEnd, &drag);
                 drag.active = None;
             }
             drag.activated =
@@ -622,14 +642,7 @@ impl Pointer {
                 }
                 if let Some((id, nsh_core::input::Candidate::Pan { .. })) = drag.active {
                     tree.animator.pan_began(id);
-                    pan_event(
-                        tree,
-                        control,
-                        id,
-                        EventKind::PanStart,
-                        Point::default(),
-                        &drag.velocity,
-                    );
+                    pan_event(tree, control, id, EventKind::PanStart, &drag);
                 }
             }
             if let Some((id, candidate)) = drag.active {
@@ -655,7 +668,7 @@ impl Pointer {
                 return Handled::Yes;
             }
             if let Some((id, nsh_core::input::Candidate::Pan { .. })) = drag.active {
-                pan_event(tree, control, id, EventKind::PanEnd, moved, &drag.velocity);
+                pan_event(tree, control, id, EventKind::PanEnd, &drag);
             }
             self.release_states(tree, Some(control));
             drag.report(control, nsh_core::TouchPhase::End);
@@ -703,6 +716,13 @@ impl Pointer {
                 self.cancel(tree, Some(control));
                 if let Some(hit) = hit {
                     let mut grab = nsh_core::input::Grab::default();
+                    // An edge pan's edges are the terminal area's.
+                    let surface = nsh_core::Size::new(
+                        cells.width() * f32::from(area.width),
+                        cells.height() * f32::from(area.height),
+                    );
+                    let options = nsh_core::input::GrabOptions::new(true, false, false, true)
+                        .start(page, surface);
                     let mut node = Some(hit.node);
                     while let Some(id) = node {
                         let Some(view) = tree.get(id) else {
@@ -719,7 +739,7 @@ impl Pointer {
                                     view.scroll.as_ref().map(|s| s.horizontal),
                                     view.props.pan_activation,
                                 ),
-                                nsh_core::input::GrabOptions::new(true, false, false, true),
+                                options,
                             );
                         }
                         node = if id == scope { None } else { view.parent };
@@ -742,6 +762,7 @@ impl Pointer {
                             start: page,
                             page,
                             started: std::time::Instant::now(),
+                            epoch: self.epoch,
                             path: grab.path,
                             candidates: grab.candidates,
                             gate: grab.gate,
@@ -857,23 +878,22 @@ pub(crate) fn dispatch(
     );
 }
 
-fn pan_event(
-    tree: &Mounter,
-    control: &EngineControl,
-    id: NodeId,
-    kind: EventKind,
-    translation: Point<Points>,
-    velocity: &nsh_core::input::VelocityTracker,
-) {
+fn pan_event(tree: &Mounter, control: &EngineControl, id: NodeId, kind: EventKind, drag: &Drag) {
     if !tree.get(id).is_some_and(|view| view.events.contains(kind)) {
         return;
     }
     let (value_x, value_y) = tree.animator.pan_values(id);
-    let (velocity_x, velocity_y) = velocity.velocity();
+    let (velocity_x, velocity_y) = drag.velocity.velocity();
+    // The start reports no translation: the finger moved past the slop.
+    let translation = match kind {
+        EventKind::PanStart => Point::default(),
+        _ => drag.page - drag.start,
+    };
     control.dispatch_event(
         id,
         kind,
         EventPayload::Pan {
+            origin: drag.start,
             translation,
             velocity_x,
             velocity_y,

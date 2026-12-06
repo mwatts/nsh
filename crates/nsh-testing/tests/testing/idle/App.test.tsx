@@ -16,6 +16,18 @@ test("on a manual clock, steps return once the app is idle", async () => {
   expect(Date.now() - started).toBeLessThan(STEPS * 100);
 });
 
+test("on a manual clock, an app's listeners leave it idle between steps", async () => {
+  const app = await open("./Listeners.tsx", { clock: {} });
+  const started = Date.now();
+  for (let i = 1; i <= STEPS; i++) {
+    await app.press("Add");
+    expect(app.shows(`Count: ${i}`)).toBe(true);
+    await app.clock.runFor(0);
+  }
+  // Waiting for events is not work in progress: no step waits for quiet.
+  expect(Date.now() - started).toBeLessThan(STEPS * 100);
+});
+
 test("on a manual clock, what a step makes due now comes before it returns", async () => {
   const app = await open("./App.tsx", {
     clock: {},
@@ -37,10 +49,8 @@ test("on a manual clock, a timer fires when the clock reaches it", async () => {
   expect(app.shows("Timer: fired")).toBe(true);
 });
 
-test("on the system's clock, a step waits for the app to be quiet", async () => {
+test("on the system's clock, a step returns once the app is idle", async () => {
   const app = await open("./App.tsx");
-  const started = Date.now();
   await app.press("Add");
   expect(app.shows("Count: 1")).toBe(true);
-  expect(Date.now() - started).toBeGreaterThanOrEqual(100);
 });

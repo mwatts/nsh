@@ -1,6 +1,6 @@
 ---
 title: Platform overview
-description: "Where NSH runs: iOS, Android, macOS, Windows, Linux, GPUI, the terminal and the web, each with its own backend; how to run, package and embed a Rust or TSX app on each, and what each needs."
+description: "Where NSH runs: iOS, Android, macOS, Windows, Linux, GPUI, the terminal and the web, each with its own backend; how to run, package and embed a TSX or Rust app on each, and what each needs."
 order: 10
 group: platforms
 ---
@@ -27,9 +27,10 @@ On every platform, an app is used the same two ways: packaged as an installable 
 - **[GPUI](./gpui.md)** draws apps with [GPUI](https://gpui-kit.com), the framework of the sibling project GPUI Kit, on macOS, Windows and Linux alike: it is the backend for embedding in GPUI and GPUI Kit apps, whose `AppView` they place in their own element tree. Standalone desktop apps run and are packaged with each OS's own backend (AppKit, Win32, GTK 4).
 - **[TUI](./tui.md)** draws apps on the terminal's grid of character Cells, in the terminal's own colors, keyboard first and with the mouse: `nsh run --target tui` runs an app in the current terminal, and a ratatui app embeds one with `AppView`.
 - **[Web](./web.md)** renders apps as HTML in a browser page: `nsh package --target web` publishes a static site for any web server or CDN, with a Rust app's engine and crate compiled to WebAssembly, and a page of your own embeds an app with `createPlayer` or an iframe. It also runs the live demos and the [playground](/playground) on this site.
-- **Mac Catalyst** runs the iOS backend in an iPhone-sized window (390×844) on a Mac, for development. Select it with `--target catalyst` to see how an app looks on a phone.
 
 More platforms are built by the community on the same engine, each in a repository of its own, and the `nsh` command line runs them by name: [`nsh-platform-miniprogram`](https://github.com/huacnlee/nsh-platform-miniprogram) runs apps in WeChat Mini Programs (`--target miniprogram`). [Building a platform](./platform-extensions.md) shows how one is made.
+
+**Development tool:** Mac Catalyst runs the iOS backend in an iPhone-sized window (390×844) on a Mac (`--target catalyst`), used only when needed: to check behavior specific to Catalyst, or an app that embeds NSH in a Mac Catalyst app. For the Mac app, use the default `macos`; to see an app as a phone shows it, use `--target ios`.
 
 ## Develop and package
 
@@ -50,6 +51,8 @@ nsh package App.tsx --target macos
 Each desktop OS packages apps with its own backend, built for the machine it runs on: package a Mac app on a Mac, a Windows app on Windows and a Linux app on Linux. [Packaging](./packaging.md) covers every target's output, signing and icons.
 
 ## Embed in a native app
+
+Step-by-step guides for each platform are in [Embedding in an existing app](./embedding.md).
 
 | Platform | Host view | Runs | Ships as | Host language |
 |---|---|---|---|---|
@@ -107,10 +110,28 @@ In minified builds, keep the bridge class's names (`-keep class com.example.app.
 Most of an app needs no platform checks: elements, styles, layout and modules behave the same everywhere. Where platforms differ, NSH gives the difference one place ([Platform-specific code](./platform-specific.md)):
 
 - **The environment says where the app runs**: in Rust `os()`, `idiom()` and `is_desktop()` (`nsh_core::prelude`), in TSX `platform.os`, `platform.idiom`, `platform.desktop` and `platform.select` from `nsh`. The OS is iOS, Android, macOS, Windows, Linux or the web; in a terminal, the idiom is `"terminal"` and the OS the machine's own.
-- **Platform-only props** go in `ios={{…}}`, `android={{…}}`, `macos={{…}}`, `web={{…}}` or `desktop={{…}}` in TSX (`desktop`: macOS, Windows, Linux, desktop browsers and terminals).
+- **Platform-only props** go in `ios={{…}}`, `android={{…}}`, `macos={{…}}`, `windows={{…}}`, `web={{…}}` or `desktop={{…}}` in TSX (`desktop`: macOS, Windows, Linux, desktop browsers and terminals).
 - **Input follows the platform.** Phones get touches and the software keyboard; desktops get the mouse, the trackpad and the keyboard.
 
-An app's components are drawn with NSH's primitives, so they run on desktops as well as on phones, looking the same on both. A desktop layout is built from the primitives (`view`, `text`, `scroll`, `virtual_list`, …; `View`, `Text`, `Scroll`, `List`, … in TSX) and a check for the desktop, as the gallery's desktop layout is:
+An app's components are drawn with NSH's primitives, so they run on desktops as well as on phones, looking the same on both. A desktop layout is built from the primitives (`view`, `text`, `scroll`, `list`, …; `View`, `Text`, `Scroll`, `List`, … in TSX) and a check for the desktop, as the gallery's desktop layout is:
+
+```tsx tabs
+import { View } from "nsh";
+import { platform } from "nsh";
+
+export function Shell() {
+  // macOS, Windows, Linux and desktop browsers get a sidebar; phones get tabs.
+  return <View class="flex-1">{platform.desktop ? <SidebarLayout /> : <TabLayout />}</View>;
+}
+
+function SidebarLayout() {
+  return <View class="flex-1 flex-row" />;
+}
+
+function TabLayout() {
+  return <View class="flex-1 flex-col" />;
+}
+```
 
 ```rust tabs
 use nsh_core::prelude::*;
@@ -132,25 +153,22 @@ fn tab_layout() -> AnyElement {
 }
 ```
 
-```tsx tabs
-import { View } from "nsh";
-import { platform } from "nsh";
-
-export function Shell() {
-  // macOS, Windows, Linux and desktop browsers get a sidebar; phones get tabs.
-  return <View class="flex-1">{platform.desktop ? <SidebarLayout /> : <TabLayout />}</View>;
-}
-
-function SidebarLayout() {
-  return <View class="flex-1 flex-row" />;
-}
-
-function TabLayout() {
-  return <View class="flex-1 flex-col" />;
-}
-```
-
 Each backend lists what it does its own way: [macOS](./macos.md#what-differs-on-macos), [Windows](./windows.md#what-differs-on-windows), [Linux](./linux.md#what-differs-on-linux), [GPUI](./gpui.md#differences), [TUI](./tui.md).
+
+## Calls a platform does not support
+
+A few calls have no desktop or browser counterpart yet. On those platforms the call does nothing, and the app logs one warning per kind of call, such as `linux: Share is not supported on this platform and is ignored`, so you see the gap during development instead of a silent no-op.
+
+| Call | macOS | Windows | Linux | GPUI | Web |
+|---|---|---|---|---|---|
+| Share sheet | yes | no | no | no | yes |
+| WebView `evaluate` | yes | no | no | no | no |
+| Pick a color from the screen | yes | no | no | no | yes |
+| Auth session (system sign-in sheet) | no | no | no | no | no |
+| Open the app's system settings | no | no | no | no | no |
+| Haptics, orientation lock, the edit menu | no | no | no | no | no |
+
+The table covers desktops and the web; the mobile-only calls in its last three rows are for [iOS](./ios.md) and [Android](./android.md). Check `platform.os` (TSX) or `os()` (Rust) before offering a feature the platform lacks, for example hide a Share button on Linux.
 
 ## See also
 

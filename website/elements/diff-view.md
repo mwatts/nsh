@@ -21,21 +21,10 @@ words in a stronger tint, a bar at the gutter's edge of each changed line, and s
 the app's styles over these defaults (`classes` and `styles`). Rust makes one with `nsh_base::diff_view()`, TSX with
 `<DiffView>` from `nsh/base`.
 
-```rust tabs
-use nsh_base::diff_view;
-use nsh_core::prelude::*;
-
-const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
-const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
-
-fn review() -> impl IntoElement {
-    diff_view().old_value(OLD).new_value(NEW).language("rust").flex_1()
-}
-```
-
 ```tsx tabs
 import { mount } from "nsh";
 import { DiffView } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 const OLD = `fn total(prices: &[u32]) -> u32 {
     prices.iter().sum()
@@ -50,12 +39,31 @@ function App() {
   return <DiffView oldValue={OLD} newValue={NEW} language="rust" class="flex-1" />;
 }
 
-mount(App);
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
+```rust tabs
+use nsh_base::diff_view;
+use nsh_core::prelude::*;
+
+const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
+const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
+
+fn review() -> impl IntoElement {
+    diff_view().old_value(OLD).new_value(NEW).language("rust").flex_1()
+}
 ```
 
 The view fills the box the app gives it (`flex-1`, a height) and scrolls inside: vertically through the rows, and
 sideways to the longest line, the two sides of a split view together. With `softWrap` long lines wrap at the side's
-width instead, and a split row is as tall as its taller side, so the sides stay aligned.
+width instead, and a split row is as tall as its taller side, so the sides stay aligned. Lines break where the
+[`Editor`](./editor.md)'s rows do: code and Latin text at spaces, Chinese, Japanese and Korean text where Unicode's line
+breaking rules allow, between characters but never before closing punctuation such as `，` or after opening
+punctuation such as `「`.
 
 ## Two texts or a patch
 
@@ -152,6 +160,18 @@ changed character in a sentence marks only itself. A line that changed almost en
 
 ```tsx
 <DiffView oldValue={before()} newValue={after()} language="md" layout="unified" inline="word" indicators="classic" class="flex-1" />
+```
+
+## Ignoring whitespace
+
+`ignoreWhitespace` compares lines with their whitespace removed, so a line that changed only in spaces, tabs or
+indentation is unchanged, as `git diff -w` and code review tools' "Hide whitespace" do. The lines show as they are,
+and a whitespace-only change reads as context. Line breaks are not whitespace here: a missing final line break is
+still a change. A patch's hunks are compared the same way; a hunk that changes only whitespace keeps its header and
+lines and counts no change.
+
+```tsx
+<DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
 ## Collapsed lines
@@ -307,6 +327,53 @@ and `setScrollOffset({ x, y })` scrolls the rows to `y` at once, so a dragged th
 Together they make an overview ruler beside the view, as code editors have: a mark for each change, a thumb over the
 rows in view, and a press or a drag that scrolls there. Here the ruler is as tall as the view:
 
+```tsx tabs
+import { Each, signal, View, type ViewRef } from "nsh";
+import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
+
+let diff!: DiffViewRef;
+let ruler!: ViewRef;
+let rulerTop = 0;
+const rows = signal({ y: 0, height: 0, view: 0 });
+const marks = signal<DiffHunkBounds[]>([]);
+// Points of the rows per point of the ruler.
+const scale = () => Math.max(rows().height, 1) / Math.max(rows().view, 1);
+// The thumb's middle at the pointer.
+const follow = (pageY: number) => diff.setScrollOffset({ x: 0, y: (pageY - rulerTop) * scale() - rows().view / 2 });
+
+<View class="flex-1 flex-row">
+  <DiffView
+    ref={diff}
+    oldValue={before()}
+    newValue={after()}
+    onScroll={({ offset, contentSize, size }) => rows.set({ y: offset.y, height: contentSize.height, view: size.height })}
+    onHunkBoundsChange={({ hunkBounds }) => marks.set(hunkBounds)}
+    class="flex-1"
+  />
+  <View
+    ref={ruler}
+    class="w-3 bg-muted"
+    onStartShouldSetResponder={() => true}
+    onResponderGrant={async (e) => {
+      const y = e.pageY;
+      rulerTop = (await ruler.measure())?.pagePosition.y ?? 0;
+      follow(y);
+    }}
+    onResponderMove={(e) => follow(e.pageY)}
+  >
+    <Each of={marks()}>
+      {(mark) => (
+        <View
+          class="absolute inset-x-0 bg-amber-500"
+          style={{ top: mark().bounds.origin.y / scale(), height: Math.max(mark().bounds.size.height / scale(), 2) }}
+        />
+      )}
+    </Each>
+    <View class="absolute inset-x-0 bg-foreground/20" style={{ top: rows().y / scale(), height: rows().view / scale() }} />
+  </View>
+</View>
+```
+
 ```rust tabs
 use nsh_base::{DiffHunkBounds, DiffView, DiffViewApi, DiffViewEvent, diff_view, theme};
 use nsh_core::prelude::*;
@@ -387,53 +454,6 @@ fn review(old: SharedString, new: SharedString) -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { Each, signal, View, type ViewRef } from "nsh";
-import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
-
-let diff!: DiffViewRef;
-let ruler!: ViewRef;
-let rulerTop = 0;
-const rows = signal({ y: 0, height: 0, view: 0 });
-const marks = signal<DiffHunkBounds[]>([]);
-// Points of the rows per point of the ruler.
-const scale = () => Math.max(rows().height, 1) / Math.max(rows().view, 1);
-// The thumb's middle at the pointer.
-const follow = (pageY: number) => diff.setScrollOffset({ x: 0, y: (pageY - rulerTop) * scale() - rows().view / 2 });
-
-<View class="flex-1 flex-row">
-  <DiffView
-    ref={diff}
-    oldValue={before()}
-    newValue={after()}
-    onScroll={({ offset, contentSize, size }) => rows.set({ y: offset.y, height: contentSize.height, view: size.height })}
-    onHunkBoundsChange={({ hunkBounds }) => marks.set(hunkBounds)}
-    class="flex-1"
-  />
-  <View
-    ref={ruler}
-    class="w-3 bg-muted"
-    onStartShouldSetResponder={() => true}
-    onResponderGrant={async (e) => {
-      const y = e.pageY;
-      rulerTop = (await ruler.measure())?.pagePosition.y ?? 0;
-      follow(y);
-    }}
-    onResponderMove={(e) => follow(e.pageY)}
-  >
-    <Each of={marks()}>
-      {(mark) => (
-        <View
-          class="absolute inset-x-0 bg-amber-500"
-          style={{ top: mark().bounds.origin.y / scale(), height: Math.max(mark().bounds.size.height / scale(), 2) }}
-        />
-      )}
-    </Each>
-    <View class="absolute inset-x-0 bg-foreground/20" style={{ top: rows().y / scale(), height: rows().view / scale() }} />
-  </View>
-</View>
-```
-
 A mark's `index` is the change's in `hunks()`, whose `oldLines` and `newLines` tell an added change (no old lines)
 from a deleted one (no new lines), to color its mark.
 
@@ -452,7 +472,7 @@ works as below, beside it.
 The line numbers select lines of a side: a press selects one, a Shift-press extends the selection to it, and dragging
 the mouse over the numbers selects those it goes over. `onLineSelectionChange` reports the lines as `range` (`DiffLineRange`:
 `{ side, start, end }`, lines from 0, `null` for none), and a press of a number also reports
-`onLineNumberPress({ line })` (`{ side, line }`). The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
+`onLineNumberPress({ line })` (`{ side, line, number }`: pass the 0-based `line` back to `DiffAnnotation`, `DiffLineRange`, and `setSelectedLines`; use the 1-based `number` for display or matching source/patch line numbers, including any patch offset). With `selectLineOnPress`, tapping code selects that line and emits `onLineNumberPress` too while long presses keep text selection. The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
 
 `annotations` puts the app's content under lines: each `{ id, side, line }` is drawn by `renderAnnotation` across its
 line's side (the whole view when unified), as tall as it lays out, and shows while its line does. `renderAddAnnotation`
@@ -538,6 +558,7 @@ and the rows and sides grow with it.
 | `newValue` | `.new_value(..)` | `string` | | The new text. |
 | `patch` | `.patch(..)` | `string` | | A unified diff of one file or several, shown when `oldValue` and `newValue` are not set. |
 | `language` | `.language(..)` | `string` | plain text (a patch: each file's) | A language's name, alias, extension or file name. |
+| `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | Lines that differ only in whitespace are unchanged. |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | Side by side or one column. |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | What is highlighted within changed lines. |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | How changed lines are marked beside their numbers. |
@@ -551,6 +572,8 @@ and the rows and sides grow with it.
 | `renderSeparator` | `.render_separator(..)` | `(separator: DiffSeparator) => JSX.Element` | | Draws the separators of collapsed lines. |
 | `renderHunkActions` | `.render_hunk_actions(..)` | `(hunk: DiffHunk) => JSX.Element` | | The app's actions on each change. |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | Long lines wrap at the side's width. |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Extra space around the rows in the scroll content (for example `top` to scroll under a translucent header, `bottom` for controls floating over the diff, and `left`/`right` for horizontal margins). |
+| `selectLineOnPress` | `.select_line_on_press(..)` | `boolean` | `false` | A tap on code selects that line like a tap in the gutter and emits `onLineNumberPress` (long presses keep text selection). |
 | `annotations` | `.annotations(..)` | `DiffAnnotation[]` | `[]` | The app's content under lines: `{ id, side, line }`. |
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | Draws an annotation under its line. |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | The app's control to add an annotation, beside the hovered line and the last selected one. |
@@ -564,7 +587,7 @@ and the rows and sides grow with it.
 | Event | Rust | Description |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | A change was kept or reverted: `{ change }`, the texts now (`{ oldValue, newValue }`). |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number was pressed: `{ line }`, a `{ side, line }`. |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number (or code line when `selectLineOnPress` is set) was pressed: `{ line }`, a `{ side, line, number }`. |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | The selected lines changed: `{ range }`, a `{ side, start, end }` or `null`. |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | The counts changed: `{ stats }`, a `{ added, deleted, hunks }`. It fires once when the view is made and again each time the texts are diffed to other counts, for a "+8 −8 · 5 changes" line. |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | A file of the patch was collapsed or expanded (its header, or the ref): `{ file }`, the `DiffFile` now. |

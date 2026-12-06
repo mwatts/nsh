@@ -4,7 +4,8 @@
 // (`document`), streaming repair (`options`) with a `streamingCaret`, an extension
 // of each kind shown by `renderCustom`, the other render functions
 // (`renderCodeBlock`, `renderCodeBlockAction`, `renderTableActions`,
-// `renderMath`, `renderImage`), parts styled by `classes` and `styles`
+// `renderMath`, `renderImage`), text in the colors HTML or the document
+// gives it (`textStyle`), parts styled by `classes` and `styles`
 // (the root's text styles passing to every part; a table's grid,
 // `tableGrid`, takes its frame), code blocks without
 // their scroll indicator (`codeBlockScrollbar`), tables without
@@ -12,12 +13,14 @@
 // code blocks' actions (`codeBlockActions`, the built-in copy and one of
 // the app's: `onCodeBlockAction`), `selectable`, link presses
 // (`onLinkPress`, with the modifier keys held), images' presses
-// (`onImagePress`), task boxes' presses (`onTaskPress`),
+// (`onImagePress`), task boxes' presses (`onTaskPress`), a context menu
+// with an item of the app's (`contextMenu`, `onContextMenuSelect`),
 // and the static functions
 // (`TextView.parse`, `TextView.parseHtml`, `TextView.plainText`; emphasis
 // beside CJK text read by the CJK-friendly rule, a tag that names no
 // element read as text, bare URLs ending at CJK text, escaped brackets
-// around reference numbers read as text). Each
+// around reference numbers read as text, links and images left out;
+// HTML block alignment read into a paragraph's and a heading's `align`). Each
 // document's texts are its own, so the script finds them. Its script
 // checks each.
 import { Text, View, signal } from "nsh";
@@ -26,6 +29,8 @@ import { TextView } from "nsh/base";
 const MARKDOWN = `# Markdown title
 
 Read [the guide](https://example.com/guide) now.
+
+Estimates: ~1.1M 字符，~100~200 轮，~~旧价~~。
 
 - First item
 - Second item
@@ -75,6 +80,16 @@ function App() {
   const cjk = TextView.parse("**涨幅：**5%").blocks[0];
   // A bare URL ending where CJK text starts.
   const url = TextView.parse("https://example.com。下一句").blocks[0];
+  // A span's color read into a text style.
+  const colored = TextView.parseHtml('<p><span style="color: red">x</span></p>').blocks[0];
+  // Links and images left out: their text and `alt` text.
+  // HTML block alignment: `align`, `text-align` and `<center>`.
+  const aligned = TextView.parseHtml(
+    '<p align="center">Centered</p><h2 style="text-align: right">Right</h2><center><p>Old center</p></center><p>Plain</p>',
+  ).blocks.map((b) => (b.type === "paragraph" || b.type === "heading" ? `${b.type} ${b.align ?? "none"}` : b.type));
+  const plain = TextView.parse("[a](https://a.com) ![i](i.png)", { links: false, images: false }).blocks[0];
+  // Single line breaks kept as hard breaks instead of flowing as spaces.
+  const preserved = TextView.parse("one\ntwo", { preserveLineBreaks: true }).blocks[0];
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
       <TextView
@@ -89,6 +104,12 @@ function App() {
         onCodeBlockAction={(event) => action.set(`${event.id} ${event.code.language}`)}
         renderTableActions={(table) => <Text>{`Rows: ${table.rows?.length ?? 0}, columns: ${table.head.length}`}</Text>}
       />
+      <TextView
+        testID="menu-doc"
+        markdown="Menu [link](https://example.com/menu) text."
+        contextMenu={[{ id: "openLink" }, { id: "copyLink" }, { id: "quote", label: "Quote" }]}
+        onContextMenuSelect={({ id, url }) => link.set(`${id} ${url ?? "-"}`)}
+      />
       <Text>{`Link: ${link()}`}</Text>
       <Text>{`Code action: ${action()}`}</Text>
       <Text>{`Image pressed: ${image()}`}</Text>
@@ -98,6 +119,12 @@ function App() {
       />
       <Text>{`Task: ${task()}`}</Text>
       <TextView html="<h2>From HTML</h2><p>An <b>hypertext</b> paragraph.</p>" />
+      <TextView html={'<p>Colors: <span style="color: #e54545">red text</span> and <font color="#00aa00">green text</font></p>'} />
+      <TextView
+        document={{ blocks: [{ type: "paragraph", content: [{ type: "textStyle", color: "#336699",
+          content: [{ type: "text", text: "Document color" }] }] }] }}
+        styles={{ textStyle: { fontWeight: "600" } }}
+      />
       <TextView document={{ blocks: [{ type: "paragraph", content: [{ type: "text", text: "From a document" }] }] }} />
       <TextView
         markdown="Streaming **stream-bold"
@@ -145,8 +172,18 @@ function App() {
       <Text>{`CJK emphasis: ${cjk.type === "paragraph" ? cjk.content.map((i) => i.type).join(",") : cjk.type}`}</Text>
       <Text>{`CJK URL: ${url.type === "paragraph" ? url.content.map((i) => (i.type === "link" ? i.url : i.type)).join(",") : url.type}`}</Text>
       <Text>{`Math off: ${TextView.plainText(TextView.parse("Math $x$", { math: false }))}`}</Text>
+      <Text>{`Links off: ${plain.type === "paragraph" ? plain.content.map((i) => (i.type === "text" ? i.text : i.type)).join(",") : plain.type}`}</Text>
       <Text>{`From HTML: ${TextView.plainText(TextView.parseHtml("<p>Hi <i>there</i></p>"))}`}</Text>
+      <Text>{`Text style: ${colored.type === "paragraph" ? colored.content.map((i) => (i.type === "textStyle" ? `${i.type} ${i.color}` : i.type)).join(",") : colored.type}`}</Text>
+      <Text>{`Aligned: ${aligned.join(", ")}`}</Text>
+      <TextView
+        document={{ blocks: [
+          { type: "heading", level: 2, align: "center", content: [{ type: "text", text: "Centered heading" }] },
+          { type: "paragraph", align: "right", content: [{ type: "text", text: "Right paragraph" }] },
+        ] }}
+      />
       <Text>{`Unknown tag: ${TextView.plainText(TextView.parse("<US tech> up"))}`}</Text>
+      <Text>{`Line breaks: ${preserved.type === "paragraph" ? preserved.content.map((i) => (i.type === "text" ? i.text : i.type)).join(",") : preserved.type}`}</Text>
       <TextView
         document={{ blocks: [{ type: "codeBlock", id: "annotated", code: "Annotated code", wrap: true,
           content: [{ type: "strong", content: [{ type: "text", text: "Annotated code" }] }] }] }}

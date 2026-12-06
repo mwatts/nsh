@@ -40,7 +40,7 @@ pub trait CallbackHandle: std::any::Any {
 }
 
 type ArgsFn = Box<dyn for<'a> FnOnce(&'a dyn JsHost) -> Result<Vec<JsOwned<'a>>, PropError>>;
-type ReplyFn = Box<dyn for<'a> FnOnce(Result<JsIn<'a>, Exception>)>;
+pub(crate) type ReplyFn = Box<dyn for<'a> FnOnce(Result<JsIn<'a>, Exception>)>;
 
 /// What a JS function threw ([`Callback::call_async_traced`]): its message
 /// and, for an `Error`, the stack where it was made (`    at f
@@ -90,7 +90,7 @@ pub struct JsCall {
 }
 
 impl JsCall {
-    fn new<A: CallbackArgs + 'static>(
+    pub(crate) fn new<A: CallbackArgs + 'static>(
         callback: Rc<dyn CallbackHandle>,
         args: A,
         reply: Option<ReplyFn>,
@@ -415,6 +415,21 @@ impl CallbackRet for () {
 
     fn from_js(_value: JsIn<'_>) -> Result<Self, PropError> {
         Ok(())
+    }
+}
+
+/// A listener whose promise the caller awaits (`Application.on("quit")`):
+/// `(…) => void | Promise<void>`. What the function returns is not read
+/// here; the callback's caller awaits the promise the call made.
+pub struct Settles;
+
+impl CallbackRet for Settles {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "void | Promise<void>".into()
+    }
+
+    fn from_js(_value: JsIn<'_>) -> Result<Self, PropError> {
+        Ok(Settles)
     }
 }
 

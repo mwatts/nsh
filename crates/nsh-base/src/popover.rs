@@ -1,6 +1,9 @@
 //! `Popover`: content anchored to a trigger, in an overlay.
 
-use nsh_core::{element::Style, prelude::*};
+use nsh_core::{
+    element::{ElementTarget, Style},
+    prelude::*,
+};
 
 use crate::{
     popup::{OpenChangeReason, OpenState, PopupPresence, StateLooks, lifecycle},
@@ -45,6 +48,14 @@ pub struct PopoverProps {
     /// The inline style of the popup, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// An element rendered elsewhere to place the popup against (TS: a
+    /// `ViewRef`; Rust: an [`ElementRef`]). When set, it takes precedence over
+    /// the trigger's bounds; it belongs to the same root view and stays
+    /// mounted while the popup is open (in Rust with `default_open(true)`,
+    /// render the target before the popover). Placement only: existing focus
+    /// restoration and outside-press handling for the trigger still apply.
+    #[prop(default)]
+    pub anchor: Prop<Option<ElementTarget>>,
     /// Classes the popup has in its first frame, which its `transition`
     /// classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
@@ -104,13 +115,12 @@ pub enum PopoverEvent {
 #[component]
 pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
-    // Why it last closed: a press outside put the focus where it pressed.
-    let closed_by = stored(None::<OpenChangeReason>);
+    // The reason a close keeps says where the keyboard goes: a press
+    // outside put the focus where it pressed.
     let change = move |next: bool, reason: OpenChangeReason| {
-        if !next {
-            closed_by.replace(Some(reason));
-        }
-        open.request(next, || cx.emit(PopoverEvent::OpenChange(next, reason)));
+        open.request_for(next, reason, || {
+            cx.emit(PopoverEvent::OpenChange(next, reason))
+        });
     };
     // A press outside or Escape: an attempt, which closes it when allowed
     // (none while it goes).
@@ -139,12 +149,14 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
     // The keyboard focus in the popup as it closes (Escape, a choice in
     // it, the app closing it) goes back to the trigger as it starts to go,
     // as a select's and a date picker's do; not after a press outside,
-    // which put the focus where it pressed.
+    // which put the focus where it pressed. Opened by a pointer, it goes
+    // back where it was instead (`note_focus_origin`).
     if desktop {
+        crate::popup::note_focus_origin(move || open.get(), anchor);
         presence.focus_back_on_close(
             move || open.get(),
-            move || {
-                if closed_by.get() != Some(OpenChangeReason::PressOutside) {
+            move |inside| {
+                if inside && open.take_closed_by() != Some(OpenChangeReason::PressOutside) {
                     anchor.focus_back(presence.popup());
                 }
             },
@@ -152,13 +164,15 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
     }
     lifecycle(
         move || presence.mounted(),
+        // A reason the focus's return did not read (the focus was not in
+        // the popup as it closed) goes as it opens or is gone.
         move || {
-            closed_by.replace(None);
+            open.take_closed_by();
             cx.emit(PopoverEvent::Open);
         },
         move || {
             cx.emit(PopoverEvent::Close);
-            closed_by.replace(None);
+            open.take_closed_by();
         },
     );
     // In a toolbar, the trigger is one of its items.
@@ -202,7 +216,7 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                         .into_element()
                 });
                 let popup = overlay()
-                    .anchor_content(&anchor)
+                    .anchor_or_trigger(props.anchor, &anchor)
                     .placement(props.placement)
                     .align(props.align)
                     .offset(props.offset)
@@ -213,6 +227,7 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(PopoverEvent::Position(p.placement, p.bounds, p.available))
                     })
+                    .stays_open_on_press_outside(move || !props.close_on_press_outside.get())
                     .on_press_outside(move |_: &Point<Points>| {
                         // Touch screens: the backdrop took it.
                         if desktop {

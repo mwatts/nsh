@@ -10,6 +10,37 @@ demo: el-keyboard
 
 `env(keyboard-inset-height)` 是软键盘覆盖在界面上的高度，键盘隐藏时为 0。把它用作视图的底部内边距或外边距，可以让内容保持在键盘之上：键盘显示或隐藏时，视图按键盘高度让出空间，变化在原生侧随键盘一起动画。它用于滚动视图之外的内容，例如聊天界面底部的消息栏；[滚动视图](./scroll.md)或 [List](./list.md) 中的输入框会在原生侧滚动到可见位置。与它配套的还有隐藏键盘的 `Keyboard.dismiss()`，以及用于自定义布局的键盘高度。
 
+```tsx tabs
+import { mount, Scroll, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  const draft = signal("");
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff", paddingBottom: "env(keyboard-inset-height)" }}>
+      <Scroll style={{ flex: 1 }} keyboardDismissMode="interactive">
+        <Text style={{ padding: 16, paddingTop: 48 }}>Messages…</Text>
+      </Scroll>
+      <View style={{ flexDirection: "row", gap: 8, padding: 8, borderTopWidth: 1, borderTopColor: "#e5e5e5" }}>
+        <Input
+          value={draft()}
+          onChange={({ value }) => draft.set(value)}
+          placeholder="Message"
+          style={{ flex: 1, fontSize: 16, padding: 8 }}
+        />
+      </View>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_core::prelude::*;
 
@@ -39,32 +70,6 @@ fn chat() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { mount, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
-
-function App() {
-  const draft = signal("");
-  return (
-    <View style={{ flex: 1, backgroundColor: "#ffffff", paddingBottom: "env(keyboard-inset-height)" }}>
-      <Scroll style={{ flex: 1 }} keyboardDismissMode="interactive">
-        <Text style={{ padding: 16, paddingTop: 48 }}>Messages…</Text>
-      </Scroll>
-      <View style={{ flexDirection: "row", gap: 8, padding: 8, borderTopWidth: 1, borderTopColor: "#e5e5e5" }}>
-        <Input
-          value={draft()}
-          onChange={({ value }) => draft.set(value)}
-          placeholder="Message"
-          style={{ flex: 1, fontSize: 16, padding: 8 }}
-        />
-      </View>
-    </View>
-  );
-}
-
-mount(App);
-```
-
 完整的键盘高度适用于延伸到屏幕底部的视图，界面的内容通常如此。如果它下方还有东西，例如标签栏，就用一个长度减去它：`calc(env(keyboard-inset-height) + -49px)` 让视图保持在 49 pt 的标签栏之上，`calc(env(keyboard-inset-height) + 12px)` 在键盘上方增加间距。内边距至少为 0。
 
 ## 内边距或外边距
@@ -75,6 +80,12 @@ mount(App);
 | `marginBottom: "env(keyboard-inset-height)"`（Tailwind `mb-[env(keyboard-inset-height)]`，Rust `.mb_keyboard()`） | 整个视图（包括背景）在键盘顶部结束。 |
 
 键盘高度只与同一声明中的长度相加，因此视图用 `calc()` 把它和自己的间距组合起来。在 Rust 中，`.pb_keyboard_plus(px(..))` 和 `.mb_keyboard_plus(px(..))` 加上一个长度。
+
+```tsx tabs
+<View class="flex-1 gap-3 p-4 mb-[calc(env(keyboard-inset-height)+-49px)]">
+  <Input placeholder="E-mail" keyboardType="email-address" class="rounded-lg border border-neutral-300 px-3 py-2" />
+</View>
+```
 
 ```rust tabs
 use nsh_core::prelude::*;
@@ -89,17 +100,24 @@ fn sign_in() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-<View class="flex-1 gap-3 p-4 mb-[calc(env(keyboard-inset-height)+-49px)]">
-  <Input placeholder="E-mail" keyboardType="email-address" class="rounded-lg border border-neutral-300 px-3 py-2" />
-</View>
-```
-
 这里视图下方 49 pt 的标签栏已经遮住了一部分键盘高度。要关闭让位，就在样式中去掉这个变量，例如根据一个信号加条件。
 
 ## 隐藏键盘
 
 `nsh` 的 `Keyboard.dismiss()` 让获得焦点的输入框失去焦点，从而隐藏键盘。没有输入框获得焦点时，它不做任何改变。Rust 组件调用 `dismiss_keyboard()`。
+
+```tsx tabs
+import { Text, Keyboard } from "nsh";
+import { Button } from "nsh/base";
+
+function Done() {
+  return (
+    <Button onPress={() => Keyboard.dismiss()} class="rounded-lg bg-blue-600 px-4 py-3 active:bg-blue-700">
+      <Text class="text-center font-semibold text-white">Done</Text>
+    </Button>
+  );
+}
+```
 
 ```rust tabs
 use nsh_base::button;
@@ -116,19 +134,6 @@ fn done() -> impl IntoElement {
 }
 ```
 
-```tsx tabs
-import { Text, Keyboard } from "nsh";
-import { Button } from "nsh/base";
-
-function Done() {
-  return (
-    <Button onPress={() => Keyboard.dismiss()} class="rounded-lg bg-blue-600 px-4 py-3 active:bg-blue-700">
-      <Text class="text-center font-semibold text-white">Done</Text>
-    </Button>
-  );
-}
-```
-
 > [!TIP]
 > 要在用户拖动滚动视图时隐藏键盘，请在[滚动视图](./scroll.md)或 [List](./list.md) 上设置 `keyboardDismissMode="on-drag"` 或 `"interactive"`。
 
@@ -139,26 +144,6 @@ function Done() {
 | `keyboardFrame()` | `keyboard_height()`、`keyboard_duration()` | 软键盘覆盖在 NSH 界面上的高度，单位为点（隐藏时为 0），以及其显示或隐藏动画的时长，单位为毫秒。 |
 
 两者都是响应式的：读取它们的 effect、JSX 表达式或样式闭包会在键盘显示、隐藏或改变高度时重新运行。
-
-```rust tabs
-use nsh_core::prelude::*;
-
-fn message_bar() -> impl IntoElement {
-    view()
-        .flex_row()
-        .p_2()
-        .pb(move || {
-            // The home indicator's inset only matters while the keyboard is hidden.
-            let home = if keyboard_height() > Points::ZERO {
-                Points::ZERO
-            } else {
-                safe_area().bottom
-            };
-            px(8.0) + home
-        })
-        .child(input().placeholder("Message").flex_1())
-}
-```
 
 ```tsx tabs
 import { View, keyboardFrame, safeArea } from "nsh";
@@ -181,6 +166,26 @@ function MessageBar() {
 }
 ```
 
+```rust tabs
+use nsh_core::prelude::*;
+
+fn message_bar() -> impl IntoElement {
+    view()
+        .flex_row()
+        .p_2()
+        .pb(move || {
+            // The home indicator's inset only matters while the keyboard is hidden.
+            let home = if keyboard_height() > Points::ZERO {
+                Points::ZERO
+            } else {
+                safe_area().bottom
+            };
+            px(8.0) + home
+        })
+        .child(input().placeholder("Message").flex_1())
+}
+```
+
 高度是键盘与 NSH 界面重叠的部分。当窗口本身为键盘缩小时（会调整大小的 Android activity），或 NSH 嵌入在结束于键盘上方的视图中时，高度为 0。
 
 > [!NOTE]
@@ -200,11 +205,16 @@ function MessageBar() {
 | `modifiers` | 本次转换之后仍按住的修饰键。 |
 | `repeat` | 按住键产生的自动重复。 |
 | `defaultPrevented` | 已挂载的 `captureKeys` 策略决定了本次转换：平台不执行原生默认行为，也不产生文本。它是本次转换的决定，可观察性同 DOM 的 `defaultPrevented`，并不是监听函数可以投出的否决票。 |
+| `timestamp` | 按键按下或抬起的时间，单位为毫秒，起点任意：是平台记录这次转换的时间，而不是监听函数运行的时间。`up.timestamp - down.timestamp` 就是按键按住的时长，不受事件晚到 JS 的影响，因此在繁忙的设备上也能分清轻按和长按（例如遥控器的确认键短按选择、按住打开选项）。它与平台触摸事件使用同一时钟（`TouchPoint` 的 `timestamp`）。终端、GPUI 和合成输入不记录时间：这时它是宿主收到按键的时间，此前的延迟仍包含在内。 |
 
 在 Linux 上，常用的媒体键、音量键和浏览器键使用 UI Events 定义的名称，例如 `"MediaPlayPause"`、`"AudioVolumeUp"` 和 `"BrowserBack"`。
 
 两个监听函数都不返回值。聚焦视图上的一个平台事件会沿同一原生窗口内的已启用监听祖先各传播一次，`onKeyDown` 与 `onKeyUp` 都是如此。
 输入源报告的真实释放会到达聚焦视图，即使最初的按下发生在别处（与 DOM 一致）；窗口失去焦点会清除按住状态，不会伪造释放事件。
+
+因此并非每个 `onKeyDown` 都有对应的 `onKeyUp`：在另一个窗口获得焦点时松开的按键不会发送释放事件，无论该窗口属于另一个应用、系统（在 Android 上是通知栏或系统对话框），
+还是应用自己打开的窗口，例如长按打开的菜单。当 `lifecycle()` 离开 `"active"`、视图失去焦点（`onBlur`），或应用在按键按住时打开菜单或提示框时，
+应把按住的按键视为已释放，并结束按住按键所启动的操作，例如长按计时器。
 
 `Scroll`、`List` 和 `Overlay` 等宿主元素也支持同样的类型化属性。祖先上的监听和捕获规则沿聚焦后代的逻辑祖先链生效，
 包括渲染在浮层中的后代。只有当浮层的逻辑祖先链上确实存在这类监听或规则时才会启用这种转发：没有这类祖先的普通浮层
@@ -224,6 +234,8 @@ TSX 的 `captureKeys`（`{"none"}`、`{"all"}`，或 `{["mod+k", "escape"]}` 这
 按键序列（即 `nsh/keymap` 的语法；`mod` 在 Apple 平台上是 Command，其他平台是 Control），`defaultPrevented` 报告本次转换的决定。
 规则支持响应式值；保留视图再次渲染时省略规则，会恢复 `"none"`。可用的应用快捷键保持优先级，获得焦点的原生输入框保留用于编辑的按键，
 捕获也无法越过操作系统根本不投递的快捷键。被捕获的 Tab 留在当前视图；仅被观察的 Tab 按正常规则切换焦点。
+在最上层、按 Escape 关闭的浮层（`Popover`、`Sheet`）里，如果获得焦点的视图，或它在该浮层内某个启用的祖先，规则捕获了 `escape`，
+Escape 先交给它，而不是关闭浮层：例如弹层里的编辑器先清除选区，规则不再包含该键后，Escape 再次关闭浮层。返回键和读屏的退出手势仍会关闭浮层。
 
 ```tsx
 import { signal, Text, View } from "nsh";

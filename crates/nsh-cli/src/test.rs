@@ -18,6 +18,9 @@
 //! with the TypeScript tests', so a Rust app without test files is tested
 //! too. Their tests run on this machine: with `--target` only the test
 //! files run.
+//!
+//! With `--attach` the apps the tests open are the app of a development
+//! session that runs already, in the host it shows (`test_attach.rs`).
 
 use std::{
     collections::HashMap,
@@ -60,21 +63,29 @@ pub(crate) fn test(
     path: &Path,
     entry: &Path,
     filter: Option<String>,
+    release: bool,
     trace: bool,
     fps: bool,
     junit: Option<&Path>,
+    jobs: Option<std::num::NonZeroUsize>,
     target: Option<crate::run::Target>,
     browser: Option<&Path>,
     web_host: Option<PathBuf>,
     device: Option<&str>,
     display: Option<usize>,
     foreground: bool,
+    attach: Option<Option<u16>>,
 ) -> anyhow::Result<()> {
-    let app_dir = entry.parent().unwrap_or(Path::new(".")).to_path_buf();
+    if target == Some(crate::run::Target::Android)
+        && let Some(id) = crate::package::read_config(entry)?.id
+    {
+        crate::android::derive_application_id(&id)?;
+    }
+    let app_dir = nsh_bundler::app_dir::app_dir_of(entry);
     let work_dir = app_dir.join(".nsh/test");
     // The app's crates in the directory, which `cargo test` tests.
     let crates: Vec<AppCrate> = match crate::rust_app::current() {
-        Some(app) if path.is_dir() => app
+        Some(app) if path.is_dir() && attach.is_none() => app
             .crates()
             .iter()
             .filter(|c| c.dir().starts_with(path))
@@ -84,9 +95,14 @@ pub(crate) fn test(
     };
     let files = if is_test_file(path) {
         vec![path.to_owned()]
+    } else if attach.is_some() {
+        // The running app takes the steps of standard input, given its
+        // directory too: a directory's test files would each set up apps
+        // of their own.
+        vec![steps_file(&work_dir, entry, true)?]
     } else if path.is_dir() {
         let mut files = Vec::new();
-        find_tests(path, &mut files);
+        find_tests(&test_root(path), &mut files);
         files.sort();
         if files.is_empty() && (crates.is_empty() || target.is_some()) {
             bail!(
@@ -101,7 +117,7 @@ pub(crate) fn test(
         }
         files
     } else {
-        vec![steps_file(&work_dir, path)?]
+        vec![steps_file(&work_dir, path, false)?]
     };
     // How the files are shown: an entry's steps by the entry.
     let shown = |file: &Path| {
@@ -116,8 +132,28 @@ pub(crate) fn test(
     if browser.is_some() && target.is_none() {
         bail!("--browser goes with --target web");
     }
-    if device.is_some() && target != Some(crate::run::Target::Ios) {
-        bail!("--device goes with --target ios");
+    if attach.is_some() {
+        let given = [
+            ("--target", target.is_some()),
+            ("--trace", trace),
+            ("--fps", fps),
+            ("--browser", browser.is_some()),
+            ("--web-host", web_host.is_some()),
+            ("--display", display.is_some()),
+            ("--foreground", foreground),
+        ];
+        if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
+            bail!(
+                "{flag} sets up the app a test opens, and --attach drives a running session's app as it is"
+            );
+        }
+    } else if device.is_some()
+        && !matches!(
+            target,
+            Some(crate::run::Target::Ios | crate::run::Target::Android)
+        )
+    {
+        bail!("--device goes with --target ios or android, or --attach");
     }
     if display.is_some() && !target.is_some_and(crate::test_host::opens_on_a_display) {
         bail!("{}", crate::test_host::DISPLAY_TARGETS);
@@ -129,6 +165,11 @@ pub(crate) fn test(
         bail!(
             "--web-host goes with headless runs: --target web takes nsh.json's web.host, the other targets have no page host"
         );
+    }
+    if release {
+        // The app's crates and NSH's in the headless runner and development
+        // hosts, optimized as in a package.
+        crate::rust_app::set_release_hosts();
     }
     // The page's host of headless runs: `--web-host`, else nsh.json's.
     // Absolute: an app's headless runner opens it too.
@@ -149,20 +190,32 @@ pub(crate) fn test(
             ui::note("the crates' Rust tests (`cargo test`) run without --target");
         } else {
             for krate in &crates {
-                cargo_test(krate, filter.as_deref(), &mut tally);
+                cargo_test(krate, filter.as_deref(), release, &mut tally);
             }
         }
     }
-    let host = target
-        .filter(|_| !files.is_empty())
-        .map(|target| {
-            crate::test_host::starter(target, browser, &work_dir, fps, device, display, foreground)
-        })
-        .transpose()?;
-    // What `open` checks its options against on that host.
-    let host_target = target
-        .filter(|_| host.is_some())
-        .map(crate::test_host::host_target);
+    let attached = match attach {
+        Some(port) if !files.is_empty() => Some(crate::test_attach::starter(port, device, entry)?),
+        _ => None,
+    };
+    let (host, host_target) = match attached {
+        Some((host, host_target)) => (Some(host), Some(host_target)),
+        None => {
+            let host = target
+                .filter(|_| !files.is_empty())
+                .map(|target| {
+                    crate::test_host::starter(
+                        target, browser, &work_dir, fps, device, display, foreground, release,
+                    )
+                })
+                .transpose()?;
+            // What `open` checks its options against on that host.
+            let host_target = target
+                .filter(|_| host.is_some())
+                .map(crate::test_host::host_target);
+            (host, host_target)
+        }
+    };
     // On a real platform the apps run in hosts built with the app's crates:
     // the test files run here, whatever the app is.
     match crate::rust_app::current().filter(|_| host.is_none()) {
@@ -178,12 +231,19 @@ pub(crate) fn test(
                 verbose: ui::verbose(),
                 page_host,
             };
-            in_runner(&app, &request, &shown, &mut tally)?;
+            // A trace takes one file at a time.
+            let jobs = if trace {
+                1
+            } else {
+                jobs.or_else(|| std::thread::available_parallelism().ok())
+                    .map_or(1, std::num::NonZeroUsize::get)
+            };
+            in_runners(&app, &request, jobs, release, &shown, &mut tally)?;
         }
         None => {
             let run = TestRun {
                 ui_sets: crate::own_sets().to_vec(),
-                compile: compiler(),
+                compile: compiler(release),
                 work_dir: work_dir.clone(),
                 filter,
                 trace: trace.then(|| Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))),
@@ -191,15 +251,14 @@ pub(crate) fn test(
                 target: host_target,
                 page_host,
             };
-            for file in &files {
-                let shown = shown(file);
-                let ran = nsh_testing::run_file(&run, file, &mut |result| {
-                    tally.show(&shown, result);
-                });
-                if let Err(e) = ran {
-                    tally.failed(&shown, &e);
-                }
-            }
+            // A host, or a trace, takes one file at a time.
+            let jobs = if run.host.is_some() || trace {
+                1
+            } else {
+                jobs.or_else(|| std::thread::available_parallelism().ok())
+                    .map_or(1, std::num::NonZeroUsize::get)
+            };
+            run_files(&run, &files, jobs, &shown, &mut tally);
         }
     }
     crate::test_web::close();
@@ -225,6 +284,62 @@ pub(crate) fn test(
     }
     ui::done(summary);
     Ok(())
+}
+
+/// Runs the test files `files` as `run` says, `jobs` at a time, showing
+/// each one's results as it ends: in order, a file's once those before it
+/// were shown.
+fn run_files(
+    run: &nsh_testing::TestRun,
+    files: &[PathBuf],
+    jobs: usize,
+    shown: &dyn Fn(&Path) -> String,
+    tally: &mut Tally,
+) {
+    if jobs <= 1 || files.len() <= 1 {
+        for file in files {
+            let shown = shown(file);
+            let ran = nsh_testing::run_file(run, file, &mut |result| {
+                tally.show(&shown, result);
+            });
+            if let Err(e) = ran {
+                tally.failed(&shown, &e);
+            }
+        }
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(files.len()) {
+            let done = done.clone();
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(file) = files.get(n) else { break };
+                    let ran = nsh_testing::run_file(run, file, &mut |_| {});
+                    if done.send((n, ran)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(done);
+        let mut waiting = HashMap::new();
+        let mut shown_up_to = 0;
+        for (n, ran) in ended {
+            waiting.insert(n, ran);
+            while let Some(ran) = waiting.remove(&shown_up_to) {
+                let shown = shown(&files[shown_up_to]);
+                match ran {
+                    Ok(results) => results.iter().for_each(|r| tally.show(&shown, r)),
+                    Err(e) => tally.failed(&shown, &e),
+                }
+                shown_up_to += 1;
+            }
+        }
+    });
 }
 
 /// How the tests ended so far, by file.
@@ -383,16 +498,107 @@ fn xml(text: &str) -> String {
     out
 }
 
+/// What a runner said of a test file, kept until the file's turn to be
+/// shown.
+enum Said {
+    Log {
+        level: log::Level,
+        target: String,
+        message: String,
+    },
+    Plain(String),
+    Result(PathBuf, TestResult),
+    Failed(PathBuf, String),
+}
+
+impl Said {
+    fn show(self, shown: &dyn Fn(&Path) -> String, tally: &mut Tally) {
+        match self {
+            Said::Log {
+                level,
+                target,
+                message,
+            } => logger::forward(level, &target, &message),
+            Said::Plain(line) => ui::plain(line),
+            Said::Result(file, result) => tally.show(&shown(&file), &result),
+            Said::Failed(file, message) => tally.failed(&shown(&file), &message),
+        }
+    }
+}
+
 /// Runs `request` in the headless runner of the app with Rust crates
-/// `app`: builds the entries it asks for, shows its results and its log.
-fn in_runner(
+/// `app`, `jobs` files at a time: a runner process a file, as the files of
+/// an app without crates take an engine each. Their results show file by
+/// file, in order, a file's once those before it were shown.
+fn in_runners(
     app: &RustApp,
     request: &TestRequest,
+    jobs: usize,
+    release: bool,
     shown: &dyn Fn(&Path) -> String,
     tally: &mut Tally,
 ) -> anyhow::Result<()> {
     let runner = app.test_runner()?;
-    let mut child = Command::new(&runner)
+    // The entries the runners ask for are numbered across the run: they
+    // share its work directory.
+    let builds = std::sync::atomic::AtomicUsize::new(0);
+    if jobs <= 1 || request.files.len() <= 1 {
+        return in_runner(&runner, request, &builds, release, &mut |said| {
+            said.show(shown, tally);
+        });
+    }
+    let files = &request.files;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (done, ended) = std::sync::mpsc::channel();
+    let mut failure = None;
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(files.len()) {
+            let done = done.clone();
+            let (next, builds, runner) = (&next, &builds, &runner);
+            scope.spawn(move || {
+                loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(file) = files.get(n) else { break };
+                    let one = TestRequest {
+                        files: vec![file.clone()],
+                        ..request.clone()
+                    };
+                    let mut said = Vec::new();
+                    let ran = in_runner(runner, &one, builds, release, &mut |s| said.push(s));
+                    if done.send((n, said, ran)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(done);
+        let mut waiting = HashMap::new();
+        let mut shown_up_to = 0;
+        for (n, said, ran) in ended {
+            waiting.insert(n, (said, ran));
+            while let Some((said, ran)) = waiting.remove(&shown_up_to) {
+                said.into_iter().for_each(|s| s.show(shown, tally));
+                if let Err(e) = ran {
+                    failure.get_or_insert(e);
+                }
+                shown_up_to += 1;
+            }
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}
+
+/// Runs `request` in the runner process `runner`: builds the entries it
+/// asks for, numbered by `builds`, and hands `said` its results and its
+/// log.
+fn in_runner(
+    runner: &Path,
+    request: &TestRequest,
+    builds: &std::sync::atomic::AtomicUsize,
+    release: bool,
+    said: &mut dyn FnMut(Said),
+) -> anyhow::Result<()> {
+    let mut child = Command::new(runner)
         .arg(serde_json::to_string(request)?)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -400,7 +606,6 @@ fn in_runner(
         .with_context(|| format!("run {}", runner.display()))?;
     let mut input = child.stdin.take().context("the runner's standard input")?;
     let stderr = child.stderr.take().context("the runner's standard error")?;
-    let mut builds = 0;
     for line in BufReader::new(stderr).lines() {
         let line = line?;
         match RunnerMessage::parse(&line) {
@@ -408,28 +613,27 @@ fn in_runner(
                 level,
                 target,
                 message,
-            }) => {
-                let level = level.parse().unwrap_or(log::Level::Info);
-                logger::forward(level, &target, &message);
-            }
+            }) => said(Said::Log {
+                level: level.parse().unwrap_or(log::Level::Info),
+                target,
+                message,
+            }),
             Some(RunnerMessage::Build { entry, kind }) => {
-                builds += 1;
-                let reply = build_for_runner(&entry, kind, &request.work_dir, builds);
+                let n = builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let reply = build_for_runner(&entry, kind, &request.work_dir, n, release);
                 writeln!(input, "{}", serde_json::to_string(&reply)?)
                     .context("answer the runner")?;
             }
-            Some(RunnerMessage::Result { file, result }) => tally.show(&shown(&file), &result),
-            Some(RunnerMessage::Failed { file, message }) => {
-                tally.failed(&shown(&file), &message);
-            }
-            None => ui::plain(line),
+            Some(RunnerMessage::Result { file, result }) => said(Said::Result(file, result)),
+            Some(RunnerMessage::Failed { file, message }) => said(Said::Failed(file, message)),
+            None => said(Said::Plain(line)),
         }
     }
     let status = child.wait()?;
     if !status.success() {
         bail!(
             "the headless runner {} exited with {status}",
-            ui::path(&runner)
+            ui::path(runner)
         );
     }
     Ok(())
@@ -437,16 +641,17 @@ fn in_runner(
 
 /// Builds `entry` for the app's runner, the `n`th build of the run: its
 /// files in `work_dir`, or the app's root.
-fn build_for_runner(entry: &Path, kind: Entry, work_dir: &Path, n: usize) -> Reply {
+fn build_for_runner(entry: &Path, kind: Entry, work_dir: &Path, n: usize, release: bool) -> Reply {
     let built = (|| -> anyhow::Result<Reply> {
-        let (bytecode, map, capabilities, url_schemes, main_window, asset_root) = match kind {
+        let (bytecode, map, capabilities, links, main_window, application, asset_root) = match kind
+        {
             Entry::TestFile => test_file_bytecode(entry)?,
             Entry::App => {
                 let entry = crate::entry::resolve(entry)?;
                 if crate::rust_app::is_root(&entry) {
                     return Ok(Reply::Root);
                 }
-                bytecode_of(&entry, &crate::ui_sets(), true)?
+                bytecode_of(&entry, &crate::ui_sets(), true, release)?
             }
         };
         let dir = work_dir.join("build");
@@ -465,8 +670,9 @@ fn build_for_runner(entry: &Path, kind: Entry, work_dir: &Path, n: usize) -> Rep
             bytecode: file,
             source_map,
             capabilities,
-            url_schemes,
+            links,
             main_window,
+            application,
             asset_root: Some(asset_root),
         })
     })();
@@ -476,7 +682,8 @@ fn build_for_runner(entry: &Path, kind: Entry, work_dir: &Path, n: usize) -> Rep
 }
 
 /// The entry made for a test file, bundled against the app's sets and
-/// `nsh/test`, and compiled.
+/// `nsh/test`, and compiled. Test files always keep debug info so failure
+/// stacks report exact source locations.
 fn test_file_bytecode(entry: &Path) -> anyhow::Result<Compiled> {
     let mut sets = crate::ui_sets().to_vec();
     sets.extend(
@@ -485,32 +692,38 @@ fn test_file_bytecode(entry: &Path) -> anyhow::Result<Compiled> {
             .flat_map(nsh_core::element::Registry::sets)
             .map(SetDescription::from),
     );
-    bytecode_of(entry, &sets, false)
+    bytecode_of(entry, &sets, false, false)
 }
 
 /// A compiled entry: its bytecode, its source map, the capabilities
-/// (JSON), URL schemes and main window's launch options (JSON) its
+/// (JSON), links and main window's launch options (JSON) its
 /// `nsh.json` declares, which the app runs under, as on a device, and the
 /// directory its assets are named from (`nsh_bundler::Bundle::asset_root`).
 type Compiled = (
     Vec<u8>,
     Option<String>,
     Option<String>,
-    Vec<String>,
+    nsh_core::url_scheme::AppLinks,
+    Option<String>,
     Option<String>,
     PathBuf,
 );
 
 /// `entry` bundled against `sets` and compiled to bytecode, with its
-/// source map, declared capabilities, URL schemes and main window's launch
-/// options; `announce`: saying so.
-fn bytecode_of(entry: &Path, sets: &[SetDescription], announce: bool) -> anyhow::Result<Compiled> {
+/// source map, declared capabilities, links and main window's launch
+/// options; `announce`: saying so; `release`: minify and strip debug info.
+fn bytecode_of(
+    entry: &Path,
+    sets: &[SetDescription],
+    announce: bool,
+    release: bool,
+) -> anyhow::Result<Compiled> {
     let bundle = nsh_bundler::bundle(&BundleOptions {
         entry: entry.to_path_buf(),
-        minify: false,
+        minify: release,
         split: false,
         ui_sets: sets.to_vec(),
-        development: true,
+        development: !release,
         ..Default::default()
     })
     .map_err(|e| BuildError::from(e).into_error(entry))?;
@@ -525,14 +738,15 @@ fn bytecode_of(entry: &Path, sets: &[SetDescription], announce: bool) -> anyhow:
             ))
         ));
     }
-    let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, sets)?;
+    let bytecode = nsh_js::compile_bytecode_with(&bundle.code, release, sets)?;
     let capabilities = bundle.capabilities.map(|c| c.to_json().to_string());
     Ok((
         bytecode,
         bundle.source_map,
         capabilities,
-        bundle.url_schemes,
+        bundle.links,
         bundle.main_window,
+        bundle.application,
         bundle.asset_root,
     ))
 }
@@ -598,18 +812,19 @@ fn screen_limit() -> Option<usize> {
     (!ui::verbose()).then_some(SCREEN_TEXT_LIMIT)
 }
 
-/// Tests the app's crate `krate` with `cargo test --no-fail-fast` (only the
-/// tests whose name contains `filter`, if given) in its directory, and
-/// shows and counts each test it ran, under the file of its test target.
+/// Tests the app's crate `krate` with `cargo test --no-fail-fast` (with
+/// `--release` when `release` is set, and only the tests whose name contains
+/// `filter`, if given) in its directory, and shows and counts each test it
+/// ran, under the file of its test target.
 /// A run that fails with no test failing (the tests do not build, a test
 /// binary crashed) counts as a failure of the crate, with cargo's output.
-fn cargo_test(krate: &AppCrate, filter: Option<&str>, tally: &mut Tally) {
-    let step = ui::Step::start(format!("testing {}", krate.package()));
-    let mut cmd = krate.cargo("test");
-    cmd.arg("--no-fail-fast").env("CARGO_TERM_COLOR", "never");
-    if let Some(filter) = filter {
-        cmd.arg(filter);
-    }
+fn cargo_test(krate: &AppCrate, filter: Option<&str>, release: bool, tally: &mut Tally) {
+    let step = ui::Step::start(format!(
+        "testing {}{}",
+        krate.package(),
+        if release { " (release build)" } else { "" }
+    ));
+    let mut cmd = cargo_test_command(krate, filter, release);
     let ran = ui::capture_all(&mut cmd, |line| {
         let line = line.trim_start();
         if let Some(rest) = line.strip_prefix("Compiling ") {
@@ -644,6 +859,20 @@ fn cargo_test(krate: &AppCrate, filter: Option<&str>, tally: &mut Tally) {
             &format!("cargo test failed ({status})\n{}", output.trim_end()),
         );
     }
+}
+
+/// The `cargo test` command for `krate`, with `--release` and `filter` when
+/// given.
+fn cargo_test_command(krate: &AppCrate, filter: Option<&str>, release: bool) -> Command {
+    let mut cmd = krate.cargo("test");
+    cmd.arg("--no-fail-fast").env("CARGO_TERM_COLOR", "never");
+    if release {
+        cmd.arg("--release");
+    }
+    if let Some(filter) = filter {
+        cmd.arg(filter);
+    }
+    cmd
 }
 
 /// The tests `cargo test`'s `output` reports, by test target in order:
@@ -746,6 +975,19 @@ pub(crate) fn app_entry(path: &Path) -> anyhow::Result<PathBuf> {
     )
 }
 
+/// Where the test files of the directory `path` are: the directory of the
+/// entry its `nsh.json` names (`"entry": "app/App.tsx"`: `app/`), the rest
+/// of such a project being other code (a server's, with tests of its own);
+/// else `path` itself.
+fn test_root(path: &Path) -> PathBuf {
+    match nsh_bundler::app_dir::config_entry(path) {
+        Ok(Some(entry)) => entry
+            .parent()
+            .map_or_else(|| path.to_owned(), Path::to_path_buf),
+        _ => path.to_owned(),
+    }
+}
+
 fn is_test_file(path: &Path) -> bool {
     path.is_file()
         && path
@@ -755,29 +997,36 @@ fn is_test_file(path: &Path) -> bool {
 }
 
 /// Adds the test files under `dir` to `out`, outside hidden directories
-/// (`.nsh`), `node_modules` and `target`.
+/// (`.nsh`), `node_modules`, `target` and what Git ignores (`.gitignore`
+/// files, `.git/info/exclude`, the global excludes file). `dir` itself is
+/// searched even when Git ignores it: the command line named it.
 fn find_tests(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if path.is_dir() {
-            if !name.starts_with('.') && name != "node_modules" && name != "target" {
-                find_tests(&path, out);
-            }
-        } else if is_test_file(&path) {
-            out.push(path);
+    let walk = ignore::WalkBuilder::new(dir)
+        .standard_filters(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(true)
+        .parents(true)
+        .follow_links(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|t| t.is_dir())
+                || (!name.starts_with('.') && name != "node_modules" && name != "target")
+        })
+        .build();
+    for entry in walk.flatten() {
+        if is_test_file(entry.path()) {
+            out.push(entry.into_path());
         }
     }
 }
 
 /// A test file that opens the app at `entry` on the network, lets it run
 /// for a while, then takes the steps standard input gives (none from a
-/// terminal), with `app` the app.
-fn steps_file(work_dir: &Path, entry: &Path) -> anyhow::Result<PathBuf> {
+/// terminal), with `app` the app; `attached` (`--attach`), the running
+/// app as it is, at once.
+fn steps_file(work_dir: &Path, entry: &Path, attached: bool) -> anyhow::Result<PathBuf> {
     let mut steps = String::new();
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
@@ -790,12 +1039,18 @@ fn steps_file(work_dir: &Path, entry: &Path) -> anyhow::Result<PathBuf> {
         .file_name()
         .map_or("app".into(), |n| n.to_string_lossy().into_owned());
     let entry_js = serde_json::to_string(&entry.to_string_lossy().replace('\\', "/"))?;
+    let open = if attached {
+        format!("const app = await open({entry_js});\n")
+    } else {
+        format!(
+            "const app = await open({entry_js}, {{ network: \"live\" }});\nawait app.wait({IDLE_MS});\n"
+        )
+    };
     let code = format!(
         "// Made by `nsh test {name}`: the steps of standard input.\n\
          import {{ expect, open, test }} from \"nsh/test\";\n\n\
          test(\"steps\", async () => {{\n\
-         const app = await open({entry_js}, {{ network: \"live\" }});\n\
-         await app.wait({IDLE_MS});\n\
+         {open}\
          {steps}\n\
          }});\n"
     );
@@ -808,10 +1063,11 @@ fn steps_file(work_dir: &Path, entry: &Path) -> anyhow::Result<PathBuf> {
 /// Builds the apps tests open against the UI sets this command line
 /// serves (each entry once), and the entries made for test files against
 /// them and `nsh/test`, in this process.
-fn compiler() -> nsh_testing::Compile {
+fn compiler(release: bool) -> nsh_testing::Compile {
     let built: Mutex<HashMap<PathBuf, Compiled>> = Mutex::new(HashMap::new());
     Arc::new(move |entry: &Path, kind: Entry| {
-        let (bytecode, map, capabilities, url_schemes, main_window, asset_root) = match kind {
+        let (bytecode, map, capabilities, links, main_window, application, asset_root) = match kind
+        {
             Entry::App => {
                 let entry =
                     crate::entry::resolve(entry).map_err(|e| crate::ui::with_details(&e))?;
@@ -823,7 +1079,7 @@ fn compiler() -> nsh_testing::Compile {
                 match cached {
                     Some(built) => built,
                     None => {
-                        let out = bytecode_of(&entry, &crate::ui_sets(), true)
+                        let out = bytecode_of(&entry, &crate::ui_sets(), true, release)
                             .map_err(|e| crate::ui::with_details(&e))?;
                         built
                             .lock()
@@ -840,10 +1096,11 @@ fn compiler() -> nsh_testing::Compile {
         // SAFETY: compiled just now by this runtime.
         let bundle = unsafe { Bundle::bytecode(bytecode) }
             .with_capabilities_json(capabilities.as_deref())?
-            // The schemes it claims and its main window's launch options,
-            // as a packaged app's runner reads them.
-            .with_url_schemes(url_schemes)
-            .with_main_window(main_window.as_deref());
+            // The links it claims and its main window's launch options, as
+            // a packaged app's runner reads them.
+            .with_links(links)
+            .with_main_window(main_window.as_deref())
+            .with_application(application.as_deref());
         Ok(Built::Js {
             bundle: Box::new(bundle),
             source_map: map,
@@ -949,6 +1206,8 @@ test src/lib.rs - App (line 3) ... ok
             None,
             false,
             false,
+            false,
+            None,
             None,
             None,
             None,
@@ -956,12 +1215,13 @@ test src/lib.rs - App (line 3) ... ok
             Some("iPhone 16"),
             None,
             false,
+            None,
         )
         .err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             err.map(|e| e.to_string()).as_deref(),
-            Some("--device goes with --target ios")
+            Some("--device goes with --target ios or android, or --attach")
         );
     }
 
@@ -1005,17 +1265,72 @@ test src/lib.rs - App (line 3) ... ok
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Tests in what Git ignores (a local checkout of another project, say)
+    /// are not the app's, unless the command line names their directory.
+    #[test]
+    fn test_files_are_not_looked_for_where_git_ignores() {
+        let dir = std::env::temp_dir().join(format!("nsh-test-ignored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, text) in [
+            (".git/info/exclude", "scratch/\n"),
+            (".gitignore", "ref/\n*.local.test.ts\n"),
+            ("src/.gitignore", "fixtures/\n"),
+            ("App.test.tsx", ""),
+            ("src/Cart.test.ts", ""),
+            ("src/Cart.local.test.ts", ""),
+            ("src/fixtures/Fixture.test.ts", ""),
+            ("ref/other/Other.test.tsx", ""),
+            ("ref/other/Other.local.test.ts", ""),
+            ("scratch/Scratch.test.ts", ""),
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        let dir = dunce::canonicalize(&dir).unwrap();
+        let found = |root: &Path| {
+            let mut found = Vec::new();
+            find_tests(root, &mut found);
+            found.sort();
+            found
+        };
+        assert_eq!(
+            found(&dir),
+            [dir.join("App.test.tsx"), dir.join("src/Cart.test.ts")]
+        );
+        // A directory named on the command line is searched, by the rules
+        // of the files in it.
+        assert_eq!(
+            found(&dir.join("ref")),
+            [dir.join("ref/other/Other.test.tsx")]
+        );
+        assert_eq!(
+            found(&dir.join("src/fixtures")),
+            [dir.join("src/fixtures/Fixture.test.ts")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn apps_open_with_the_url_schemes_their_nsh_json_claims() {
         let dir = std::env::temp_dir().join(format!("nsh-test-schemes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("nsh.json"), r#"{ "schemes": ["MyApp"] }"#).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "schemes": ["MyApp"], "links": [{ "host": "Example.com", "paths": ["/orders/*"] }] }"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
-        let built = compiler()(&dir.join("App.tsx"), Entry::App);
+        let built = compiler(false)(&dir.join("App.tsx"), Entry::App);
         std::fs::remove_dir_all(&dir).unwrap();
         match built {
-            Ok(Built::Js { bundle, .. }) => assert_eq!(bundle.url_schemes, ["myapp"]),
+            Ok(Built::Js { bundle, .. }) => {
+                assert_eq!(bundle.links.schemes(), ["myapp"]);
+                assert_eq!(bundle.links.web().len(), 1);
+                assert_eq!(bundle.links.check("https://example.com/orders/7"), Ok(()));
+                assert!(bundle.links.check("https://example.com/").is_err());
+            }
             Ok(_) => panic!("a TSX entry builds to JS"),
             Err(e) => panic!("{e}"),
         }
@@ -1098,5 +1413,46 @@ test src/lib.rs - App (line 3) ... ok
         let report = tally.junit(std::time::Duration::from_secs(1));
         assert!(report.len() < 10_000, "{} characters", report.len());
         assert!(report.contains("more characters"), "{report}");
+    }
+
+    #[test]
+    fn cargo_test_command_passes_release_flag_when_requested() {
+        let krate = AppCrate::new("app-native".into(), PathBuf::from("/app/native"));
+        let args = |filter: Option<&str>, release: bool| -> Vec<String> {
+            cargo_test_command(&krate, filter, release)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(!args(None, false).iter().any(|a| a == "--release"));
+        assert!(args(None, true).iter().any(|a| a == "--release"));
+        let filtered = args(Some("adds"), true);
+        let release_at = filtered.iter().position(|a| a == "--release").unwrap();
+        let filter_at = filtered.iter().position(|a| a == "adds").unwrap();
+        assert!(release_at < filter_at, "{filtered:?}");
+    }
+
+    #[test]
+    fn release_mode_builds_app_bundle_without_development_debug_info() {
+        let dir = std::env::temp_dir().join(format!("nsh-test-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { appInfo, mount, Text } from \"nsh\";\n\
+             mount(() => <Text>{appInfo().development ? \"dev\" : \"prod\"}</Text>);\n",
+        )
+        .unwrap();
+        let entry = dir.join("App.tsx");
+        let debug = bytecode_of(&entry, &crate::ui_sets(), false, false).unwrap();
+        let release = bytecode_of(&entry, &crate::ui_sets(), false, true).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            release.0.len() < debug.0.len(),
+            "release bytecode ({} B) should be smaller than debug ({} B)",
+            release.0.len(),
+            debug.0.len()
+        );
     }
 }

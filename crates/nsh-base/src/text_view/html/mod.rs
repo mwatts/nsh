@@ -241,6 +241,22 @@ pub(crate) fn blocks(parser: &Parser, source: &str) -> Vec<Block> {
     Reader::new(parser).blocks_of(&body, 0, None)
 }
 
+/// How the element opened by tag `open` (`<div align="center">`) aligns
+/// the blocks inside it.
+pub(crate) fn opening_align(parser: &Parser, open: &str) -> ColumnAlign {
+    let (_dom, body) = body(parser, open);
+    let Some(element) = children(&body)
+        .into_iter()
+        .find(|c| element_name(c).is_some())
+    else {
+        return ColumnAlign::None;
+    };
+    match element_name(&element) {
+        Some("center") => ColumnAlign::Center,
+        _ => element_align(&element),
+    }
+}
+
 /// HTML fragment `source` read as inline content (inline HTML in Markdown:
 /// `<b>x</b>`, `<sup>2</sup>`, `<br>`). It is part of a longer text, so a
 /// space at either end stays (one, collapsed), and pattern extensions are
@@ -380,7 +396,7 @@ impl<'p> Reader<'p> {
     fn flush(&mut self, flow: &mut Flow) {
         let content = self.finish(mem::take(&mut flow.run));
         if !content.is_empty() {
-            flow.blocks.push(Block::Paragraph { content });
+            flow.blocks.push(Block::paragraph(content));
         }
     }
 
@@ -429,6 +445,7 @@ impl<'p> Reader<'p> {
                         level,
                         content,
                         anchor: Some(anchor),
+                        align: element_align(node),
                     },
                 );
             }
@@ -474,6 +491,7 @@ impl<'p> Reader<'p> {
                         flow,
                         Block::Paragraph {
                             content: vec![Inline::Strong { content }],
+                            align: ColumnAlign::None,
                         },
                     );
                 }
@@ -500,14 +518,21 @@ impl<'p> Reader<'p> {
                 );
             }
             _ if BLOCKS.contains(&name) || (depth < MAX_DEPTH && contains_block(node, depth)) => {
-                // A container: its children are blocks among the others.
+                // A container: its children are blocks among the others,
+                // aligned as it says (`<p align="center">`, `<center>`).
                 self.flush(flow);
+                let start = flow.blocks.len();
                 if depth < MAX_DEPTH {
                     for child in children(node) {
                         self.block_node(&child, flow, depth + 1);
                     }
                 }
                 self.flush(flow);
+                let align = match name {
+                    "center" => ColumnAlign::Center,
+                    _ => element_align(node),
+                };
+                Block::align_all(&mut flow.blocks[start..], align);
             }
             _ => self.inline_node(node, &mut flow.run, depth),
         }
@@ -564,7 +589,7 @@ impl<'p> Reader<'p> {
                 Some("caption") => {
                     let content = self.inline_content(&child, depth);
                     if !content.is_empty() {
-                        self.push_block(flow, Block::Paragraph { content });
+                        self.push_block(flow, Block::paragraph(content));
                     }
                 }
                 Some("thead") if !has_head => {
@@ -589,12 +614,34 @@ impl<'p> Reader<'p> {
                 _ => {}
             }
         }
+        // Only header cells make a header: a `<thead>`'s first row, else a
+        // first row of `<th>` alone. A table of `<td>` (as most emails
+        // lay out theirs) has none.
+        let head_row = has_head
+            || rows.first().is_some_and(|row| {
+                let header: Vec<bool> = children(row)
+                    .iter()
+                    .filter_map(|c| match element_name(c) {
+                        Some("th") => Some(true),
+                        Some("td") => Some(false),
+                        _ => None,
+                    })
+                    .collect();
+                !header.is_empty() && header.iter().all(|&th| th)
+            });
         rows.extend(foot);
         let mut rows = rows.into_iter().map(|row| self.row(&row, depth + 1));
-        let Some((head, head_align)) = rows.next() else {
-            return;
+        let (head, head_align) = match head_row {
+            true => match rows.next() {
+                Some(head) => head,
+                None => return,
+            },
+            false => (Vec::new(), Vec::new()),
         };
         let rows: Vec<_> = rows.collect();
+        if head.is_empty() && rows.is_empty() {
+            return;
+        }
         // Columns by the cells' spans, not their count.
         let width = |row: &[TableCell]| row.iter().map(TableCell::span).sum::<usize>();
         let columns = rows
@@ -624,7 +671,8 @@ impl<'p> Reader<'p> {
         };
         let table = Table {
             align,
-            head: pad(head),
+            // No header stays none, not a row of empty cells.
+            head: if head.is_empty() { head } else { pad(head) },
             rows: rows.into_iter().map(|(row, _)| pad(row)).collect(),
         };
         self.push_block(flow, Block::Table(table));
@@ -642,7 +690,7 @@ impl<'p> Reader<'p> {
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
-            let a = cell_align(&cell);
+            let a = element_align(&cell);
             let mut c = TableCell::new(self.inline_content(&cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
             cells.push(c);
@@ -714,6 +762,17 @@ impl<'p> Reader<'p> {
             "mark" => Inline::Highlight {
                 content: self.inline_vec(node, depth),
                 color: mark_color(node),
+            },
+            "span" | "font" => match text_color(node) {
+                Some(color) => Inline::TextStyle {
+                    content: self.inline_vec(node, depth),
+                    color: Some(color),
+                },
+                // Without a color it is only its content.
+                None => {
+                    self.inline_children(node, out, depth);
+                    return;
+                }
             },
             "sup" => Inline::Superscript {
                 content: self.inline_vec(node, depth),
@@ -820,7 +879,8 @@ impl<'p> Reader<'p> {
             .take_while(|i| matches!(i, Inline::Break))
             .count();
         inlines.drain(..leading);
-        apply_patterns(&self.parser.extensions, inlines)
+        let inlines = apply_patterns(&self.parser.extensions, inlines);
+        super::common::without_links_and_images(&self.parser.options, inlines)
     }
 
     // --- Extensions -------------------------------------------------------
@@ -904,6 +964,9 @@ fn collapse(inlines: Vec<Inline>, ws: &mut Whitespace) -> Vec<Inline> {
             }),
             Inline::Highlight { content, color } => wrap(&mut out, content, ws, |content| {
                 Inline::Highlight { content, color }
+            }),
+            Inline::TextStyle { content, color } => wrap(&mut out, content, ws, |content| {
+                Inline::TextStyle { content, color }
             }),
             Inline::Superscript { content } => wrap(&mut out, content, ws, |content| {
                 Inline::Superscript { content }
@@ -1216,8 +1279,28 @@ fn mark_color(node: &Handle) -> Option<String> {
         .or_else(|| style(node, "background-color").as_deref().and_then(css))
 }
 
-/// The alignment a cell asks for (`align`, or `text-align` in its style).
-fn cell_align(node: &Handle) -> ColumnAlign {
+/// The color the text of `<span>` or `<font>` `node` asks for, as a CSS
+/// color: its style's `color`, else a `<font>`'s `color` attribute, as a
+/// browser ranks them. A color that would hide the text (fully
+/// transparent) is not read: the text keeps the color it shows in.
+fn text_color(node: &Handle) -> Option<String> {
+    let css = |value: &str| {
+        let value = value.trim();
+        let color = value.parse::<nsh_core::color::Hsla>().ok()?;
+        (color.a > 0.0).then(|| value.to_owned())
+    };
+    style(node, "color").as_deref().and_then(css).or_else(|| {
+        (element_name(node) == Some("font"))
+            .then(|| attr(node, "color"))
+            .flatten()
+            .as_deref()
+            .and_then(css)
+    })
+}
+
+/// The alignment an element asks for (`align`, or `text-align` in its
+/// style): a table cell's, a block's.
+fn element_align(node: &Handle) -> ColumnAlign {
     let value = attr(node, "align").or_else(|| style(node, "text-align"));
     match value
         .as_deref()

@@ -7,14 +7,14 @@
 //! its stops and the focus goes back as it closes.
 
 use nsh_base::sheet;
-use nsh_core::{Size, element::Root, prelude::*};
+use nsh_core::{Size, prelude::*};
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless};
 
 fn start<C: Component<Props = ()>>() -> Headless {
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     })
     .unwrap();
     app.first_render().unwrap();
@@ -74,7 +74,12 @@ fn SwipeScreen() -> impl IntoElement {
 fn a_bottom_sheet_can_be_swiped_closed() {
     let mut app = start::<SwipeScreen>();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
-    app.drag("id:handle", point(px(0.0), px(100.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(100.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(2))
         .unwrap();
     app.wait_for("text:requests:1").unwrap();
@@ -84,7 +89,12 @@ fn a_bottom_sheet_can_be_swiped_closed() {
 fn a_short_drag_returns_without_a_close_request() {
     let mut app = start::<SwipeScreen>();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
-    app.drag("id:handle", point(px(0.0), px(20.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     app.wait_for("text:requests:0").unwrap();
     app.press("id:close").unwrap();
@@ -100,7 +110,7 @@ fn a_cancelled_drag_does_not_close_even_past_the_release_threshold() {
 
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<SwipeScreen>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<SwipeScreen>())
     })
     .unwrap();
     let panel = Arc::new(Mutex::new(None));
@@ -124,6 +134,7 @@ fn a_cancelled_drag_does_not_close_even_past_the_release_threshold() {
         id,
         EventKind::PanEnd,
         EventPayload::PanCancelled {
+            origin: point(px(180.0), px(500.0)),
             translation: point(px(0.0), px(150.0)),
             velocity_x: 0.0,
             velocity_y: 2000.0,
@@ -143,7 +154,12 @@ fn a_permission_change_keeps_the_existing_content_and_stops_swiping() {
     let mut app = start::<SwipeScreen>();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     app.press("id:lock").unwrap();
-    app.drag("id:handle", point(px(0.0), px(100.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(100.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("text:requests:0").unwrap();
     app.wait_for("Sheet body").unwrap();
 }
@@ -153,7 +169,12 @@ fn declining_a_controlled_request_returns_the_sheet() {
     let mut app = start::<SwipeScreen>();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     app.press("id:decline").unwrap();
-    app.drag("id:handle", point(px(0.0), px(100.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(100.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     app.wait_for("text:requests:1").unwrap();
     app.press("id:close").unwrap();
@@ -191,7 +212,12 @@ fn dragging_a_sheet_ends_editing_in_it() {
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     app.type_text("id:field", "hi").unwrap();
     app.wait_for("text:editing:true").unwrap();
-    app.drag("id:handle", point(px(0.0), px(20.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("text:editing:false").unwrap();
     app.wait_for("Sheet body").unwrap();
 }
@@ -201,7 +227,12 @@ fn swiping_is_opt_in() {
     let mut app = start::<Screen>();
     app.press("id:toggle").unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
-    app.drag("Sheet body", point(px(0.0), px(120.0))).unwrap();
+    app.drag(
+        "Sheet body",
+        point(px(0.0), px(120.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("Sheet body").unwrap();
     app.press("id:toggle").unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(2))
@@ -232,7 +263,7 @@ fn a_sheet_goes_once_its_motion_ends_on_a_manual_clock() {
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
-        ..EngineConfig::new(Root::of::<Screen>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<Screen>())
     })
     .expect("the engine starts");
     app.first_render().unwrap();
@@ -241,6 +272,104 @@ fn a_sheet_goes_once_its_motion_ends_on_a_manual_clock() {
     app.press("id:toggle").unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(5))
         .unwrap();
+}
+
+/// When [`ClosingScreen`]'s sheet closes, after it opened with the app.
+const CLOSE_AT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A sheet open from the start that closes by itself at [`CLOSE_AT`]: its
+/// close needs no step, which would run its motion to the end at once.
+#[component]
+fn ClosingScreen() -> impl IntoElement {
+    let open = signal(true);
+    set_timeout(CLOSE_AT, move || open.set(false));
+    view().child(
+        sheet()
+            .open(move || Some(open.get()))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// A [`ClosingScreen`] on a manual clock, its sheet in, and the app's time
+/// when it closes.
+fn closing_app() -> (Headless, std::time::Duration) {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ClosingScreen>())
+    })
+    .unwrap();
+    let opened = app.clock().now();
+    app.first_render().unwrap();
+    assert!(app.shows("Sheet body"), "the sheet is in");
+    let elapsed = app.clock().now() - opened;
+    assert!(
+        elapsed < CLOSE_AT,
+        "it came in before it closes: {elapsed:?}"
+    );
+    (app, CLOSE_AT - elapsed)
+}
+
+/// Moves the engine's manual clock by `by` (its timers run) and applies
+/// its batches, taking no display frame: the native animations do not
+/// move, as on a platform that has not run its next frame yet.
+fn engine_time(app: &mut Headless, by: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.engine().control().advance_clock(by, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the engine moves its clock");
+    while app.next_batch(std::time::Duration::ZERO).is_some() {}
+}
+
+#[test]
+fn a_sheet_stays_until_its_slide_out_ends_when_the_platform_starts_it_late() {
+    use std::time::Duration;
+
+    const FRAME: Duration = Duration::from_micros(16_667);
+    // How long the slide-out takes, and how much later than the batch
+    // asking for it the platform's first frame of it comes.
+    const OUT: Duration = Duration::from_millis(200);
+    const LATE: Duration = Duration::from_millis(50);
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    assert!(app.shows("Sheet body"), "it slides out");
+    engine_time(&mut app, LATE);
+    // The platform's frames from here: the motion starts on the first.
+    let mut ran = Duration::ZERO;
+    app.catch_up();
+    while ran + FRAME < OUT {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+        ran += FRAME;
+        assert!(
+            app.shows("Sheet body"),
+            "still sliding out {ran:?} into its motion, {:?} after it was asked for",
+            ran + LATE
+        );
+    }
+    // Its end, reported on the frame that reaches it, takes it away.
+    for _ in 0..3 {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+    }
+    engine_time(&mut app, Duration::ZERO);
+    assert!(!app.shows("Sheet body"), "gone once its slide-out ended");
+}
+
+#[test]
+fn a_sheet_goes_even_when_the_platform_reports_no_end_for_its_slide_out() {
+    use std::time::Duration;
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    // No display frame ever comes: its motion neither runs nor ends.
+    engine_time(&mut app, Duration::from_millis(1000));
+    assert!(app.shows("Sheet body"), "waits for its end a while");
+    engine_time(&mut app, Duration::from_millis(1100));
+    assert!(!app.shows("Sheet body"), "and goes without one at last");
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -408,7 +537,9 @@ fn observe_entrance(
 fn growing_app(props: GrowingProps) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::new::<GrowingScreen>(move || props.clone()))
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<GrowingScreen>(
+            move || props.clone(),
+        ))
     };
     config.environment.os = nsh_core::platform::Os::Ios;
     config.environment.idiom = nsh_core::platform::Idiom::Phone;
@@ -493,7 +624,7 @@ fn a_long_swipe_exit_keeps_fading_the_backdrop() {
 
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<SwipeScreen>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<SwipeScreen>())
     })
     .unwrap();
     let native = Arc::new(Mutex::new((Graph::default(), None, None)));
@@ -533,6 +664,7 @@ fn a_long_swipe_exit_keeps_fading_the_backdrop() {
         panel,
         EventKind::PanEnd,
         EventPayload::Pan {
+            origin: point(px(180.0), px(500.0)),
             translation: point(px(0.0), px(200.0)),
             velocity_x: 0.0,
             velocity_y: 0.0,
@@ -569,7 +701,7 @@ fn a_web_sheet_uses_the_presented_surface_size_and_keeps_its_close_lifecycle() {
 
     let mut config = EngineConfig {
         viewport: Size::new(px(320.0), px(240.0)),
-        ..EngineConfig::new(Root::of::<SwipeScreen>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<SwipeScreen>())
     };
     config.environment.os = nsh_core::platform::Os::Web;
     let mut app = Headless::start(config).unwrap();
@@ -620,14 +752,19 @@ fn a_web_sheet_uses_the_presented_surface_size_and_keeps_its_close_lifecycle() {
 /// A phone's surface (390 × 844, 47 points of safe area at the top and 34
 /// at the bottom) on a manual clock showing `C`.
 fn start_on_a_phone<C: Component<Props = ()>>() -> Headless {
-    use nsh_core::platform::{Idiom, Os};
+    start_on_a_phone_of::<C>(nsh_core::platform::Os::Ios)
+}
+
+/// [`start_on_a_phone`] on `os`.
+fn start_on_a_phone_of<C: Component<Props = ()>>(os: nsh_core::platform::Os) -> Headless {
+    use nsh_core::platform::Idiom;
 
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
-    config.environment.os = Os::Ios;
+    config.environment.os = os;
     config.environment.idiom = Idiom::Phone;
     config.environment.safe_area.top = px(47.0);
     config.environment.safe_area.bottom = px(34.0);
@@ -763,6 +900,140 @@ fn a_bottom_sheet_above_the_keyboard_stays_below_the_status_bar() {
     );
 }
 
+/// The sheets of #3288: a header with Close at the top, an input and the
+/// rows under it; tall (more rows than fit above the keyboard) with the
+/// app's `maxHeight: "92%"`, or padded by `env(keyboard-inset-height)`.
+fn form_sheet(tall: bool) -> impl IntoElement {
+    let rows = if tall { 14 } else { 2 };
+    sheet()
+        .default_open(true)
+        .popup_class(if tall {
+            ""
+        } else {
+            "pb-[env(keyboard-inset-height)]"
+        })
+        .popup_style(|s| s.max_h(relative(0.92)))
+        .child(
+            view()
+                .max_h(relative(1.0))
+                .pb_safe_area()
+                .child(view().test_id("header").h(px(56.0)).child(text("Close")))
+                .child(
+                    scroll().flex_shrink(1.0).child(
+                        view()
+                            .child(view().h(px(48.0)).child(text("Title")))
+                            .children(
+                                (0..rows)
+                                    .map(|i| view().h(px(48.0)).child(text(format!("Row {i}")))),
+                            )
+                            .child(view().test_id("submit").h(px(48.0)).child(text("Submit"))),
+                    ),
+                ),
+        )
+}
+
+#[test]
+fn a_declared_max_height_gives_way_to_the_room_above_the_keyboard() {
+    // What JS's `popupStyle={{ maxHeight: … }}` gives a sheet.
+    use nsh_core::{PropertyValue, StyleDecl, StyleKey, StyleValue, element::Style};
+
+    let declared = |value: StyleValue<'_>| {
+        Style::default().with(
+            StyleKey::MaxHeight,
+            StyleKey::MaxHeight.parse_value(value).unwrap(),
+        )
+    };
+    let max_height = |style: &Style| {
+        style.decls().iter().rev().find_map(|decl| match decl {
+            StyleDecl::Set(StyleKey::MaxHeight, PropertyValue::Lpa(v)) => Some(*v),
+            _ => None,
+        })
+    };
+    let room = px(495.0);
+    let screen = px(844.0);
+    let length = |points: f32| max_height(&declared(StyleValue::Number(points)));
+    // 92% of the screen is taller than the room: the room.
+    let tall = declared(StyleValue::Str("92%")).max_height_at_most(room, screen);
+    assert_eq!(max_height(&tall), length(495.0));
+    // A shorter one stays.
+    let short = declared(StyleValue::Number(300.0));
+    assert_eq!(
+        max_height(&short.max_height_at_most(room, screen)),
+        length(300.0)
+    );
+    // None: the room.
+    assert_eq!(
+        max_height(&Style::default().max_height_at_most(room, screen)),
+        length(495.0)
+    );
+}
+
+#[component]
+fn TallFormSheet() -> impl IntoElement {
+    form_sheet(true)
+}
+
+#[component]
+fn PaddedFormSheet() -> impl IntoElement {
+    form_sheet(false)
+}
+
+#[test]
+fn a_tall_sheet_with_the_apps_max_height_keeps_its_header_on_screen() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::Ios, Os::Android] {
+        let mut app = start_on_a_phone_of::<TallFormSheet>(os);
+        app.run_for(std::time::Duration::from_millis(400)).unwrap();
+        app.wait_for("Close").unwrap();
+        let resting = bounds_of(&app, "header");
+        assert!(resting.origin.y >= px(47.0), "{os:?}: {resting:?}");
+        keyboard(&mut app, 336.0);
+        let header = bounds_of(&app, "header");
+        assert_eq!(
+            header.origin.y,
+            px(47.0),
+            "{os:?}: the header right below the status bar, not above the screen"
+        );
+        keyboard(&mut app, 0.0);
+        assert_eq!(
+            bounds_of(&app, "header"),
+            resting,
+            "{os:?}: back where it was with the keyboard gone"
+        );
+    }
+}
+
+#[test]
+fn a_sheet_padded_by_the_keyboard_inset_is_lifted_once() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::Ios, Os::Android] {
+        let mut app = start_on_a_phone_of::<PaddedFormSheet>(os);
+        app.run_for(std::time::Duration::from_millis(400)).unwrap();
+        app.wait_for("Submit").unwrap();
+        let resting = bounds_of(&app, "submit");
+        assert_eq!(resting.bottom(), px(844.0 - 34.0), "{os:?}");
+        keyboard(&mut app, 336.0);
+        assert_eq!(
+            bounds_of(&app, "submit").bottom(),
+            px(844.0 - 336.0),
+            "{os:?}: right above the keyboard, not a keyboard higher"
+        );
+        keyboard(&mut app, 0.0);
+        assert_eq!(bounds_of(&app, "submit"), resting, "{os:?}");
+    }
+}
+
+#[test]
+fn a_bottom_sheet_stays_above_the_keyboard_on_android_too() {
+    let mut app = start_on_a_phone_of::<KeyboardSheet>(nsh_core::platform::Os::Android);
+    app.run_for(std::time::Duration::from_millis(400)).unwrap();
+    app.wait_for("Last").unwrap();
+    keyboard(&mut app, 336.0);
+    assert_eq!(bounds_of(&app, "last").bottom(), px(844.0 - 336.0));
+}
+
 /// A menu, which a phone shows as a sheet at the bottom, padded by the
 /// safe area.
 #[component]
@@ -796,6 +1067,16 @@ fn a_menu_sheet_opened_with_the_keyboard_up_is_above_it() {
 /// and a stop after it all, logging the focus they take.
 #[component]
 fn FocusSheet() -> impl IntoElement {
+    settings_sheet(true)
+}
+
+/// [`FocusSheet`] focusing nothing as it opens.
+#[component]
+fn QuietFocusSheet() -> impl IntoElement {
+    settings_sheet(false)
+}
+
+fn settings_sheet(auto_focus: bool) -> impl IntoElement {
     let open = signal(false);
     let closes = signal(0);
     let log = signal(String::from("focus"));
@@ -815,6 +1096,7 @@ fn FocusSheet() -> impl IntoElement {
         .child(
             sheet()
                 .open(move || Some(open.get()))
+                .auto_focus(auto_focus)
                 .accessibility_label("Settings")
                 .on_open_change(move |e: &nsh_base::SheetEvent| {
                     if let nsh_base::SheetEvent::OpenChange(next, _) = e {
@@ -837,7 +1119,7 @@ fn start_on<C: Component<Props = ()>>(os: nsh_core::platform::Os) -> Headless {
 
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     config.environment.os = os;
     config.environment.idiom = if matches!(os, nsh_core::platform::Os::Ios) {
@@ -879,12 +1161,15 @@ fn a_sheet_keeps_the_keyboard_focus_while_it_shows_and_gives_it_back() {
         let mut app = start_on::<FocusSheet>(os);
         app.press_key("tab").unwrap();
         app.wait_for("text:focus open").unwrap();
-        // Opened from the keyboard: the focus leaves the button under it,
-        // and Tab goes round the panel's stops, never out to the rest.
+        // Opened from the keyboard: the focus goes from the button under it
+        // to the panel's first stop, as a dialog's does, and Tab goes round
+        // the panel's stops, never out to the rest.
         app.press_key("enter").unwrap();
         app.wait_for("first").unwrap();
+        app.wait_for("text:focus open first")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         app.wait(std::time::Duration::from_millis(400)).unwrap();
-        for _ in 0..3 {
+        for _ in 0..2 {
             app.press_key("tab").unwrap();
         }
         app.wait_for("text:focus open first second first")
@@ -897,6 +1182,35 @@ fn a_sheet_keeps_the_keyboard_focus_while_it_shows_and_gives_it_back() {
             .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         // Escape asked to close it once.
         app.wait_for("text:closes:1")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+    }
+}
+
+#[test]
+fn a_sheet_without_auto_focus_waits_for_tab_and_gives_the_focus_back() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut app = start_on::<QuietFocusSheet>(os);
+        app.press_key("tab").unwrap();
+        app.wait_for("text:focus open").unwrap();
+        // Opened from the keyboard: no stop of the panel takes the focus
+        // until Tab, which goes round the panel's stops, never out to the
+        // rest.
+        app.press_key("enter").unwrap();
+        app.wait_for("first").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        assert_eq!(app.screen().count("text:focus open"), Ok(1), "{os:?}");
+        for _ in 0..3 {
+            app.press_key("tab").unwrap();
+        }
+        app.wait_for("text:focus open first second first")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        // Escape closes it, and the focus is the button's again.
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("first", std::time::Duration::from_secs(2))
+            .unwrap();
+        app.wait_for("text:focus open first second first open")
             .unwrap_or_else(|e| panic!("{os:?}: {e}"));
     }
 }
@@ -1073,7 +1387,9 @@ fn detent_app_on(props: DetentProps, clock: nsh_engine::Clock) -> (Headless, Rep
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         clock,
-        ..EngineConfig::new(Root::new::<DetentScreen>(move || props.clone()))
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<DetentScreen>(move || {
+            props.clone()
+        }))
     })
     .unwrap();
     let replica = replicate(&mut app);
@@ -1107,7 +1423,12 @@ fn a_sheet_with_detents_rests_at_the_smallest_as_tall_as_the_largest() {
 #[test]
 fn a_drag_up_moves_the_sheet_to_the_larger_detent() {
     let (mut app, replica) = detent_app(MEDIUM);
-    app.drag("id:handle", point(px(0.0), px(-300.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(-300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("text:picked:Large").unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     assert_rests(&replica, 0.0);
@@ -1120,7 +1441,12 @@ fn a_drag_down_moves_the_sheet_to_the_smaller_detent() {
         ..MEDIUM
     });
     assert_rests(&replica, 0.0);
-    app.drag("id:handle", point(px(0.0), px(250.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(250.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("text:picked:Medium").unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     assert_rests(&replica, 422.0);
@@ -1129,7 +1455,12 @@ fn a_drag_down_moves_the_sheet_to_the_smaller_detent() {
 #[test]
 fn a_drag_below_the_smallest_detent_closes_only_when_allowed() {
     let (mut app, replica) = detent_app(MEDIUM);
-    app.drag("id:handle", point(px(0.0), px(300.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     app.wait_for("Sheet body").unwrap();
     app.wait_for("text:picked:none").unwrap();
@@ -1139,7 +1470,12 @@ fn a_drag_below_the_smallest_detent_closes_only_when_allowed() {
         swipe: true,
         ..MEDIUM
     });
-    app.drag("id:handle", point(px(0.0), px(300.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for_gone("Sheet body", std::time::Duration::from_secs(2))
         .unwrap();
     app.wait_for("text:picked:none").unwrap();
@@ -1151,7 +1487,12 @@ fn a_controlled_detent_the_app_keeps_brings_the_sheet_back() {
         controlled: true,
         ..MEDIUM
     });
-    app.drag("id:handle", point(px(0.0), px(-300.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(-300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("text:picked:Large").unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     assert_rests(&replica, 422.0);
@@ -1187,6 +1528,66 @@ fn the_grabber_changes_the_detent_for_screen_readers_and_presses() {
     app.press("label:Resize").unwrap();
     app.wait_for("text:picked:Large").unwrap();
     app.press("label:Resize").unwrap();
+    app.wait_for("text:picked:Medium").unwrap();
+}
+
+#[test]
+fn grabber_content_renders_inside_the_grabber_and_keeps_press_cycling() {
+    use nsh_base::SheetDetent;
+
+    #[component]
+    fn CustomGrabberSheet() -> impl IntoElement {
+        let picked = signal(String::from("none"));
+        view()
+            .child(text(move || format!("picked:{}", picked.get())))
+            .child(
+                sheet()
+                    .default_open(true)
+                    .detents(vec![SheetDetent::Medium, SheetDetent::Large])
+                    .on_detent_change(move |detent: &SheetDetent| picked.set(format!("{detent:?}")))
+                    .grabber(true)
+                    .grabber_style(|s| s.h(px(28.0)).items_center().justify_center())
+                    .grabber_accessibility_label("Resize")
+                    .grabber_content(view().test_id("grabber-pill").w(px(36.0)).h(px(4.0)))
+                    .child(view().h(px(60.0)).child(text("Sheet body"))),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CustomGrabberSheet>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+
+    // The decoration mounts inside the grabber node and keeps its own smaller bounds.
+    let grabber_id = app
+        .screen()
+        .press_target("label:Resize")
+        .unwrap()
+        .expect("grabber");
+    let nodes = app.screen().layout_nodes();
+    let grabber = nodes
+        .iter()
+        .find(|n| n.id == grabber_id)
+        .expect("grabber node");
+    let pill = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("grabber-pill"))
+        .expect("grabber-pill");
+    assert_eq!(pill.parent, grabber.id);
+    assert!(
+        pill.bounds.size.height < grabber.bounds.size.height,
+        "decoration height ({}) should stay separate from grabber touch frame ({})",
+        pill.bounds.size.height.0,
+        grabber.bounds.size.height.0
+    );
+
+    // Pressing the decoration inside the grabber still cycles the detent.
+    app.press("id:grabber-pill").unwrap();
+    app.wait_for("text:picked:Large").unwrap();
+    app.press("id:grabber-pill").unwrap();
     app.wait_for("text:picked:Medium").unwrap();
 }
 
@@ -1227,9 +1628,8 @@ fn a_sheet_without_detents_makes_no_graph_of_theirs() {
     for (open, footer) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut app = Headless::start(EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
-            ..EngineConfig::new(Root::new::<PlainScreen>(move || PlainProps {
-                open,
-                footer,
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<PlainScreen>(move || {
+                PlainProps { open, footer }
             }))
         })
         .unwrap();
@@ -1304,7 +1704,7 @@ fn ToggleDetentsScreen() -> impl IntoElement {
 fn detents_given_and_taken_away_while_open_take_effect() {
     let mut app = Headless::start(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<ToggleDetentsScreen>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<ToggleDetentsScreen>())
     })
     .unwrap();
     let replica = replicate(&mut app);
@@ -1371,7 +1771,12 @@ fn the_footer_stays_at_the_bottom_of_what_shows() {
     });
     assert_rests(&replica, 422.0);
     assert_footer_at(&app, &replica, 844.0);
-    app.drag("id:handle", point(px(0.0), px(-300.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(-300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     // On its way to the large detent, frame by frame, the footer stays at
     // the bottom of the screen.
     for _ in 0..30 {
@@ -1382,7 +1787,12 @@ fn the_footer_stays_at_the_bottom_of_what_shows() {
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     assert_rests(&replica, 0.0);
     assert_footer_at(&app, &replica, 844.0);
-    app.drag("id:handle", point(px(0.0), px(250.0))).unwrap();
+    app.drag(
+        "id:handle",
+        point(px(0.0), px(250.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     app.wait_for("text:picked:Medium").unwrap();
     app.wait(std::time::Duration::from_millis(400)).unwrap();
     assert_rests(&replica, 422.0);
@@ -1433,4 +1843,69 @@ fn the_keyboard_raises_the_sheet_to_its_largest_detent_and_back() {
     keyboard(&mut app, 0.0);
     assert_rests(&replica, 422.0);
     assert_footer_at(&app, &replica, 844.0);
+}
+
+#[component]
+fn ScrimScreen() -> impl IntoElement {
+    view().child(
+        sheet()
+            .open(|| Some(true))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// The backdrop takes the pointer's presses but is nothing for assistive
+/// technologies: every view that takes presses on screen has a name or a
+/// role, or is hidden from them, so none is an unnamed button.
+#[test]
+fn a_sheets_backdrop_is_hidden_from_assistive_technologies() {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use nsh_core::{AccessibilityRole, EventKind, MountItem};
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrimScreen>())
+    })
+    .unwrap();
+    type Seen = (HashMap<u32, bool>, HashMap<u32, (bool, bool)>);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let record = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = record.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Events { id, events } => {
+                    seen.0.insert(*id, events.contains(EventKind::Press));
+                }
+                MountItem::ViewProps { id, props } => {
+                    let a = &props.accessibility;
+                    let named = a.label.is_some() || a.role != AccessibilityRole::None;
+                    seen.1.insert(*id, (named, a.hidden));
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    let (presses, props) = &*seen.lock().unwrap();
+    let unnamed: Vec<_> = presses
+        .iter()
+        .filter(|&(_, &press)| press)
+        .filter(|(id, _)| {
+            !props
+                .get(id)
+                .is_some_and(|&(named, hidden)| named || hidden)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(presses.values().any(|&p| p), "the backdrop takes presses");
+    assert!(
+        unnamed.is_empty(),
+        "unnamed views that take presses: {unnamed:?}"
+    );
 }

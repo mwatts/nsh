@@ -28,9 +28,12 @@ ordered-float.workspace = true
 resvg = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 url.workspace = true
+percent-encoding.workspace = true
 sha2.workspace = true
 # Picked images' sizes and types (`picker.rs`).
 imagesize.workspace = true
+# Animated GIF and WebP frames for the native backends (`image/animation.rs`).
+image = { workspace = true, optional = true }
 # A GIF's first frame for the SVG layer budget (`svg/layers.rs`).
 gif = { workspace = true, optional = true }
 # Inline SVG style declarations, parsed as usvg parses them (`svg/mod.rs`).
@@ -39,14 +42,16 @@ naga = { workspace = true, optional = true }
 # WOFF and WOFF2 fonts (`text::font_data`).
 wuff.workspace = true
 # Fonts' family names (`text::font_family`).
-ttf-parser.workspace = true
-# `nsh/mobile`'s `DateTimePicker` values (`mobile.rs`).
-chrono.workspace = true
+skrifa.workspace = true
 
 [features]
 # SVG images for the native backends (`svg`: sniffing, sizes and rasters with
 # resvg). The web runtime leaves it off: the browser draws SVG itself.
 svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]
+# Animated GIF and WebP for the native backends that decode with the
+# `image` crate (`image::animation`: frames kept decoded, or streamed when
+# too large to keep).
+animation = ["dep:image", "image/gif", "image/webp"]
 # Remote images for the shared image loader (`image::loader`: downloads with
 # ureq). Without it, the loader reads files, assets and inline bytes only.
 loader = ["dep:ureq"]
@@ -55,9 +60,12 @@ loader = ["dep:ureq"]
 shader = ["dep:naga"]
 # Shaders as GLSL ES 3.00 (`Shader::glsl_es`), for the web runtime's WebGL 2.
 glsl = ["shader", "naga/glsl-out"]
-# The text of declarations (documentation and TypeScript of the specs),
-# which only `.nsh/types` needs: `nsh` and the program describing an app's
-# UI sets turn it on; apps and the web runtime go without
+# What only the toolchain reads of a UI set. The text of declarations
+# (documentation and TypeScript of the specs) makes `.nsh/types`. The paths
+# of the files of `assets!()` (`AssetFile::source`) are what `nsh` serves
+# and copies; development builds keep them anyway, release builds only with
+# this feature. `nsh`, the program describing an app's UI sets and the
+# headless runner turn it on. Apps and the web runtime go without
 # (`element::DECLARATIONS`).
 declarations = []
 # The native WebSocket client (`websocket` on native hosts: tokio-tungstenite

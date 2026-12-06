@@ -168,6 +168,10 @@ mod tests {
         // Each host prop and event in the interface of the elements it is for.
         let elements = super::host::declarations();
         assert!(
+            elements
+                .contains("alignItems?: \"stretch\" | \"flex-start\" | \"center\" | \"flex-end\";")
+        );
+        assert!(
             elements.contains("export interface MacOsBackdrop {\n  material?: MacOsBackdropMaterial;\n  blending?: MacOsBackdropBlending;\n  state?: MacOsBackdropState;\n}")
         );
         assert!(elements.contains("export type MacOsBackdropMaterial = \"titlebar\" | \"selection\" | \"menu\" | \"popover\" | \"sidebar\" | \"headerView\" | \"sheet\" | \"windowBackground\" | \"hudWindow\" | \"fullScreenUI\" | \"toolTip\" | \"contentBackground\" | \"underWindowBackground\" | \"underPageBackground\";"));
@@ -183,6 +187,10 @@ mod tests {
             "export interface ScrollEdgeElement {\n  scrollView: ViewRef;\n  edge?: ScrollEdge;\n}"
         ));
         assert!(elements.contains("export type ScrollEdge = \"top\" | \"bottom\";"));
+        assert!(elements.contains(
+            "export interface WindowsBackdrop {\n  material: WindowsBackdropMaterial;\n}"
+        ));
+        assert!(elements.contains("export type WindowsBackdropMaterial = \"blur\";"));
         for (interface, prop) in [
             ("HostProps", "  onPress?: (e: PressEvent) => void;"),
             ("HostProps", "  onLongPress?: (e: PressEvent) => void;"),
@@ -194,6 +202,7 @@ mod tests {
             ("IOSHostProps", "  backdropMaterial?: BackdropMaterial;"),
             ("IOSHostProps", "  scrollEdgeElement?: ScrollEdgeElement;"),
             ("MacOSHostProps", "  backdrop?: MacOsBackdrop;"),
+            ("WindowsHostProps", "  backdrop?: WindowsBackdrop;"),
             ("InputHostProps", "  keyboardType?: KeyboardType;"),
             (
                 "InputHostProps",
@@ -219,6 +228,7 @@ mod tests {
                 "  onLoad?: (e: { duration: number; size: PixelSize }) => void;",
             ),
             ("VideoHostProps", "  audioSession?: AudioSession;"),
+            ("VideoHostProps", "  poster?: string;"),
             (
                 "ScrollingHostProps",
                 "  decelerationRate?: \"normal\" | \"fast\" | number;",

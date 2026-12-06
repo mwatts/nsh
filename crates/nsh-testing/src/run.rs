@@ -12,8 +12,8 @@ use std::{
     collections::HashMap,
     future::Future,
     io::Write,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
     task::Poll,
     time::{Duration, Instant},
 };
@@ -131,6 +131,10 @@ pub struct HostTarget {
     /// window, a browser's page); false where the app fills a device's
     /// screen.
     pub sized: bool,
+    /// The apps are a development session's that runs already (`nsh test
+    /// --attach`): `open` drives that app as it is, so it refuses every
+    /// option that sets an app up, and closing it leaves it running.
+    pub attached: bool,
 }
 
 /// How [`StartHost`] starts an app.
@@ -194,6 +198,7 @@ impl nsh_dev::protocol::TestNetwork for HostRoutes {
                 HttpBody::Bytes(request.body)
             },
             follow_redirects: request.follow_redirects,
+            cache: nsh_engine::HttpCache::parse(&request.cache).unwrap_or_default(),
         };
         if self.live {
             self.requests.record(request);
@@ -283,9 +288,6 @@ pub fn run_file(
     file: &Path,
     report: &mut dyn FnMut(&TestResult),
 ) -> Result<Vec<TestResult>, String> {
-    // One test file at a time in a process: the VM's calls find its session.
-    static RUNNING: Mutex<()> = Mutex::new(());
-    let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let file = dunce::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let (bundle, source_map, asset_root) = compile_test_file(run, &file)?;
     let (events, results) = crossbeam_channel::unbounded();
@@ -296,9 +298,9 @@ pub fn run_file(
         apps: Mutex::new(Vec::new()),
         events: events.clone(),
     });
-    *current() = Some(session.clone());
     let ended = drive(
         run,
+        &session,
         bundle,
         &asset_root,
         &events,
@@ -306,15 +308,16 @@ pub fn run_file(
         source_map.as_deref(),
         report,
     );
-    *current() = None;
     session.close_apps(0);
     ended
 }
 
 /// Starts the test file's VM and collects what it reports until its tests
 /// ended.
+#[allow(clippy::too_many_arguments)]
 fn drive(
     run: &TestRun,
+    session: &Arc<Session>,
     bundle: Bundle,
     asset_root: &Path,
     events: &Sender<Event>,
@@ -339,8 +342,18 @@ fn drive(
         events: events.clone(),
         images: images.clone(),
     };
-    let vm = Engine::start(config, || ApproxTextEngine, sink)
-        .map_err(|e| format!("the test file's engine did not start: {e}"))?;
+    // The VM's calls find the session on its thread (the text engine is
+    // made there): files run side by side, each with its own.
+    let vm_session = session.clone();
+    let vm = Engine::start(
+        config,
+        move || {
+            CURRENT.set(Some(vm_session));
+            ApproxTextEngine
+        },
+        sink,
+    )
+    .map_err(|e| format!("the test file's engine did not start: {e}"))?;
     images.lock().unwrap().start(vm.control());
     let mut out = Vec::new();
     loop {
@@ -382,8 +395,7 @@ fn compile_test_file(
     let entry = entry_path(&work_dir, file);
     let dir = entry.parent().unwrap_or(&work_dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = serde_json::to_string(&file.to_string_lossy().replace('\\', "/"))
-        .map_err(|e| e.to_string())?;
+    let path = serde_json::to_string(&import_specifier(dir, file)).map_err(|e| e.to_string())?;
     // The test file's import is the second line, which `test_file_of`
     // reads back.
     let code = format!(
@@ -431,6 +443,101 @@ fn entry_path(work_dir: &Path, file: &Path) -> PathBuf {
     name.into()
 }
 
+/// Module specifier for `to_file` written into a generated entry inside
+/// `from_dir`: relative when both share a filesystem root, else an absolute
+/// path that Rolldown resolves on this host. On Windows UNC shares, slash-
+/// normalized paths (`//...` / `//?/UNC/...`) are treated as external URLs by
+/// Rolldown, so cross-root UNC targets keep native backslash UNC form
+/// (`\\server\share\...`) with any verbatim `\\?\UNC\` prefix stripped.
+fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
+    if let Some(rel) = relative_import(from_dir, to_file) {
+        return rel;
+    }
+    if let Some(unc) = ordinary_unc_specifier(to_file) {
+        return unc;
+    }
+    to_file.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(windows)]
+fn ordinary_unc_specifier(path: &Path) -> Option<String> {
+    use std::path::Prefix;
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else {
+        return None;
+    };
+    let (server, share) = match prefix.kind() {
+        Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => (server, share),
+        _ => return None,
+    };
+    let mut out = format!(
+        r"\\{}\{}",
+        server.to_string_lossy(),
+        share.to_string_lossy()
+    );
+    for component in components {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                out.push('\\');
+                out.push_str(&name.to_string_lossy());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[cfg(not(windows))]
+fn ordinary_unc_specifier(_path: &Path) -> Option<String> {
+    None
+}
+
+fn relative_import(from_dir: &Path, to_file: &Path) -> Option<String> {
+    let from: Vec<_> = from_dir.components().collect();
+    let to: Vec<_> = to_file.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    if matches!(from[0], Component::Prefix(_)) && common < 2 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from.len() {
+        parts.push("..".to_string());
+    }
+    for component in &to[common..] {
+        parts.push(component.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.first().is_none_or(|p| p != "..") {
+        parts.insert(0, ".".to_string());
+    }
+    Some(parts.join("/"))
+}
+
+/// Resolves a relative POSIX import specifier (from [`import_specifier`])
+/// against `base_dir` lexically before canonicalizing, because Win32 verbatim
+/// paths (`\\?\...`) do not normalize `..` or `/` themselves.
+#[cfg(feature = "bundle")]
+fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let mut resolved = base_dir.to_path_buf();
+        for part in spec.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    resolved.pop();
+                }
+                other => resolved.push(other),
+            }
+        }
+        dunce::canonicalize(&resolved).unwrap_or(resolved)
+    } else {
+        PathBuf::from(spec)
+    }
+}
+
 /// The test file the entry `entry` made for it imports
 /// ([`compile_test_file`]); `None` when `entry` is not such an entry.
 #[cfg(feature = "bundle")]
@@ -441,9 +548,8 @@ pub(crate) fn test_file_of(entry: &Path) -> Option<PathBuf> {
         return None;
     }
     let import = lines.next()?.strip_prefix("import ")?.strip_suffix(';')?;
-    serde_json::from_str::<String>(import)
-        .ok()
-        .map(PathBuf::from)
+    let spec = serde_json::from_str::<String>(import).ok()?;
+    Some(resolve_import_specifier(entry.parent()?, &spec))
 }
 
 /// Writes `contents` to `path` so that a reader sees it whole, never cut
@@ -493,7 +599,13 @@ fn readable_sources(map: &str, dir: &Path) -> String {
 fn set_files(sets: &[Registry]) -> Vec<(String, PathBuf)> {
     sets.iter()
         .flat_map(Registry::asset_files)
-        .map(|file| (file.path().to_owned(), PathBuf::from(file.source)))
+        .map(|file| {
+            // This crate turns on nsh-core's `declarations`, which keeps them.
+            let source = file
+                .source
+                .expect("nsh-testing builds keep the files' paths");
+            (file.path().to_owned(), PathBuf::from(source))
+        })
         .collect()
 }
 
@@ -588,16 +700,17 @@ pub(crate) struct Session {
     events: Sender<Event>,
 }
 
-fn current() -> MutexGuard<'static, Option<Arc<Session>>> {
-    static CURRENT: Mutex<Option<Arc<Session>>> = Mutex::new(None);
-    CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+thread_local! {
+    /// The test file whose VM runs on this thread.
+    static CURRENT: std::cell::RefCell<Option<Arc<Session>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl Session {
     /// The test file being run.
     pub(crate) fn current() -> Result<Arc<Session>, String> {
-        current()
-            .clone()
+        CURRENT
+            .with_borrow(Clone::clone)
             .ok_or_else(|| "nsh/test runs in `nsh test` only".to_owned())
     }
 
@@ -632,12 +745,16 @@ impl Session {
         // Off the network unless the test asks: requests no route answers
         // fail, and so do sockets and WebSockets.
         let live = matches!(launch.network, NetworkSetup::Live);
-        let inner: Arc<dyn nsh_engine::Network> = match launch.network {
-            NetworkSetup::Live => Arc::new(UreqNetwork::new()),
+        let stub = match launch.network {
+            NetworkSetup::Live => None,
             NetworkSetup::Stub(routes) => {
-                Arc::new(StubNetwork::new(routes).with_clock(clock.clone()))
+                Some(Arc::new(StubNetwork::new(routes).with_clock(clock.clone())))
             }
-            NetworkSetup::None => Arc::new(StubNetwork::default()),
+            NetworkSetup::None => Some(Arc::new(StubNetwork::default())),
+        };
+        let inner: Arc<dyn nsh_engine::Network> = match &stub {
+            Some(stub) => stub.clone(),
+            None => Arc::new(UreqNetwork::new()),
         };
         let requests = RecordingNetwork::new(inner);
         let locale = match &launch.locale {
@@ -679,6 +796,9 @@ impl Session {
                     bottom: safe_area.bottom,
                     left: safe_area.left,
                 },
+                reserved_regions: nsh_core::platform::ReservedRegions::new(
+                    launch.reserved_regions.iter().flatten().copied(),
+                ),
                 color_scheme: launch.color_scheme.unwrap_or_default().into(),
                 locale: locale.unwrap_or(Locale::EN_US),
                 // The locale's (it alone as the languages, its region's
@@ -706,15 +826,24 @@ impl Session {
             ..default
         };
         settings.apply(&mut config.environment);
-        // The link that launched it, there before the app's code runs.
-        let started = match &launch.url_scheme {
-            Some(url) => Headless::start_with_link(config, url),
-            None => Headless::start(config),
+        // The link that launched it, there before the app's code runs. A
+        // size the test gave (both sides) is the size of a desktop app's
+        // window.
+        let started = if launch.width.is_some() && launch.height.is_some() {
+            Headless::start_sized(config, launch.url_scheme.as_deref())
+        } else {
+            match &launch.url_scheme {
+                Some(url) => Headless::start_with_link(config, url),
+                None => Headless::start(config),
+            }
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
         if let Some(height) = launch.keyboard_height {
             app.set_software_keyboard(height);
+        }
+        if let Some(stub) = &stub {
+            app.watch_stub(stub);
         }
         if let Some(host) = page_host {
             host.attach(app.engine().control());
@@ -891,27 +1020,33 @@ impl Session {
 
     /// Closes the apps opened since `mark`, and returns the texts on
     /// screen of the newest app open before (a failure's screen, which
-    /// may be an app a `beforeAll` opened).
-    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Option<Vec<String>> {
+    /// may be an app a `beforeAll` opened) and why an open app stopped,
+    /// if no step failed with it yet.
+    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Closed {
         let session = self.clone();
         nsh_core::prelude::blocking(move || session.close_apps(mark))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_default()
     }
 
     /// [`Self::close_apps_since`], on this thread.
-    fn close_apps(&self, mark: usize) -> Option<Vec<String>> {
+    fn close_apps(&self, mark: usize) -> Closed {
         let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
         let screen = apps.iter().rev().find_map(|app| {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
             app.as_mut()?.texts().ok()
         });
+        // An app open before `mark` (a `beforeAll`'s) that stopped meanwhile
+        // fails what ran too, once.
+        let stopped = apps.iter().find_map(|app| {
+            let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
+            app.as_mut()?.unreported_stop()
+        });
         let mark = mark.min(apps.len());
         for app in apps.drain(mark..) {
             drop(app.lock().unwrap_or_else(|e| e.into_inner()).take());
         }
-        screen
+        Closed { screen, stopped }
     }
 
     fn wants(&self, name: &str) -> bool {
@@ -948,9 +1083,39 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             "the system hands links to packaged apps: run the test without --target",
         );
     }
+    if launch.reserved_regions.is_some() {
+        return unsupported(
+            "reservedRegions",
+            "the device reports the regions it reserves: run the test without --target",
+        );
+    }
     let Some(target) = target else {
         return Ok(());
     };
+    if target.attached {
+        let given = [
+            ("storage", !launch.storage.0.is_empty()),
+            ("network", !matches!(launch.network, NetworkSetup::None)),
+            ("width", launch.width.is_some()),
+            ("height", launch.height.is_some()),
+            ("safeArea", launch.safe_area.is_some()),
+            ("clipboard", launch.clipboard.is_some()),
+            ("colorScheme", launch.color_scheme.is_some()),
+            ("locale", launch.locale.is_some()),
+            (
+                "localeSettings",
+                launch.locale_settings != crate::module::LocaleSettingsOptions::default(),
+            ),
+            ("reducedMotion", launch.reduced_motion.is_some()),
+            ("platform", launch.platform.is_some()),
+            ("clock", launch.clock.is_some()),
+            ("host.params", !launch.host.params().is_empty()),
+        ];
+        if let Some((option, _)) = given.iter().find(|(_, set)| *set) {
+            return Err(crate::failure::unsupported_attached(entry, option));
+        }
+        return Ok(());
+    }
     if !target.sized {
         let given = [("width", launch.width), ("height", launch.height)];
         if let Some((option, _)) = given.iter().find(|(_, v)| v.is_some()) {
@@ -1129,9 +1294,8 @@ impl Run {
                         failed.get_or_insert(failure);
                     }
                 }
-                let screen = self.session.close_apps_since(mark).await;
-                if let Some(mut failure) = failed {
-                    failure.screen = failure.screen.or(screen);
+                let closed = self.session.close_apps_since(mark).await;
+                if let Some(failure) = closed.failure(failed) {
                     self.report(
                         cx.name(&suite.name_or("afterAll")),
                         start.elapsed(),
@@ -1187,13 +1351,10 @@ impl Run {
         }
         // The apps go before the next test starts, whatever this one left
         // running.
-        let screen = self.session.close_apps_since(mark).await;
-        let outcome = match failed {
+        let closed = self.session.close_apps_since(mark).await;
+        let outcome = match closed.failure(failed) {
             None => Ok(()),
-            Some(mut failure) => {
-                failure.screen = failure.screen.or(screen);
-                Err(failure)
-            }
+            Some(failure) => Err(failure),
         };
         self.report(name, start.elapsed(), outcome);
     }
@@ -1250,6 +1411,35 @@ impl Suite {
             what.to_owned()
         } else {
             format!("{} › {what}", self.name)
+        }
+    }
+}
+
+/// What closing a test's apps found ([`Session::close_apps_since`]).
+#[derive(Default)]
+struct Closed {
+    /// The texts on screen of the newest app open before them.
+    screen: Option<Vec<String>>,
+    /// Why an open app stopped (its engine's thread panicked) without a
+    /// step failing with it: after the test's last step, it fails the test
+    /// all the same.
+    stopped: Option<String>,
+}
+
+impl Closed {
+    /// `failed`, the test's or hook's failure, given this screen; else a
+    /// failure for an app that stopped.
+    fn failure(self, failed: Option<Failure>) -> Option<Failure> {
+        match failed {
+            Some(mut failure) => {
+                failure.screen = failure.screen.or(self.screen);
+                Some(failure)
+            }
+            None => self.stopped.map(|message| Failure {
+                message,
+                stack: None,
+                screen: self.screen,
+            }),
         }
     }
 }
@@ -1313,6 +1503,7 @@ mod tests {
             width: None,
             height: None,
             safe_area: None,
+            reserved_regions: None,
             clipboard: None,
             keyboard_height: None,
             color_scheme: None,
@@ -1333,7 +1524,29 @@ mod tests {
             name: name.into(),
             platform,
             sized,
+            attached: false,
         }
+    }
+
+    #[test]
+    fn an_attached_open_takes_the_app_as_it_runs() {
+        let attached = HostTarget {
+            attached: true,
+            ..target("gpui", Platform::Macos, true)
+        };
+        let check = |launch: &Launch| check_launch("./App.tsx", launch, Some(&attached));
+        assert_eq!(check(&launch()), Ok(()));
+        let mut sized = launch();
+        sized.width = Some(Points(800.0));
+        let error = check(&sized).unwrap_err();
+        assert!(
+            error.starts_with("open(\"./App.tsx\"): `width` is unsupported with --attach"),
+            "{error}"
+        );
+        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        let mut stored = launch();
+        stored.storage.0.insert("theme".into(), "dark".into());
+        assert!(check(&stored).unwrap_err().contains("`storage`"));
     }
 
     #[test]
@@ -1358,6 +1571,17 @@ mod tests {
         let error = check(&linked, &macos).unwrap_err();
         assert!(
             error.contains("`url` is unsupported on --target macos"),
+            "{error}"
+        );
+        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+
+        // Reserved regions: the device reports its own, the test's are
+        // headless only.
+        let mut folded = launch();
+        folded.reserved_regions = Some(Vec::new());
+        let error = check(&folded, &ios).unwrap_err();
+        assert!(
+            error.contains("`reservedRegions` is unsupported on --target ios"),
             "{error}"
         );
         assert_eq!(code_of(&error), Some(UNSUPPORTED));
@@ -1494,5 +1718,73 @@ mod tests {
             .collect();
         assert_eq!(left, [std::ffi::OsString::from("App.test.tsx.run.js")]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn import_specifier_uses_relative_paths_for_shared_roots() {
+        assert_eq!(
+            import_specifier(
+                Path::new("/home/me/app/.nsh/test/tests"),
+                Path::new("/home/me/app/tests/a.test.tsx"),
+            ),
+            "../../../tests/a.test.tsx"
+        );
+        assert_eq!(
+            import_specifier(
+                Path::new("/home/me/app/tests"),
+                Path::new("/home/me/app/tests/a.test.tsx"),
+            ),
+            "./a.test.tsx"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_specifier_keeps_native_unc_for_cross_root_targets() {
+        assert_eq!(
+            import_specifier(
+                Path::new(r"C:\Users\me\AppData\Local\Temp\nsh-testing\abc"),
+                Path::new(r"\\?\UNC\host.lan\data\repo\tests\a.test.tsx"),
+            ),
+            r"\\host.lan\data\repo\tests\a.test.tsx"
+        );
+        assert_eq!(
+            import_specifier(
+                Path::new(r"\\?\UNC\host.lan\data\app\.nsh\test\tests"),
+                Path::new(r"\\?\UNC\host.lan\data\app\tests\a.test.tsx"),
+            ),
+            "../../../tests/a.test.tsx"
+        );
+    }
+
+    #[cfg(feature = "bundle")]
+    #[test]
+    fn test_file_of_resolves_relative_imports_against_the_entry_directory() {
+        let dir = std::env::temp_dir().join(format!("nsh-test-file-of-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let test_file = dir.join("tests/Assets.test.ts");
+        let entry_dir = dir.join(".nsh/test/tests");
+        std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::write(&test_file, "").unwrap();
+        let entry = entry_dir.join("Assets.test.ts.run.js");
+        let spec = import_specifier(&entry_dir, &test_file);
+        assert!(
+            spec.starts_with("../"),
+            "expected relative specifier, got {spec}"
+        );
+        let encoded = serde_json::to_string(&spec).unwrap();
+        std::fs::write(
+            &entry,
+            format!(
+                "// Made by `nsh test`: runs the tests of Assets.test.ts.\nimport {encoded};\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            test_file_of(&entry).unwrap(),
+            dunce::canonicalize(&test_file).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

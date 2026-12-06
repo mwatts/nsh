@@ -121,8 +121,8 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::WebView => on::WEBVIEW,
             Tag::Video => on::VIDEO,
             Tag::InputAccessory => on::INPUT_ACCESSORY,
-            Tag::View => on::VIEW,
-            Tag::Shader => on::VIEW | on::SHADER,
+            Tag::View | Tag::GpuView => on::VIEW,
+            Tag::Shader => on::VIEW | on::SHADER | on::FILL,
             Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT,
             Tag::ShaderTransition => on::VIEW | on::SHADER | on::TRANSITION,
             Tag::ScreenEffect => on::SHADER | on::EFFECT,
@@ -189,7 +189,7 @@ pub trait HostValue: Sized {
     fn ts_type(types: &mut TsTypes) -> String;
 }
 
-/// Decodes a view's `captureKeys` (`"none"`, `"all"`, or an array of
+/// Decodes a view's `captureKeys` (`"none"`, `"all"`, `"text"`, or an array of
 /// keystroke strings) with the platform's `mod` convention: `apple` says
 /// `mod` is Command ([`crate::keymap::apple_keys`]).
 ///
@@ -209,9 +209,10 @@ pub fn decode_capture_keys<I: HostInput>(
         return match text.as_str() {
             "none" => Some(KeyCapture::None),
             "all" => Some(KeyCapture::All),
+            "text" => Some(KeyCapture::Text),
             other => {
                 cx.warn(format!(
-                    "captureKeys: expected \"none\", \"all\" or keystrokes, got {other:?}"
+                    "captureKeys: expected \"none\", \"all\", \"text\" or keystrokes, got {other:?}"
                 ));
                 None
             }
@@ -271,12 +272,16 @@ pub mod on {
     pub const EFFECT: u32 = 1 << 15;
     /// Shader transitions (`ShaderTransition`, `ScreenTransition`).
     pub const TRANSITION: u32 = 1 << 16;
+    /// `<Shader>` only (a shader that fills its box, not an effect or a
+    /// transition).
+    pub const FILL: u32 = 1 << 17;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
 
 /// The platform a prop is for: everywhere, or inside `ios={{…}}` /
-/// `android={{…}}` / `macos={{…}}` / `desktop={{…}}` / `web={{…}}`.
+/// `android={{…}}` / `macos={{…}}` / `windows={{…}}` / `desktop={{…}}` /
+/// `web={{…}}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
     /// Every platform.
@@ -287,6 +292,8 @@ pub enum Platform {
     Android,
     /// `macos={{…}}`.
     Macos,
+    /// `windows={{…}}`.
+    Windows,
     /// `desktop={{…}}` (macOS, Windows, Linux, desktop browsers).
     Desktop,
     /// `web={{…}}`.
@@ -389,6 +396,17 @@ impl HostValue for u32 {
     /// Negative numbers are 0, fractions are cut.
     fn decode<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Self> {
         input.as_number().map(|n| n.max(0.0) as u32)
+    }
+
+    fn ts_type(_: &mut TsTypes) -> String {
+        "number".into()
+    }
+}
+
+impl HostValue for u64 {
+    /// Negative numbers are 0, fractions are cut (a size in bytes).
+    fn decode<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Self> {
+        input.as_number().map(|n| n.max(0.0) as u64)
     }
 
     fn ts_type(_: &mut TsTypes) -> String {
@@ -535,6 +553,8 @@ export interface Modifiers {
   shift: boolean;
   /** Command on Apple platforms, the Windows / Super key elsewhere. */
   platform: boolean;
+  /** AltGr (the DOM's `getModifierState("AltGraph")`): the key's character came from the layout's AltGr level, so `control` and `alt` are held to type text, not for a shortcut. Set by key events on Windows; `false` elsewhere. */
+  altGraph: boolean;
 }
 
 /** A hardware key transition on the focused view: the payload of `onKeyDown` and `onKeyUp` (`nsh_core::KeyEvent`). */
@@ -548,6 +568,8 @@ export interface KeyEvent {
   repeat: boolean;
   /** The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observed as the DOM's `defaultPrevented` is; a listener cannot veto handling after the fact. */
   defaultPrevented: boolean;
+  /** When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran, so `up.timestamp - down.timestamp` is how long the key was held. On the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). The terminal, GPUI and synthetic input give the time the host received the key: a delay before that is not taken out, a wait for JS after it still is. */
+  timestamp: number;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */
@@ -560,10 +582,12 @@ export interface OverlayPosition {
   available: Size;
 }
 
-/** A drag: translation since the start and velocity (points / second). */
+/** A drag: where it started, translation since then and velocity (points / second). */
 export interface PanEvent {
   /** The system cancelled the drag rather than releasing it. */
   cancelled: boolean;
+  /** Where the finger (or the pointer) went down, in the surface (as a touch's `pageX` / `pageY`). */
+  origin: Point;
   /** How far the finger moved since the drag started. */
   translation: Point;
   /** How fast it moves, in points per second. */
@@ -674,6 +698,14 @@ export interface CaretEvent {
   pageBounds: Bounds;
 }
 
+/** One end of a selection across a list's items: `onSelectionChange`'s `anchor` and `focus`. */
+export interface TextSelectionEndpoint {
+  /** The item's key, as the list names it (`keyExtractor`, else the item's `key` or `id`, else its index). */
+  key: string;
+  /** Where the end is in the item's text, as a copy of the whole item gives it (UTF-16 units). */
+  offset: number;
+}
+
 /** What the user pasted into an input: the payload of `onPaste`. The platform read the clipboard as the user pasted; the app never reads it for this. */
 export interface PasteEvent {
   /** The plain text, `""` when there was none. */
@@ -682,8 +714,20 @@ export interface PasteEvent {
   html: string;
   /** Files with their bytes: images (a screenshot, an image copied from a page or an app), as `File`s an app can upload. */
   files: File[];
+  /** Files larger than the input's `pasteMaxSize`, whose bytes were not read: their names, types and sizes, so the app can tell the user. */
+  tooLarge: UnreadFile[];
   /** `file:` URLs of local files copied in a file manager (as `onFileDrop`'s). */
   uris: string[];
+}
+
+/** A pasted file whose bytes were not read (`PasteEvent.tooLarge`). */
+export interface UnreadFile {
+  /** Its name. */
+  name: string;
+  /** Its media type (`application/pdf`; `application/octet-stream` when unknown). */
+  type: string;
+  /** Its size in bytes. */
+  size: number;
 }
 
 /** A line of a laid-out text (in the text's content box). */
@@ -800,19 +844,19 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::FileDragEnter,
         on::ALL,
         "(e: { uris: string[]; mimeTypes: string[] }) => void",
-        "A local file drag entered this desktop destination with its offered file URLs and each one's MIME type by its name (`\"\"` when the name says none); no file is read. GTK waits for its file-list preload.",
+        "A local file drag entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`\"\"` when the name says none); no file is read. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows.",
     ),
     (
         EventKind::FileDragLeave,
         on::ALL,
         "() => void",
-        "A local file drag left this desktop destination.",
+        "A local file drag left this destination (desktops, iOS, Android and the Web).",
     ),
     (
         EventKind::FileDrop,
         on::ALL,
-        "(e: { uris: string[]; mimeTypes: string[]; pagePosition?: { x: number; y: number } }) => void",
-        "Local file URLs dropped on this desktop destination, with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates, on backends that know it (Linux).",
+        "(e: { uris: string[]; mimeTypes: string[]; pagePosition?: { x: number; y: number }; files: { file: File | null; name: string; type: string; size: number; status: \"read\" | \"tooLarge\" }[] }) => void",
+        "Local file URLs dropped on this destination (desktops, iOS, Android and the Web), with each one's MIME type by its name (`\"\"` when the name says none); `pagePosition`: where, in the window's coordinates as a mouse event's (macOS, Windows, Linux, iOS, Android and the Web; absent on the GPUI backend). On the Web `uris` is empty and `files` holds the dropped regular files with their contents (`status` `\"tooLarge\"` past 512 MiB a drop; at most 100); elsewhere `files` is empty.",
     ),
     (
         EventKind::Layout,
@@ -912,6 +956,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` for a web view where the platform shows none (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source).",
     ),
     (
+        EventKind::Error,
+        on::FILL,
+        "(e: { message: string }) => void",
+        "The device refused this fill's pipeline. Fires once for the current source.",
+    ),
+    (
         EventKind::LoadEnd,
         on::IMAGE,
         "() => void",
@@ -986,6 +1036,18 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "It lost the keyboard focus.",
     ),
     (
+        EventKind::FocusIn,
+        on::ALL,
+        "() => void",
+        "The keyboard focus came into it: onto it or a view inside it, from outside (it entered `focus-within`). Moving between the views inside it is no new coming in; the content of an overlay is inside the view the overlay is in. A panel notes where its focus is with it, to put it back later with `ref.focus()`.",
+    ),
+    (
+        EventKind::FocusOut,
+        on::ALL,
+        "() => void",
+        "The keyboard focus left it: from it or a view inside it to one outside, or to none (it left `focus-within`). A view removed with the focus inside it hears nothing.",
+    ),
+    (
         EventKind::SelectionChange,
         on::INPUT,
         "(e: { start: number; end: number; caret?: TextRect; firstRect?: TextRect }) => void",
@@ -994,14 +1056,14 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     (
         EventKind::SelectionChange,
         on::VIEW,
-        "(e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds }) => void",
-        "The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. Only the outermost selectable view of an area reports it.",
+        "(e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds; anchor?: TextSelectionEndpoint; focus?: TextSelectionEndpoint; dragging: boolean }) => void",
+        "The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. `anchor` (where the selection started) and `focus` (where it goes now, before `anchor` when the user selected backward) name the `List` item each end is in by its key, with the offset in that item's text, while something is selected and the end is in a list item. `dragging` is `true` while a pointer or selection-handle drag is still extending the selection, then flips to `false` once the drag ends. Only the outermost selectable view of an area reports it.",
     ),
     (
         EventKind::Paste,
         on::INPUT,
         "(e: PasteEvent) => void",
-        "The user pasted (the keyboard's shortcut, a menu's Paste, a keyboard's image): the text, images as `File`s, local files' `file:` URLs. It comes before the `onChange` of the text it inserts; `pasteBehavior` decides whether the input inserts the text (images and files never are).",
+        "The user pasted (the keyboard's shortcut, a menu's Paste, a keyboard's image): the text, images as `File`s (files larger than `pasteMaxSize` in `tooLarge`, unread), local files' `file:` URLs. It comes before the `onChange` of the text it inserts; `pasteBehavior` decides whether the input inserts the text (images and files never are).",
     ),
     (
         EventKind::CaretMove,
@@ -1025,7 +1087,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::KeyUp,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases.",
+        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released.",
     ),
     (
         EventKind::CompositionChange,
@@ -1074,7 +1136,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Cancel,
         on::OVERLAY,
         "() => void",
-        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). Closing is the app's.",
+        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
     ),
     (
         EventKind::DetentChange,
@@ -1090,7 +1152,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     ),
 ];
 
-/// The events no element's props declare: the root's (`BackHandler`,
+/// The events no element's props declare: the root's (`BackHandler`'s,
 /// `nsh/keymap`, dialogs, `Image.getSize`, clipboard reads, menus, `nsh/host`'s replies and events, links), the runtime's own (touches, insets, native
 /// components' events) and those whose payload a module makes
 /// (`List`'s viewable items, with the app's items).
@@ -1100,6 +1162,7 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::NativeEvent,
     EventKind::Dialog,
     EventKind::BackPress,
+    EventKind::BackProgress,
     EventKind::ImageInfo,
     EventKind::WebEvaluation,
     EventKind::WebViewReply,
@@ -1111,12 +1174,11 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::Host,
     EventKind::Pick,
     EventKind::OpenUrl,
+    EventKind::OpenAppSettings,
+    EventKind::ClipboardWrite,
     EventKind::ScreenColor,
-    EventKind::Share,
-    EventKind::AuthSession,
     EventKind::CanvasImage,
     EventKind::FileRequest,
-    EventKind::Speech,
     EventKind::Notification,
     EventKind::UrlScheme,
     EventKind::SecondInstance,
@@ -1126,6 +1188,11 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::KeyCommand,
     EventKind::Menu,
     EventKind::ViewableItemsChange,
+    // Text dropped on a Rust component (`RichEditor` inserts it).
+    EventKind::TextDrop,
+    // The keyboard's trackpad over a Rust component's input (`RichEditor`
+    // moves its caret).
+    EventKind::FloatingCursor,
     // `NavPage`'s `onDismiss` / `onBackPress` and `Dialog`'s `onClose` /
     // `onCancel` / `onOpenChange` / `onOpen`: the navigation's handlers
     // (`nsh-js` `navigation.rs`), declared with its components.
@@ -1157,6 +1224,7 @@ const GROUPS: &[(u32, &str, &str)] = &[
     (on::SHADER, "Shader", "shaders"),
     (on::EFFECT, "ShaderEffect", "shader effects"),
     (on::TRANSITION, "ShaderTransition", "shader transitions"),
+    (on::FILL, "ShaderFill", "`<Shader>`"),
     (on::INPUT_ACCESSORY, "InputAccessory", "input accessories"),
     (on::OVERLAY, "Overlay", "`<Overlay>`"),
 ];
@@ -1182,6 +1250,7 @@ pub fn declarations() -> String {
             (Platform::Ios, "IOS", " inside `ios={{…}}`"),
             (Platform::Android, "Android", " inside `android={{…}}`"),
             (Platform::Macos, "MacOS", " inside `macos={{…}}`"),
+            (Platform::Windows, "Windows", " inside `windows={{…}}`"),
             (Platform::Desktop, "Desktop", " inside `desktop={{…}}`"),
             (Platform::Web, "Web", " inside `web={{…}}`"),
         ] {

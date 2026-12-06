@@ -18,13 +18,12 @@ use nsh_base::{
 use nsh_core::{
     ApproxTextEngine, AttachmentAlignments, AttributedText, MountItem, NodeId, Size, TextEngine,
     TextLayout, TextLine,
-    element::Root,
     geometry::point,
     platform::{Environment, Idiom, Os},
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{Headless, Screen};
+use nsh_testing::{DragOptions, Headless, Screen};
 
 fn start<C: Component<Props = ()>>(idiom: Idiom) -> Headless {
     let viewport = Size::new(px(390.0), px(844.0));
@@ -36,7 +35,7 @@ fn start<C: Component<Props = ()>>(idiom: Idiom) -> Headless {
             idiom,
             ..Environment::default()
         },
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     let mut app = if idiom == Idiom::Terminal {
         Headless::start_with_text_engine(config, || TerminalText)
@@ -118,7 +117,7 @@ fn checkboxes_radios_and_switches_show_the_terminals_marks() {
     let mut app = start::<Marks>(Idiom::Terminal);
     // Agree unchecked, All mixed, Free checked, Pro not, Wi-Fi off.
     let shown = joined(&app);
-    for row in ["[ ] Agree", "[–] All", "(●) Free", "( ) Pro", "[ ] Wi-Fi"] {
+    for row in ["[ ] Agree", "[–] All", "[●] Free", "[ ] Pro", "[ ] Wi-Fi"] {
         assert!(shown.contains(row), "{row} not in {shown:?}");
     }
     app.press("text:Agree").unwrap();
@@ -130,7 +129,7 @@ fn checkboxes_radios_and_switches_show_the_terminals_marks() {
     })
     .unwrap();
     let shown = joined(&app);
-    for row in ["[✓] Agree", "[✓] All", "( ) Free", "(●) Pro", "[✓] Wi-Fi"] {
+    for row in ["[✓] Agree", "[✓] All", "[ ] Free", "[●] Pro", "[✓] Wi-Fi"] {
         assert!(shown.contains(row), "{row} not in {shown:?}");
     }
 }
@@ -159,7 +158,7 @@ fn the_marks_take_the_accent_when_on_and_are_muted_when_off() {
 fn outside_a_terminal_the_controls_show_no_marks() {
     let app = start::<Marks>(Idiom::Desktop);
     let shown = joined(&app);
-    for mark in ["[ ]", "[–]", "(●)", "( )", "[ ]"] {
+    for mark in ["[ ]", "[–]", "[●]", "[ ]"] {
         assert!(!shown.contains(mark), "{mark} in {shown:?}");
     }
     assert!(app.screen().shows("Agree"));
@@ -403,10 +402,11 @@ fn text_origins<C: Component<Props = ()>>() -> std::collections::HashMap<String,
         .collect()
 }
 
-/// [`ApproxTextEngine`] as a terminal lays text out: a line is one row
-/// whatever the style's line height, as the TUI's cell engine draws it,
-/// so a line `1.2 ×` its font tall stays one Cell where an explicit
-/// `lineHeight` (a text view's body, code, headings) would round up to two.
+/// [`ApproxTextEngine`] as a terminal lays text out: as the TUI's cell
+/// engine draws it, a line is one row whatever a span's or the root
+/// strut's line height. A line `1.2 ×` its font tall stays one Cell where
+/// an explicit `lineHeight` (a text view's body, code, headings) would
+/// round up to two.
 struct TerminalText;
 
 impl TextEngine for TerminalText {
@@ -422,6 +422,10 @@ impl TextEngine for TerminalText {
         alignments: &AttachmentAlignments,
     ) -> Self::Prepared {
         let mut text = text.clone();
+        if let Some(strut) = &mut text.paragraph_strut {
+            strut.line_height = Points::ZERO;
+            strut.line_height_multiple = 0.0;
+        }
         for span in &mut text.spans {
             span.style.line_height = Points::ZERO;
             span.style.line_height_multiple = 0.0;
@@ -456,6 +460,23 @@ impl TextEngine for TerminalText {
 
 /// Where each text is in the window in a terminal, its size with it.
 fn text_bounds<C: Component<Props = ()>>() -> std::collections::HashMap<String, Bounds<Points>> {
+    // A text shown twice (a day of two months) is where it shows.
+    let mut origins = std::collections::HashMap::new();
+    let mut shown = std::collections::HashSet::new();
+    for (t, origin, shows) in every_text_bounds::<C>() {
+        if shows || !shown.contains(&t) {
+            if shows {
+                shown.insert(t.clone());
+            }
+            origins.insert(t, origin);
+        }
+    }
+    origins
+}
+
+/// Every text in the window in a terminal (an image view as `<image>`),
+/// where it is and whether it shows.
+fn every_text_bounds<C: Component<Props = ()>>() -> Vec<(String, Bounds<Points>, bool)> {
     let viewport = Size::new(px(390.0), px(844.0));
     let config = EngineConfig {
         viewport,
@@ -472,13 +493,15 @@ fn text_bounds<C: Component<Props = ()>>() -> std::collections::HashMap<String, 
             cell: Some(Size::new(px(8.0), px(21.0))),
             ..Environment::default()
         },
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     let mut app = Headless::start_with_text_engine(config, || TerminalText).unwrap();
     type Seen = (
         std::collections::HashMap<NodeId, String>,
         std::collections::HashMap<NodeId, Bounds<Points>>,
         std::collections::HashMap<NodeId, NodeId>,
+        // Image views.
+        std::collections::HashSet<NodeId>,
     );
     let seen = Arc::new(Mutex::new(Seen::default()));
     let into = seen.clone();
@@ -494,6 +517,9 @@ fn text_bounds<C: Component<Props = ()>>() -> std::collections::HashMap<String, 
                 }
                 MountItem::Insert { parent, child, .. } => {
                     seen.2.insert(*child, *parent);
+                }
+                MountItem::Image { id, .. } => {
+                    seen.3.insert(*id);
                 }
                 _ => {}
             }
@@ -528,19 +554,12 @@ fn text_bounds<C: Component<Props = ()>>() -> std::collections::HashMap<String, 
             }
         }
     };
-    // A text shown twice (a day of two months) is where it shows.
-    let mut origins = std::collections::HashMap::new();
-    let mut shown = std::collections::HashSet::new();
-    for (id, t) in &seen.0 {
-        let (origin, shows) = at(*id);
-        if shows || !shown.contains(t) {
-            origins.insert(t.clone(), origin);
-            if shows {
-                shown.insert(t.clone());
-            }
-        }
-    }
-    origins
+    let images = seen.3.iter().map(|id| ("<image>".to_string(), at(*id)));
+    let texts = seen.0.iter().map(|(id, t)| (t.clone(), at(*id)));
+    images
+        .chain(texts)
+        .map(|(t, (origin, shows))| (t, origin, shows))
+        .collect()
 }
 
 #[test]
@@ -765,14 +784,31 @@ fn Picture() -> impl IntoElement {
     text_view().markdown("Intro.\n\n![Green mountains](https://example.com/a.png)\n\nAfter.")
 }
 
+/// Where `Intro.`, the block image and `After.` of `C` are.
+fn picture_rows<C: Component<Props = ()>>() -> (f32, Bounds<Points>, f32) {
+    let at = text_bounds::<C>();
+    let get = |t: &str| *at.get(t).unwrap_or_else(|| panic!("no {t} in {at:?}"));
+    (
+        get("Intro.").origin.y.0,
+        get("<image>"),
+        get("After.").origin.y.0,
+    )
+}
+
 #[test]
-fn a_terminals_block_image_reads_as_its_alt_text_on_a_line() {
-    let at = text_origins::<Picture>();
-    let row = |t: &str| at.get(t).unwrap_or_else(|| panic!("no {t} in {at:?}")).1;
-    // A line of its own, a blank row on each side as any block has.
-    let image = row("[Green mountains]");
-    assert!(image > row("Intro."), "{at:?}");
-    assert_eq!(image - row("Intro."), row("After.") - image, "{at:?}");
+fn a_terminals_block_image_is_a_picture_a_blank_row_from_the_blocks() {
+    // The terminal draws the picture in the image's box (or, where it
+    // cannot, its alt text there): the document keeps the image, not a
+    // line of text, a blank row on each side as any block has.
+    let (intro, image, after) = picture_rows::<Picture>();
+    assert_eq!(image.origin.y.0 - intro, 2.0 * CELL, "{image:?}");
+    assert_eq!(
+        after - (image.origin.y.0 + image.size.height.0),
+        CELL,
+        "{image:?}"
+    );
+    let at = text_bounds::<Picture>();
+    assert!(!at.contains_key("[Green mountains]"), "{at:?}");
 }
 
 /// The same with an image without alt text.
@@ -782,14 +818,20 @@ fn Unlabeled() -> impl IntoElement {
 }
 
 #[test]
-fn a_terminal_leaves_out_an_image_without_alt_text_and_its_row() {
-    let at = text_origins::<Unlabeled>();
-    let row = |t: &str| at.get(t).unwrap_or_else(|| panic!("no {t} in {at:?}")).1;
-    assert!(!at.keys().any(|t| t.contains('[')), "{at:?}");
-    // One blank row from Intro to Next, as from Next to After.
+fn a_terminals_image_without_alt_text_keeps_its_place() {
+    // Drawn as any picture: nothing to read, but the picture shows, a
+    // blank row from the blocks around it.
+    let at = text_bounds::<Unlabeled>();
+    let get = |t: &str| *at.get(t).unwrap_or_else(|| panic!("no {t} in {at:?}"));
+    let image = get("<image>");
     assert_eq!(
-        row("Next.") - row("Intro."),
-        row("After.") - row("Next."),
+        image.origin.y.0 - get("Intro.").origin.y.0,
+        2.0 * CELL,
+        "{at:?}"
+    );
+    assert_eq!(
+        get("Next.").origin.y.0 - (image.origin.y.0 + image.size.height.0),
+        CELL,
         "{at:?}"
     );
 }
@@ -890,6 +932,33 @@ fn a_terminals_code_block_is_a_band_as_wide_as_its_longest_line_under_its_langua
         long.origin.x.0 + long.size.width.0 <= view - COLUMN,
         "{at:?}"
     );
+}
+
+/// A code block whose language the app names itself, in a header of its
+/// own around the view (the view shows only the code, highlighted by its
+/// language).
+#[component]
+fn OwnHeader() -> impl IntoElement {
+    view().child(text("Python · 2 lines")).child(
+        text_view()
+            .code_block_language_label(false)
+            .markdown("```python\nprint(1)\nprint(2)\n```"),
+    )
+}
+
+#[test]
+fn a_code_block_shows_no_language_label_where_the_app_names_it() {
+    let at = text_bounds::<OwnHeader>();
+    assert!(!at.iter().any(|(t, _)| t == " python "), "{at:?}");
+    // The code right under the app's header, still its band.
+    let header = at["Python · 2 lines"];
+    let code = at
+        .iter()
+        .find(|(t, _)| t.starts_with("print(1)"))
+        .unwrap_or_else(|| panic!("{at:?}"))
+        .1;
+    assert_eq!(code.origin.y.0 - header.origin.y.0, CELL, "{at:?}");
+    assert_eq!(code.origin.x.0 - header.origin.x.0, COLUMN, "{at:?}");
 }
 
 /// A table too wide for the view: a short column and a long one.
@@ -1112,7 +1181,12 @@ fn a_color_slider_is_a_row_of_its_colors_with_a_thumb() {
     assert_eq!(app.screen().count("label:Hue").unwrap(), 1);
     // A drag to the start picks the smallest hue, its thumb on the first
     // Cell; End the largest, on the last.
-    app.drag("label:Hue", point(px(-400.0), px(0.0))).unwrap();
+    app.drag(
+        "label:Hue",
+        point(px(-400.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
     let wait = Duration::from_secs(1);
     app.wait_until("the thumb at the start", wait, |s| {
         hue_track(s).starts_with('│')
@@ -1252,7 +1326,7 @@ fn a_color_area_fills_its_width_and_its_rows_with_cells() {
             cell: Some(Size::new(px(8.0), px(21.0))),
             ..Environment::default()
         },
-        ..EngineConfig::new(Root::of::<WideArea>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<WideArea>())
     };
     let mut app = Headless::start(config).unwrap();
     app.first_render().unwrap();
@@ -1289,7 +1363,7 @@ fn a_checkboxs_children_keep_their_column_beside_the_mark() {
             idiom: Idiom::Terminal,
             ..Environment::default()
         },
-        ..EngineConfig::new(Root::of::<Choice>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<Choice>())
     };
     let mut app = Headless::start(config).unwrap();
     // Each text's frame, in its parent, as the batches set it.
@@ -1357,7 +1431,7 @@ fn backgrounds<C: Component<Props = ()>>(idiom: Idiom) -> Vec<nsh_core::Color> {
             idiom,
             ..Environment::default()
         },
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     let mut app = Headless::start(config).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1521,7 +1595,7 @@ fn a_terminals_diff_cuts_every_line_alike() {
             cell: Some(Size::new(px(8.0), px(16.0))),
             ..Environment::default()
         },
-        ..EngineConfig::new(Root::of::<LongDiff>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<LongDiff>())
     };
     let mut app = Headless::start(config).unwrap();
     let lines = Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -1573,4 +1647,75 @@ fn a_terminals_masked_code_shows_a_dot_a_digit_and_a_slot_an_empty_cell() {
         2,
         "{shown:?}"
     );
+}
+
+/// Three selects 18 Cells wide: two the app makes the trigger of (a band
+/// with a Cell of padding each side), of values of different lengths, and
+/// one showing its own content, a title too long for it.
+#[component]
+fn SizedSelects() -> impl IntoElement {
+    let items = || {
+        vec![
+            SelectItem::new("en", "English"),
+            SelectItem::new("auto", "Auto"),
+            SelectItem::new("long", "English (United Kingdom)"),
+        ]
+    };
+    let band = |word: &'static str| view().px(px(8.0)).child(text(word));
+    view()
+        .child(
+            select()
+                .items(items())
+                .value("en")
+                .trigger(band("English"))
+                .w(px(18.0 * COLUMN)),
+        )
+        .child(
+            select()
+                .items(items())
+                .value("auto")
+                .trigger(band("Auto"))
+                .w(px(18.0 * COLUMN)),
+        )
+        .child(select().items(items()).value("long").w(px(18.0 * COLUMN)))
+}
+
+#[test]
+fn a_terminals_select_trigger_is_as_wide_as_the_select() {
+    let every = every_text_bounds::<SizedSelects>();
+    let get = |label: &str| {
+        every
+            .iter()
+            .find(|(t, _, shows)| t == label && *shows)
+            .map(|(_, b, _)| *b)
+            .unwrap_or_else(|| panic!("no {label} in {every:?}"))
+    };
+    let (english, auto, long) = (get("English"), get("Auto"), get("English (United Kingdom)"));
+    // The selects' left edge: the apps' texts a Cell of padding in, base's
+    // own from it.
+    let start = long.origin.x.0;
+    assert_eq!(english.origin.x.0 - COLUMN, start, "{every:?}");
+    assert_eq!(auto.origin.x.0 - COLUMN, start, "{every:?}");
+    // Every arrow on the Cell before its select's last, a row each: the
+    // trigger is as wide as the select, not as its value, so the arrows
+    // of a column of selects line up.
+    let mut arrows = every
+        .iter()
+        .filter(|(t, _, shows)| t == terminal::SELECT_ARROW.trim_start() && *shows)
+        .map(|(_, b, _)| (b.origin.y.0, b.origin.x.0))
+        .collect::<Vec<_>>();
+    arrows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = start + 16.0 * COLUMN;
+    assert_eq!(
+        arrows,
+        vec![
+            (english.origin.y.0, at),
+            (auto.origin.y.0, at),
+            (long.origin.y.0, at)
+        ],
+        "{every:?}"
+    );
+    // Base's own content stops before the arrow's slot.
+    let end = long.origin.x.0 + long.size.width.0;
+    assert!(end <= start + 15.0 * COLUMN, "{end} {every:?}");
 }

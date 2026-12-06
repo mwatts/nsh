@@ -17,6 +17,7 @@ use nsh_core::{
     Command, EventKind, NodeId, Op, Prop, Tag,
     geometry::{Percentage, Points},
     list_diff::ListDiff,
+    selection::ListItemKey,
 };
 use rquickjs::qjs;
 use rustc_hash::FxHashMap;
@@ -65,6 +66,8 @@ const FORWARDED: &[&str] = &[
     "scrollable",
     "bounces",
     "scrollsToTop",
+    "smoothWheel",
+    "wheelLineHeight",
     "contentInset",
     "scrollbarInset",
     "contentOffset",
@@ -194,16 +197,24 @@ fn get(cx: *mut JsContext, obj: JsValue, key: &str) -> JsValue {
 }
 
 fn has(cx: *mut JsContext, obj: JsValue, key: &str) -> bool {
+    has_prop(cx, obj, key).unwrap_or(false)
+}
+
+fn has_prop(cx: *mut JsContext, obj: JsValue, key: &str) -> Result<bool, JsValue> {
     // SAFETY: as `get`.
     unsafe {
         if !qjs::JS_IsObject(obj) {
-            return false;
+            return Ok(false);
         }
         let k = CString::new(key).unwrap_or_default();
         let atom = qjs::JS_NewAtom(cx, k.as_ptr());
         let r = qjs::JS_HasProperty(cx, obj, atom);
         qjs::JS_FreeAtom(cx, atom);
-        r == 1
+        if r < 0 {
+            Err(qjs::JS_EXCEPTION)
+        } else {
+            Ok(r == 1)
+        }
     }
 }
 
@@ -319,10 +330,13 @@ pub(crate) fn render(cx: *mut JsContext, props: JsValue) -> Result<JsValue, JsVa
             }
         }
     }
-    if has(cx, props, "empty") {
+    let items = lists(cx).map.borrow().get(&id).map(|d| d.items);
+    if has(cx, props, "empty")
+        && let Some(items) = items
+    {
         // SAFETY: a placeholder for the empty cell's state (owner, node).
         let state = unsafe { qjs::JS_NewArray(cx) };
-        let func = native(cx, empty_run, 0, &mut [node, props, state]);
+        let func = native(cx, empty_run, 0, &mut [node, props, state, items]);
         unsafe { qjs::JS_FreeValue(cx, state) };
         let r = reactive::render_effect(cx, func);
         unsafe { qjs::JS_FreeValue(cx, r) };
@@ -553,15 +567,23 @@ unsafe extern "C" fn items_run(
                         }
                         None => Vec::new(),
                     };
-                for index in indices {
-                    // Where the cell's row is now (a removed row's cell keeps
-                    // its index until it is bound).
-                    if let Some(i) = reactive::peek_number(cx, index)
-                        && i >= 0.0
-                        && let Some((moved, _)) = diff.new_index(i as u32)
-                        && moved != i as u32
+                // Where each cell's row is now (a removed row's cell keeps
+                // its index until it is bound), found for all the cells in
+                // one pass over the runs: after a sort there is a run per row.
+                let olds: Vec<Option<u32>> = indices
+                    .iter()
+                    .map(|&index| {
+                        reactive::peek_number(cx, index)
+                            .filter(|&i| i >= 0.0)
+                            .map(|i| i as u32)
+                    })
+                    .collect();
+                let news = new_indices_of(&diff, &olds);
+                for ((index, old), new) in indices.into_iter().zip(olds).zip(news) {
+                    if let (Some(old), Some(new)) = (old, new)
+                        && new != old
                     {
-                        reactive::set_signal(cx, index, qjs::JS_NewFloat64(moved as f64));
+                        reactive::set_signal(cx, index, qjs::JS_NewFloat64(new as f64));
                     }
                     qjs::JS_FreeValue(cx, index);
                 }
@@ -569,6 +591,36 @@ unsafe extern "C" fn items_run(
         }
         next
     }
+}
+
+/// The new index of each of `olds` (old row indices) under `diff`, `None`
+/// for a row removed or no row: [`ListDiff::new_index`] for them all in one
+/// pass over the runs, O(runs × log olds) instead of O(runs × olds).
+fn new_indices_of(diff: &ListDiff, olds: &[Option<u32>]) -> Vec<Option<u32>> {
+    let mut out = vec![None; olds.len()];
+    let mut sorted: Vec<(u32, usize)> = olds
+        .iter()
+        .enumerate()
+        .filter_map(|(n, old)| Some(((*old)?, n)))
+        .collect();
+    if sorted.is_empty() {
+        return out;
+    }
+    sorted.sort_unstable();
+    let mut at = 0;
+    for run in diff.runs() {
+        if let Some(from) = run.from() {
+            let start = sorted.partition_point(|&(old, _)| old < from);
+            for &(old, n) in &sorted[start..] {
+                if old >= from + run.len() {
+                    break;
+                }
+                out[n] = Some(at + old - from);
+            }
+        }
+        at += run.len();
+    }
+    out
 }
 
 /// What `===` compares a row's key by, where it can be looked up: a string
@@ -855,6 +907,14 @@ fn extra_cell(cx: *mut JsContext, id: NodeId, role: &str, key: &str) -> Result<u
 /// A JS value freed when dropped.
 struct Guard(*mut JsContext, JsValue);
 
+impl Guard {
+    fn into_raw(self) -> JsValue {
+        let value = self.1;
+        std::mem::forget(self);
+        value
+    }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         // SAFETY: ours.
@@ -877,10 +937,13 @@ unsafe extern "C" fn empty_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values; values got are freed.
+    // SAFETY: four data values; values got are freed.
     unsafe {
-        let (list, props, state) = (*data, *data.add(1), *data.add(2));
-        let each = get(cx, props, "each");
+        let (list, props, state, items) = (*data, *data.add(1), *data.add(2), *data.add(3));
+        let each = qjs::JS_Call(cx, items, UNDEFINED, 0, ptr::null_mut());
+        if qjs::JS_IsException(each) {
+            return each;
+        }
         let empty = length(cx, each) == 0;
         qjs::JS_FreeValue(cx, each);
         let shown = length(cx, state) > 0;
@@ -951,18 +1014,25 @@ pub(crate) fn bind(
     let mut failed = false;
     reactive::batch_with(cx, || {
         for &(slot, index) in binds {
-            let existing = lists(cx)
-                .map
-                .borrow()
-                .get(&list)
-                .and_then(|d| d.cells.get(slot as usize))
-                .and_then(|c| c.as_ref().map(|c| c.index));
+            let existing = {
+                let map = lists(cx).map.borrow();
+                let Some(d) = map.get(&list) else {
+                    break;
+                };
+                d.cells
+                    .get(slot as usize)
+                    .and_then(|c| c.as_ref().map(|c| c.index))
+            };
             match existing {
                 Some(signal) => {
                     if reactive::peek_number(cx, signal) != Some(index as f64) {
                         reactive::set_signal(cx, signal, qjs::JS_NewFloat64(index as f64));
                     }
                 }
+                // The data shrank after the core asked for this row: a new
+                // cell has no previous item to fall back on, so make none.
+                // The core unbinds the slot once it sees the new count.
+                None if !in_range(cx, list, index) => {}
                 None => {
                     if let Err(e) = make_cell(cx, list, slot, index) {
                         // SAFETY: the pending exception is reported below.
@@ -995,77 +1065,135 @@ pub(crate) fn bind(
     Some(if failed { Err(()) } else { Ok(()) })
 }
 
+/// Whether `index` is within the list's current data.
+fn in_range(cx: *mut JsContext, list: NodeId, index: u32) -> bool {
+    let Some(items) = lists(cx).map.borrow().get(&list).map(|d| d.items) else {
+        return false;
+    };
+    // SAFETY: the items getter, called untracked; the result is freed.
+    let each = reactive::untracked_with(cx, || unsafe {
+        qjs::JS_Call(cx, items, UNDEFINED, 0, ptr::null_mut())
+    });
+    let len = length(cx, each);
+    unsafe { qjs::JS_FreeValue(cx, each) };
+    (index as i64) < len
+}
+
 /// A new cell for `slot`, showing item `first`.
 fn make_cell(cx: *mut JsContext, list: NodeId, slot: u32, first: u32) -> Result<(), JsValue> {
+    // SAFETY: duplicate the list's owned JS handles before running user code
+    // so mid-render list disposal cannot free props/items/list_node while this
+    // call is still on the stack.
     let (props, items, list_node, owner) = {
         let map = lists(cx).map.borrow();
-        let d = &map[&list];
-        (d.props, d.items, d.node, d.owner)
+        let Some(d) = map.get(&list) else {
+            return Ok(());
+        };
+        unsafe {
+            (
+                Guard(cx, qjs::JS_DupValue(cx, d.props)),
+                Guard(cx, qjs::JS_DupValue(cx, d.items)),
+                Guard(cx, qjs::JS_DupValue(cx, d.node)),
+                d.owner,
+            )
+        }
     };
     let mut made = None;
     let (root, r) = reactive::with_root_under(cx, owner, || -> Result<(), JsValue> {
-        let index = reactive::new_signal(cx, qjs::JS_NewFloat64(first as f64));
-        let item_fn = native(cx, item_run, 0, &mut [items, index]);
-        let item = reactive::memo(cx, item_fn, false);
+        let index = Guard(
+            cx,
+            reactive::new_signal(cx, qjs::JS_NewFloat64(first as f64)),
+        );
+        let item_fn = native(cx, item_run, 0, &mut [items.1, index.1]);
+        let item = Guard(cx, reactive::memo(cx, item_fn, false));
+        // The eager item memo can read a getter on `each[first]` that disposes the list.
+        if !lists(cx).map.borrow().contains_key(&list) {
+            return Ok(());
+        }
         let cell = dom::create_element(cx, Tag::Cell)?;
-        made = Some((cell, index));
+        let index_val = index.into_raw();
+        made = Some((cell, index_val));
         set(cx, cell, "slot", qjs::JS_NewFloat64(slot as f64))?;
-        dom::insert_node(cx, list_node, cell, None)?;
-        let children = get(cx, props, "children");
-        let mut args = [item, index];
+        dom::insert_node(cx, list_node.1, cell, None)?;
+        let children = Guard(cx, get(cx, props.1, "children"));
+        if unsafe { qjs::JS_IsException(children.1) } {
+            return Err(children.1);
+        }
+        if !lists(cx).map.borrow().contains_key(&list) {
+            return Ok(());
+        }
+        let mut args = [item.1, index_val];
         // SAFETY: the row function, called untracked; values are freed.
-        let content = reactive::untracked_with(cx, || unsafe {
-            qjs::JS_Call(cx, children, UNDEFINED, 2, args.as_mut_ptr())
-        });
-        unsafe {
-            qjs::JS_FreeValue(cx, children);
-            qjs::JS_FreeValue(cx, item);
-            if qjs::JS_IsException(content) {
-                return Err(content);
+        let content = Guard(
+            cx,
+            reactive::untracked_with(cx, || unsafe {
+                qjs::JS_Call(cx, children.1, UNDEFINED, 2, args.as_mut_ptr())
+            }),
+        );
+        drop(children);
+        drop(item);
+        if unsafe { qjs::JS_IsException(content.1) } {
+            return Err(content.1);
+        }
+        // Rendering the row can dispose the list and free its state.
+        if !lists(cx).map.borrow().contains_key(&list) {
+            return Ok(());
+        }
+        let has_separator = has_prop(cx, props.1, "separator")?;
+        if !lists(cx).map.borrow().contains_key(&list) {
+            return Ok(());
+        }
+        if has_separator {
+            // SAFETY: a placeholder for the separator once made.
+            let holder = Guard(cx, unsafe { qjs::JS_NewArray(cx) });
+            let owner = qjs::JS_NewFloat64(reactive::current_owner(cx) as f64);
+            let list_id = qjs::JS_NewFloat64(list as f64);
+            let between = Guard(
+                cx,
+                native(
+                    cx,
+                    separated_run,
+                    0,
+                    &mut [
+                        content.1, props.1, index_val, holder.1, owner, items.1, list_id,
+                    ],
+                ),
+            );
+            dom::insert_value_at(cx, cell, between.1, None)
+        } else {
+            dom::insert_value_at(cx, cell, content.1, None)
+        }
+    });
+    match made {
+        Some((node, index)) => {
+            let mut map = lists(cx).map.borrow_mut();
+            match map.get_mut(&list) {
+                Some(d) => {
+                    let slot = slot as usize;
+                    if d.cells.len() <= slot {
+                        d.cells.resize_with(slot + 1, || None);
+                    }
+                    d.cells[slot] = Some(Cell {
+                        node,
+                        index,
+                        owner: root,
+                    });
+                }
+                None => {
+                    drop(map);
+                    // Dispose the cell's standalone reactive root so cleanups
+                    // registered before disposal run and memos do not leak.
+                    reactive::dispose_owner(cx, root);
+                    // SAFETY: ours (the list went meanwhile).
+                    unsafe {
+                        qjs::JS_FreeValue(cx, node);
+                        qjs::JS_FreeValue(cx, index);
+                    }
+                }
             }
         }
-        let r = if has(cx, props, "separator") {
-            // SAFETY: a placeholder for the separator once made.
-            let holder = unsafe { qjs::JS_NewArray(cx) };
-            let owner = qjs::JS_NewFloat64(reactive::current_owner(cx) as f64);
-            let between = native(
-                cx,
-                separated_run,
-                0,
-                &mut [content, props, index, holder, owner],
-            );
-            unsafe { qjs::JS_FreeValue(cx, holder) };
-            let r = dom::insert_value_at(cx, cell, between, None);
-            unsafe { qjs::JS_FreeValue(cx, between) };
-            r
-        } else {
-            dom::insert_value_at(cx, cell, content, None)
-        };
-        unsafe { qjs::JS_FreeValue(cx, content) };
-        r
-    });
-    if let Some((node, index)) = made {
-        let mut map = lists(cx).map.borrow_mut();
-        match map.get_mut(&list) {
-            Some(d) => {
-                let slot = slot as usize;
-                if d.cells.len() <= slot {
-                    d.cells.resize_with(slot + 1, || None);
-                }
-                d.cells[slot] = Some(Cell {
-                    node,
-                    index,
-                    owner: root,
-                });
-            }
-            None => {
-                drop(map);
-                // SAFETY: ours (the list went meanwhile).
-                unsafe {
-                    qjs::JS_FreeValue(cx, node);
-                    qjs::JS_FreeValue(cx, index);
-                }
-            }
+        None => {
+            reactive::dispose_owner(cx, root);
         }
     }
     r
@@ -1110,41 +1238,89 @@ unsafe extern "C" fn separated_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: five data values; values got are freed or returned.
+    // SAFETY: seven data values; values got are freed or returned.
     unsafe {
-        let (content, props, index, holder) = (*data, *data.add(1), *data.add(2), *data.add(3));
+        let (content, props, index, holder, items, list_val) = (
+            *data,
+            *data.add(1),
+            *data.add(2),
+            *data.add(3),
+            *data.add(5),
+            *data.add(6),
+        );
+        let mut list_id = 0f64;
+        qjs::JS_ToFloat64(cx, &mut list_id, list_val);
+        let list = list_id as NodeId;
+        if !lists(cx).map.borrow().contains_key(&list) {
+            return UNDEFINED;
+        }
         let i = qjs::JS_Call(cx, index, UNDEFINED, 0, ptr::null_mut());
         let mut n = 0f64;
         qjs::JS_ToFloat64(cx, &mut n, i);
         qjs::JS_FreeValue(cx, i);
-        let each = get(cx, props, "each");
+        let each = qjs::JS_Call(cx, items, UNDEFINED, 0, ptr::null_mut());
+        if qjs::JS_IsException(each) {
+            return each;
+        }
         let len = length(cx, each);
         qjs::JS_FreeValue(cx, each);
-        let component = get(cx, props, "separator");
-        let shown =
-            (n as i64) < len - 1 && !qjs::JS_IsNull(component) && !qjs::JS_IsUndefined(component);
+        if !lists(cx).map.borrow().contains_key(&list) {
+            return UNDEFINED;
+        }
+        let component = Guard(cx, get(cx, props, "separator"));
+        if qjs::JS_IsException(component.1) {
+            return component.1;
+        }
+        // The `separator` getter can dispose the list and destroy this cell's
+        // owner; never re-enter a disposed owner or evaluate deferred content.
+        if !lists(cx).map.borrow().contains_key(&list) {
+            return UNDEFINED;
+        }
+        let shown = (n as i64) < len - 1
+            && !qjs::JS_IsNull(component.1)
+            && !qjs::JS_IsUndefined(component.1);
         if !shown {
-            qjs::JS_FreeValue(cx, component);
             return qjs::JS_DupValue(cx, content);
         }
         let mut separator = qjs::JS_GetPropertyUint32(cx, holder, 0);
         if qjs::JS_IsUndefined(separator) {
             let mut owner = 0f64;
             qjs::JS_ToFloat64(cx, &mut owner, *data.add(4));
-            qjs::JS_FreeValue(cx, component);
+            drop(component);
             // The cached separator lives with the cell, not this rerunning
             // computation: so does what its getter makes (an `<If>`'s memo).
             separator = nsh_core::reactive::with_owner(reactive::Js(cx), owner as u32, || {
-                slot(cx, get(cx, props, "separator"))
+                let next = get(cx, props, "separator");
+                if qjs::JS_IsException(next) {
+                    return next;
+                }
+                if !lists(cx).map.borrow().contains_key(&list) {
+                    qjs::JS_FreeValue(cx, next);
+                    return UNDEFINED;
+                }
+                slot(cx, next)
             });
             if qjs::JS_IsException(separator) {
                 return separator;
             }
+            if !lists(cx).map.borrow().contains_key(&list) {
+                qjs::JS_FreeValue(cx, separator);
+                return UNDEFINED;
+            }
             qjs::JS_SetPropertyUint32(cx, holder, 0, qjs::JS_DupValue(cx, separator));
         } else {
-            qjs::JS_FreeValue(cx, component);
+            drop(component);
         }
         let inverted = get(cx, props, "inverted");
+        if qjs::JS_IsException(inverted) {
+            qjs::JS_FreeValue(cx, separator);
+            return inverted;
+        }
+        if !lists(cx).map.borrow().contains_key(&list) {
+            qjs::JS_FreeValue(cx, inverted);
+            qjs::JS_FreeValue(cx, separator);
+            return UNDEFINED;
+        }
         let inverted_now = reactive::untracked_with(cx, || qjs::JS_ToBool(cx, inverted) == 1);
         qjs::JS_FreeValue(cx, inverted);
         let mut pair = if inverted_now {
@@ -1260,7 +1436,7 @@ unsafe extern "C" fn report_later(
 /// Calls `onViewableItemsChange` with the items now viewable and those
 /// that changed, unless the range is the one reported last.
 fn report(cx: *mut JsContext, id: NodeId) -> JsValue {
-    let (props, (first, last), (prev_first, prev_last)) = {
+    let (props, items, (first, last), (prev_first, prev_last)) = {
         let mut map = lists(cx).map.borrow_mut();
         let Some(d) = map.get_mut(&id) else {
             return UNDEFINED;
@@ -1271,36 +1447,29 @@ fn report(cx: *mut JsContext, id: NodeId) -> JsValue {
         let r = (
             // SAFETY: a dup for the reads below.
             unsafe { qjs::JS_DupValue(cx, d.props) },
+            unsafe { qjs::JS_DupValue(cx, d.items) },
             d.latest,
             d.reported,
         );
         d.reported = d.latest;
         r
     };
-    let each = get(cx, props, "each");
+    let each = reactive::untracked_with(cx, || unsafe {
+        qjs::JS_Call(cx, items, UNDEFINED, 0, ptr::null_mut())
+    });
+    // SAFETY: `items` was duped above; free it before returning early on error.
+    unsafe { qjs::JS_FreeValue(cx, items) };
+    if unsafe { qjs::JS_IsException(each) } {
+        unsafe { qjs::JS_FreeValue(cx, props) };
+        return each;
+    }
     let key_of = get(cx, props, "keyExtractor");
     let len = length(cx, each);
     // SAFETY: tokens are new objects; values got are freed or moved.
     let token = |index: i64, viewable: bool| -> JsValue {
         unsafe {
             let item = qjs::JS_GetPropertyInt64(cx, each, index);
-            let key = if qjs::JS_IsFunction(cx, key_of) {
-                let mut args = [item, qjs::JS_NewFloat64(index as f64)];
-                qjs::JS_Call(cx, key_of, UNDEFINED, 2, args.as_mut_ptr())
-            } else {
-                let mut k = get(cx, item, "key");
-                if qjs::JS_IsUndefined(k) || qjs::JS_IsNull(k) {
-                    qjs::JS_FreeValue(cx, k);
-                    k = get(cx, item, "id");
-                }
-                if qjs::JS_IsUndefined(k) || qjs::JS_IsNull(k) {
-                    qjs::JS_FreeValue(cx, k);
-                    k = qjs::JS_NewFloat64(index as f64);
-                }
-                let s = qjs::JS_ToString(cx, k);
-                qjs::JS_FreeValue(cx, k);
-                s
-            };
+            let key = named_key(cx, key_of, item, index);
             let o = qjs::JS_NewObject(cx);
             qjs::JS_SetPropertyStr(cx, o, c"item".as_ptr(), item);
             qjs::JS_SetPropertyStr(cx, o, c"key".as_ptr(), key);
@@ -1367,6 +1536,87 @@ fn report(cx: *mut JsContext, id: NodeId) -> JsValue {
     }
 }
 
+/// The key item `item` at `index` goes by in the events that name items
+/// (`onViewableItemsChange`'s tokens, `onSelectionChange`'s ends): the
+/// list's `keyExtractor`'s (`key_of`), else the item's `key` or `id`, else
+/// its index, as a string. `item` is borrowed; the result is the caller's
+/// (an exception when `keyExtractor` throws).
+///
+/// # Safety
+///
+/// `key_of` and `item` are live values of `cx`.
+unsafe fn named_key(cx: *mut JsContext, key_of: JsValue, item: JsValue, index: i64) -> JsValue {
+    // SAFETY: the caller's live values; values got are freed or returned.
+    unsafe {
+        if qjs::JS_IsFunction(cx, key_of) {
+            let mut args = [item, qjs::JS_NewFloat64(index as f64)];
+            return qjs::JS_Call(cx, key_of, UNDEFINED, 2, args.as_mut_ptr());
+        }
+        let mut k = get(cx, item, "key");
+        if qjs::JS_IsUndefined(k) || qjs::JS_IsNull(k) {
+            qjs::JS_FreeValue(cx, k);
+            k = get(cx, item, "id");
+        }
+        if qjs::JS_IsUndefined(k) || qjs::JS_IsNull(k) {
+            qjs::JS_FreeValue(cx, k);
+            k = qjs::JS_NewFloat64(index as f64);
+        }
+        let s = qjs::JS_ToString(cx, k);
+        qjs::JS_FreeValue(cx, k);
+        s
+    }
+}
+
+/// What row `index` of list `list` is called ([`named_key`]): where a
+/// selection across the list's items starts and ends
+/// (`onSelectionChange`'s `anchor` and `focus`).
+/// [`ListItemKey::NotMine`] for a list that is not the runtime's;
+/// [`ListItemKey::Failed`] for a row past the items or a key that is
+/// neither a string nor a number. `Err` when reading the items or
+/// `keyExtractor` threw: the exception is pending, for the caller to
+/// report.
+pub(crate) fn row_key(cx: *mut JsContext, list: NodeId, index: u32) -> Result<ListItemKey, ()> {
+    let Some((props, items)) = lists(cx)
+        .map
+        .borrow()
+        .get(&list)
+        .map(|d| (d.props, d.items))
+    else {
+        return Ok(ListItemKey::NotMine);
+    };
+    let index = i64::from(index);
+    // SAFETY: the list's values are duplicated before the calls, which may
+    // run JS that drops the list; values got are freed.
+    unsafe {
+        let props = qjs::JS_DupValue(cx, props);
+        let items = qjs::JS_DupValue(cx, items);
+        let each = reactive::untracked_with(cx, || {
+            qjs::JS_Call(cx, items, UNDEFINED, 0, ptr::null_mut())
+        });
+        let key = if qjs::JS_IsException(each) || index >= length(cx, each) {
+            UNDEFINED
+        } else {
+            let key_of = get(cx, props, "keyExtractor");
+            let item = qjs::JS_GetPropertyInt64(cx, each, index);
+            let key = reactive::untracked_with(cx, || named_key(cx, key_of, item, index));
+            qjs::JS_FreeValue(cx, item);
+            qjs::JS_FreeValue(cx, key_of);
+            key
+        };
+        let named = if qjs::JS_IsException(each) || qjs::JS_IsException(key) {
+            Err(())
+        } else if qjs::JS_IsString(key) || qjs::JS_IsNumber(key) {
+            Ok(dom::string_arg(cx, key).map_or(ListItemKey::Failed, ListItemKey::Named))
+        } else {
+            Ok(ListItemKey::Failed)
+        };
+        for v in [key, each, items, props] {
+            qjs::JS_FreeValue(cx, v);
+        }
+        named
+    }
+}
+
 /// `nsh`'s `List` (its tags compile to `nsh:rt`'s `list`, the same
 /// function).
 pub(crate) const EXPORTS: &[crate::modules::Item] = &[(
@@ -1423,7 +1673,8 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
    * Short content stays at the top. Takes precedence over initialScrollIndex. */
   initialScrollAtEnd?: boolean;
   /** The item's key: changes are matched by it, so a row that moves keeps its cell (default: the item's
-   * identity), and `onViewableItemsChange` tokens name the item by it (default: `item.key`, `item.id`, or the index). */
+   * identity), and `onViewableItemsChange` tokens and the `anchor` and `focus` of a selectable view's
+   * `onSelectionChange` name the item by it (default: `item.key`, `item.id`, or the index). */
   keyExtractor?: (item: T, index: number) => string;
   onViewableItemsChange?: (info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void;
   style?: StyleProp<ViewStyle>;
@@ -1460,6 +1711,30 @@ mod tests {
     };
 
     use crate::{Host, HostOptions};
+
+    #[test]
+    fn new_indices_of_matches_new_index() {
+        let old: Vec<u32> = (0..50).collect();
+        let mut new: Vec<u32> = old.iter().copied().filter(|k| k % 7 != 3).collect();
+        new.reverse();
+        new.extend([100, 101]);
+        let diff = ListDiff::new(&old, &new).unwrap();
+        let olds: Vec<Option<u32>> = [
+            Some(3),
+            None,
+            Some(0),
+            Some(49),
+            Some(10),
+            Some(3),
+            Some(60),
+        ]
+        .into();
+        let want: Vec<Option<u32>> = olds
+            .iter()
+            .map(|o| o.and_then(|o| diff.new_index(o)).map(|(n, _)| n))
+            .collect();
+        assert_eq!(super::new_indices_of(&diff, &olds), want);
+    }
 
     #[test]
     fn initial_end_takes_precedence_and_false_preserves_the_index() {
@@ -1566,6 +1841,526 @@ mod tests {
         check(
             "separators.color.set('black'); separators.colors.join() === 'green,green,green,green'",
         );
+    }
+
+    #[test]
+    fn binding_a_batch_stops_building_cells_after_the_list_is_disposed() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        host.eval_source(
+            r#"
+            import { List } from "nsh";
+            globalThis.builtRows = [];
+            globalThis.cleanedRows = 0;
+            __nsh_reactive.createRoot(dispose => {
+                List({
+                    each: ["first", "second"],
+                    separator: () => null,
+                    children: item => {
+                        builtRows.push(item());
+                        __nsh_reactive.onCleanup(() => { cleanedRows += 1; });
+                        dispose();
+                        return null;
+                    },
+                });
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.bind_list(list, &[(0, 0), (1, 1)]);
+        assert!(
+            host.eval_script(
+                "bind-disposed-list",
+                "builtRows.join() === 'first' && cleanedRows === 1"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn disposing_list_inside_children_getter_during_bind_stops_cleanly() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        host.eval_source(
+            r#"
+            import { List } from "nsh";
+            globalThis.getterCalls = 0;
+            globalThis.built = 0;
+            __nsh_reactive.createRoot(dispose => {
+                List({
+                    each: ["first", "second"],
+                    get children() {
+                        getterCalls += 1;
+                        dispose();
+                        return () => {
+                            built += 1;
+                            return null;
+                        };
+                    },
+                });
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.bind_list(list, &[(0, 0), (1, 1)]);
+        assert!(
+            host.eval_script(
+                "bind-disposed-in-children-getter",
+                "getterCalls === 1 && built === 0"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn disposing_list_inside_eager_item_getter_builds_no_cell() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        host.eval_source(
+            r#"
+            import { List } from "nsh";
+            globalThis.childrenGetterCalls = 0;
+            globalThis.built = 0;
+            __nsh_reactive.createRoot(dispose => {
+                const items = ["a", "b"];
+                Object.defineProperty(items, 0, {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        dispose();
+                        return "a";
+                    },
+                });
+                List({
+                    each: items,
+                    get children() {
+                        childrenGetterCalls += 1;
+                        return () => {
+                            built += 1;
+                            return null;
+                        };
+                    },
+                });
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.bind_list(list, &[(0, 0), (1, 1)]);
+        let mut after_ops = Vec::new();
+        host.take_ops(&mut after_ops);
+        assert!(
+            !after_ops.iter().any(|op| matches!(
+                op,
+                Op::Create {
+                    tag: nsh_core::Tag::Cell,
+                    ..
+                }
+            )),
+            "eager item disposal must not create a Cell op: {after_ops:?}"
+        );
+        assert!(
+            host.eval_script(
+                "bind-disposed-in-item-getter",
+                "childrenGetterCalls === 0 && built === 0"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn recycled_separator_getter_disposing_list_does_not_run_factory_under_dead_owner() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        host.eval_source(
+            r#"
+            import { List } from "nsh";
+            globalThis.sepFactoryRuns = 0;
+            globalThis.sepGets = 0;
+            let disposeNow = false;
+            __nsh_reactive.createRoot(dispose => {
+                List({
+                    each: ["first", "second"],
+                    get separator() {
+                        sepGets += 1;
+                        if (disposeNow) dispose();
+                        return () => {
+                            sepFactoryRuns += 1;
+                            return null;
+                        };
+                    },
+                    children: () => null,
+                });
+            });
+            globalThis.armDispose = () => { disposeNow = true; };
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        // Bind slot 0 to the last row (index 1): separator is not shown yet,
+        // so holder stays empty.
+        host.bind_list(list, &[(0, 1)]);
+        assert!(
+            host.eval_script("recycled-sep-before", "sepFactoryRuns === 0")
+                .unwrap()
+        );
+        // Arm disposal in the separator getter, then recycle slot 0 to a
+        // non-last row (index 0): the getter disposes the list and its cell
+        // owner, so the separator factory must not run.
+        assert!(
+            host.eval_script("arm-sep-dispose", "armDispose(); true")
+                .unwrap()
+        );
+        host.bind_list(list, &[(0, 0)]);
+        assert!(
+            host.eval_script("recycled-sep-after", "sepFactoryRuns === 0")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn separator_disposal_skips_deferred_content_factory_and_inverted_getter() {
+        // Case A: first separator getter read disposes a newly created cell ->
+        // deferred row content function must not run.
+        {
+            let host = Host::with_options(HostOptions::default()).unwrap();
+            host.with_raw(|raw| {
+                // SAFETY: the host owns the live context for this closure.
+                let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+                crate::reactive::install_globals(&cx);
+            });
+            host.eval_source(
+                r#"
+                import { List } from "nsh";
+                globalThis.deferredContentRuns = 0;
+                __nsh_reactive.createRoot(dispose => {
+                    List({
+                        each: ["first", "second"],
+                        get separator() {
+                            dispose();
+                            return () => null;
+                        },
+                        children: () => () => {
+                            deferredContentRuns += 1;
+                            return null;
+                        },
+                    });
+                });
+                "#,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let list = ops
+                .into_iter()
+                .find_map(|op| match op {
+                    Op::Create {
+                        id,
+                        tag: nsh_core::Tag::List,
+                    } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            host.bind_list(list, &[(0, 0)]);
+            assert!(
+                host.eval_script("no-deferred-content", "deferredContentRuns === 0")
+                    .unwrap()
+            );
+        }
+
+        // Case B: second separator read (inside with_owner) disposes -> factory
+        // and inverted getter must not run.
+        {
+            let host = Host::with_options(HostOptions::default()).unwrap();
+            host.with_raw(|raw| {
+                // SAFETY: the host owns the live context for this closure.
+                let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+                crate::reactive::install_globals(&cx);
+            });
+            host.eval_source(
+                r#"
+                import { List } from "nsh";
+                globalThis.secondReadFactoryRuns = 0;
+                globalThis.invertedReads = 0;
+                let sepReads = 0;
+                __nsh_reactive.createRoot(dispose => {
+                    List({
+                        each: ["first", "second"],
+                        get inverted() {
+                            invertedReads += 1;
+                            return false;
+                        },
+                        get separator() {
+                            sepReads += 1;
+                            if (sepReads === 2) dispose();
+                            return () => {
+                                secondReadFactoryRuns += 1;
+                                return null;
+                            };
+                        },
+                        children: () => null,
+                    });
+                });
+                "#,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let list = ops
+                .into_iter()
+                .find_map(|op| match op {
+                    Op::Create {
+                        id,
+                        tag: nsh_core::Tag::List,
+                    } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                host.eval_script("reset-inverted-b", "invertedReads = 0; true")
+                    .unwrap()
+            );
+            host.bind_list(list, &[(0, 0)]);
+            assert!(
+                host.eval_script(
+                    "second-read-dispose",
+                    "secondReadFactoryRuns === 0 && invertedReads === 0"
+                )
+                .unwrap()
+            );
+        }
+
+        // Case C: separator factory itself disposes -> inverted getter must not run.
+        {
+            let host = Host::with_options(HostOptions::default()).unwrap();
+            host.with_raw(|raw| {
+                // SAFETY: the host owns the live context for this closure.
+                let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+                crate::reactive::install_globals(&cx);
+            });
+            host.eval_source(
+                r#"
+                import { List } from "nsh";
+                globalThis.factoryInvertedReads = 0;
+                __nsh_reactive.createRoot(dispose => {
+                    List({
+                        each: ["first", "second"],
+                        get inverted() {
+                            factoryInvertedReads += 1;
+                            return false;
+                        },
+                        separator: () => {
+                            dispose();
+                            return null;
+                        },
+                        children: () => null,
+                    });
+                });
+                "#,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            host.take_ops(&mut ops);
+            let list = ops
+                .into_iter()
+                .find_map(|op| match op {
+                    Op::Create {
+                        id,
+                        tag: nsh_core::Tag::List,
+                    } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                host.eval_script("reset-inverted-c", "factoryInvertedReads = 0; true")
+                    .unwrap()
+            );
+            host.bind_list(list, &[(0, 0)]);
+            assert!(
+                host.eval_script("factory-dispose", "factoryInvertedReads === 0")
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn throwing_separator_has_trap_after_disposal_reports_error() {
+        let mut host = Host::with_options(HostOptions::default()).unwrap();
+        let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let captured = errors.clone();
+        host.set_error_handler(Box::new(move |err| {
+            captured.borrow_mut().push(err.message.clone());
+        }));
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        host.eval_source(
+            r#"
+            import { List } from "nsh";
+            globalThis.reported = 0;
+            __nsh_reactive.createRoot(dispose => {
+                const raw = {
+                    each: ["first"],
+                    children: () => null,
+                };
+                let trapOnSeparator = false;
+                const props = new Proxy(raw, {
+                    has(target, prop) {
+                        if (prop === "separator" && trapOnSeparator) {
+                            dispose();
+                            throw new Error("separator has failed");
+                        }
+                        return prop in target;
+                    },
+                });
+                List(props);
+                trapOnSeparator = true;
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.bind_list(list, &[(0, 0)]);
+        let recorded = errors.borrow();
+        assert!(
+            recorded.iter().any(|m| m.contains("separator has failed")),
+            "throwing has trap must report error: {recorded:?}"
+        );
+    }
+
+    /// Binds the core asked for before the data shrank: a new cell past the
+    /// end is not made (its row would read `undefined`), a recycled one keeps
+    /// its last item, and the slot binds normally once the data grows again.
+    #[test]
+    fn binds_past_the_end_after_the_data_shrank_make_no_cell() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_source(
+            r#"
+            import { List, mount, signal } from "nsh";
+            import { text } from "nsh:rt";
+            const all = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}` }));
+            const items = signal(all);
+            const state = globalThis.shrink = { all, items, made: 0, undef: 0 };
+            mount(() => List({
+                get each() { return items(); },
+                keyExtractor: item => item.id,
+                children: item => {
+                    state.made++;
+                    return text(() => {
+                        const it = item();
+                        if (it === undefined) { state.undef++; return ""; }
+                        return it.id;
+                    });
+                },
+            }));
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let check = |source| assert!(host.eval_script("shrink", source).unwrap(), "{source}");
+        host.bind_list(list, &[(0, 0), (1, 1)]);
+        check("shrink.made === 2");
+        // Shrunk, then the core's pending binds arrive: slots 2..4 are new.
+        check("shrink.items.set(shrink.all.slice(0, 2)); true");
+        host.bind_list(list, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
+        check("shrink.made === 2 && shrink.undef === 0");
+        // Cleared: a recycled cell past the end keeps its last item.
+        check("shrink.items.set([]); true");
+        host.bind_list(list, &[(0, 3), (1, 4)]);
+        check("shrink.made === 2 && shrink.undef === 0");
+        // Grown again: the skipped slots get cells and existing ones rebind.
+        check("shrink.items.set(shrink.all); true");
+        host.bind_list(list, &[(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]);
+        check("shrink.made === 6 && shrink.undef === 0");
+        // Scrolled: cells are reused for other rows, none made.
+        host.bind_list(list, &[(0, 5), (1, 4)]);
+        check("shrink.made === 6 && shrink.undef === 0");
     }
 
     /// A list's slots are its own: it makes each once and never passes
@@ -1675,7 +2470,7 @@ mod tests {
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
-            diffs[0].runs,
+            diffs[0].runs(),
             [
                 DiffRun::Kept { from: 1, len: 239 },
                 DiffRun::Inserted { len: 1 }
@@ -1753,7 +2548,7 @@ mod tests {
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
-            diffs[0].runs,
+            diffs[0].runs(),
             [
                 DiffRun::Kept { from: 0, len: 2 },
                 DiffRun::Moved { from: 10, len: 1 },
@@ -1761,6 +2556,72 @@ mod tests {
                 DiffRun::Kept { from: 11, len: 1 },
             ],
         );
+    }
+
+    #[test]
+    fn list_reads_each_once_through_its_items_memo() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_source(
+            r#"
+            import { List, mount, signal } from "nsh";
+            import { text } from "nsh:rt";
+            const data = signal([{ id: "a" }, { id: "b" }, { id: "c" }]);
+            const state = globalThis.memoCheck = { reads: 0, reports: [], data };
+            mount(() => List({
+                get each() { state.reads++; return data(); },
+                keyExtractor: item => item.id,
+                empty: () => text("empty"),
+                separator: () => text("-"),
+                onViewableItemsChange: info => state.reports.push(info),
+                children: item => text(item().id),
+            }));
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let list = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::List,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let check = |source| assert!(host.eval_script("memo-each", source).unwrap(), "{source}");
+        check("memoCheck.reads === 1");
+        host.bind_list(list, &[(0, 0), (1, 1), (2, 2)]);
+        host.bind_list(list, &[(0, 2), (1, 1), (2, 0)]);
+        check("memoCheck.reads === 1");
+        for (first, last) in [(0, 1), (1, 2)] {
+            host.dispatch_event(
+                list,
+                nsh_core::EventKind::ViewableItemsChange,
+                &nsh_core::EventPayload::Map(vec![
+                    ("first", nsh_core::PayloadValue::Number(first as f64)),
+                    ("last", nsh_core::PayloadValue::Number(last as f64)),
+                ]),
+            );
+        }
+        check("memoCheck.reads === 1");
+        check(
+            "memoCheck.reports.length === 2 && memoCheck.reports[1].viewableItems.map(t => t.key).join(',') === 'b,c'",
+        );
+        check("memoCheck.data.set([{ id: 'x' }, { id: 'y' }]); memoCheck.reads === 2");
+        host.bind_list(list, &[(0, 0), (1, 1)]);
+        host.dispatch_event(
+            list,
+            nsh_core::EventKind::ViewableItemsChange,
+            &nsh_core::EventPayload::Map(vec![
+                ("first", nsh_core::PayloadValue::Number(0.0)),
+                ("last", nsh_core::PayloadValue::Number(1.0)),
+            ]),
+        );
+        check("memoCheck.reads === 2");
+        check("memoCheck.reports[2].viewableItems.map(t => t.key).join(',') === 'x,y'");
+        check("memoCheck.data.set([]); memoCheck.reads === 3");
     }
 
     fn diffs(ops: &[Op]) -> Vec<ListDiff> {

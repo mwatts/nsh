@@ -23,9 +23,22 @@ an OtpInput. Steps on standard input drive them, `--trace` shows each keystroke'
 
 `data-table/` is a DataTable of 100 000 rows × 20 columns whose app serves the rows around those in view
 (`onVisibleRowsChange`), as an app over more values than a prop takes (a million) must. Its test opens a 1280 × 800
-desktop window and holds it for 20 s while something outside drives it: on Linux, Xvfb and XTest dragging the scroll
-bar's thumb or turning the wheel, with `nsh test examples/bench/data-table --target linux --fps -v` logging the frame
-rate and the engine's cost each second. Results: `docs/dev/performance.md` ("DataTable scroll bar drag").
+desktop viewport and drives steady vertical scroll steps through `nsh/test`, verifying that `onVisibleRowsChange`
+advances past the initial 200-row page. Run headless with `--trace`, or on a desktop host with `--fps -v`:
+
+```sh
+nsh test examples/bench/data-table/scroll.test.tsx --trace
+nsh test examples/bench/data-table --target macos --fps -v    # or windows / linux
+```
+
+Set `EXTERNAL_DRIVER=1` to hold the 1280 × 800 window open for 20 s while an outside driver (such as Xvfb and XTest
+dragging the scroll bar's thumb on Linux) drives it while `--fps` logs:
+
+```sh
+EXTERNAL_DRIVER=1 nsh test examples/bench/data-table --target linux --fps -v
+```
+
+Results: `docs/dev/performance.md`.
 
 `RichEditor.tsx` holds 1,000 paragraphs of 80 ASCII characters. Each press alternates inserting and deleting one
 character in the first paragraph, retaining the rows' keys and order:
@@ -36,6 +49,20 @@ echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test exampl
 
 Compare the final four edits after four warmups. Headless runs keep the complete document mounted; the trace
 includes selection geometry as well as the changed text. Results: `docs/dev/performance.md`.
+
+`RichEditorLongDocument.tsx` holds a long Markdown document (5,000 source lines by default, `LINES`): per section a
+heading, paragraphs with marks and links, a list, a code block, a pipe table and a quote. Its first commit is the
+mount of every block; it grows linearly with `LINES`:
+
+```sh
+echo 'await app.wait(100)' | nsh test examples/bench/RichEditorLongDocument.tsx --trace
+```
+
+`RichEditorWideTables.tsx` holds about 1,200 top-level blocks of headings, paragraphs, lists and four-column tables
+whose CJK cells wrap (`SECTIONS`, `ROWS`; `FULL_WIDTH` sets the tables' `fullWidth`), so the view mounts only the
+blocks near the viewport and mounts more as it scrolls. Open it with `nsh run examples/bench/RichEditorWideTables.tsx
+--target web` and scroll quickly with the wheel while a browser profiler records the main thread's long tasks and
+frame gaps. Results: `docs/dev/performance.md`.
 
 `MarkdownDefinitions.tsx` sets about 40 KB of Markdown with link and footnote definitions, then replaces text
 near the start on each press. The replacement is prepared before the press, and keeps the document's shape:
@@ -65,3 +92,19 @@ echo 'await app.wait(100); for (let i = 0; i < 40; i++) await app.press("id:more
 
 Compare the presses' commits and every mount item. The core's own control is
 `cargo test --release -p nsh-core bench_each_update -- --ignored --nocapture`. Results: `docs/dev/performance.md`.
+
+`link-hints/` is a Markdown document of 2,000 links in a `TextView` under a counter. Each link has a hint that shows
+its destination, and on a desktop the link listens to the pointer for it. Its test opens the app on a desktop and
+presses Count eight times: each press is a commit that changes none of the links:
+
+```sh
+nsh test examples/bench/link-hints --trace
+```
+
+Compare the presses' commits. The core's own control is
+`cargo test --release -p nsh-core --lib bench_hint_overlays_per_commit -- --ignored --nocapture`. Results:
+`docs/dev/performance.md`.
+
+`jank/` is the end-to-end jank benchmark: startup to the first frame, and the frame gaps while animations run and a
+10,000-row List scrolls, on the desktop's development host (`python3 examples/bench/jank/jank.py`). It fails over the
+budgets in `docs/dev/performance.md` (End-to-end jank), where its baselines are.

@@ -1,8 +1,10 @@
 //! `Tabs`: one stop of the keyboard focus, at the selected tab; the arrow
-//! keys, Home and End move between the tabs past disabled ones, around the
-//! ends, and select the tab they reach (automatic activation); in a
-//! right-to-left layout Left and Right trade places. On macOS,
-//! where Tab stops at views that take presses.
+//! keys move between the tabs past disabled ones, around the ends, and
+//! select the tab they reach (automatic activation). With an `orientation`
+//! only its pair moves (Left and Right in a row, Up and Down in a column),
+//! and the other pair is left to the page; without one both pairs move. In
+//! a right-to-left layout Left and Right trade places. On macOS, where Tab
+//! stops at views that take presses.
 //!
 //! Its indicator: on the selected tab along the list, placed by the core
 //! (no layout events, no JS), springing to the next tab natively as a
@@ -16,9 +18,7 @@ use std::sync::{
 
 use nsh_base::{tab, tabs};
 use nsh_core::{
-    Color, LayoutCurve, MountItem, NodeId, Size,
-    element::{Root, Spring},
-    platform::Os,
+    Color, LayoutCurve, MountItem, NodeId, Size, element::Spring, geometry::Axis, platform::Os,
     prelude::*,
 };
 use nsh_engine::EngineConfig;
@@ -33,7 +33,7 @@ fn start<C: Component<Props = ()>>() -> Headless {
 fn start_in<C: Component<Props = ()>>(rtl: bool) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::of::<C>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     config.environment.os = Os::MacOs;
     config.environment.rtl = rtl;
@@ -44,9 +44,9 @@ fn start_in<C: Component<Props = ()>>(rtl: bool) -> Headless {
 
 /// A button before and after a list of five tabs, the fourth disabled; the
 /// second starts selected. The texts say which is selected, how many
-/// presses the tabs reported, and which button Return pressed.
-#[component]
-fn TabsScreen() -> impl IntoElement {
+/// presses the tabs reported, and which button Return pressed. Without an
+/// orientation both pairs of arrows move the focus.
+fn tabs_view(orientation: Option<Axis>) -> impl IntoElement {
     let selected = signal(1usize);
     let presses = signal(0u32);
     let pressed = signal("none");
@@ -70,7 +70,10 @@ fn TabsScreen() -> impl IntoElement {
             // An indicator, the list's first child: the keys below move
             // between the tabs alone.
             tabs()
-                .flex_row()
+                .when_some(orientation, |list, orientation| {
+                    list.orientation(orientation)
+                })
+                .when(orientation != Some(Axis::Vertical), |list| list.flex_row())
                 .indicator_style(|s| s.bottom(px(0.0)).h(px(2.0)))
                 .child(section(0))
                 .child(section(1))
@@ -86,6 +89,21 @@ fn TabsScreen() -> impl IntoElement {
         .child(text(move || format!("selected:{}", NAMES[selected.get()])))
         .child(text(move || format!("presses:{}", presses.get())))
         .child(text(move || format!("pressed:{}", pressed.get())))
+}
+
+#[component]
+fn TabsScreen() -> impl IntoElement {
+    tabs_view(None)
+}
+
+#[component]
+fn HorizontalTabsScreen() -> impl IntoElement {
+    tabs_view(Some(Axis::Horizontal))
+}
+
+#[component]
+fn VerticalTabsScreen() -> impl IntoElement {
+    tabs_view(Some(Axis::Vertical))
 }
 
 #[test]
@@ -109,7 +127,7 @@ fn tab_enters_the_list_at_the_selected_tab_and_leaves_it_in_one_stop() {
 }
 
 #[test]
-fn arrows_move_and_select_wrapping_and_skipping_disabled_tabs() {
+fn both_pairs_move_and_select_wrapping_and_skipping_disabled_tabs() {
     let mut app = start::<TabsScreen>();
     app.press_key("tab").unwrap();
     app.press_key("tab").unwrap();
@@ -125,7 +143,7 @@ fn arrows_move_and_select_wrapping_and_skipping_disabled_tabs() {
     app.wait_for("text:selected:Five").unwrap();
     app.press_key("left").unwrap();
     app.wait_for("text:selected:Three").unwrap();
-    // Up and Down move as Left and Right do.
+    // Without an orientation Up and Down move as Left and Right do.
     app.press_key("down").unwrap();
     app.wait_for("text:selected:Five").unwrap();
     app.press_key("up").unwrap();
@@ -135,6 +153,62 @@ fn arrows_move_and_select_wrapping_and_skipping_disabled_tabs() {
     app.press_key("enter").unwrap();
     app.wait_for("text:presses:8").unwrap();
     app.wait_for("text:selected:Three").unwrap();
+}
+
+#[test]
+fn a_horizontal_list_leaves_up_and_down_to_the_page() {
+    let mut app = start::<HorizontalTabsScreen>();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    // Four is disabled: Right goes on to Five.
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    // Past the end, around to the first.
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:One").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    // A row's Up and Down are the page's: the list stays on Three.
+    app.press_key("down").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.wait_for("text:presses:5").unwrap();
+    // The focus moved with the selection: Return presses Three.
+    app.press_key("enter").unwrap();
+    app.wait_for("text:presses:6").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+}
+
+#[test]
+fn up_and_down_move_a_vertical_list_and_left_and_right_do_not() {
+    let mut app = start::<VerticalTabsScreen>();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    // Four is disabled: Down goes on to Five.
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    // Past the end, around to the first.
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:One").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    // A column's Left and Right are the page's: the list stays on Five.
+    app.press_key("right").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    app.wait_for("text:presses:4").unwrap();
+    // Home and End work along either axis.
+    app.press_key("home").unwrap();
+    app.wait_for("text:selected:One").unwrap();
+    app.press_key("end").unwrap();
+    app.wait_for("text:selected:Five").unwrap();
+    app.wait_for("text:presses:6").unwrap();
 }
 
 #[test]
@@ -217,6 +291,26 @@ fn a_list_takes_the_name_the_app_gives_it() {
     let app = start::<TabsScreen>();
     assert_eq!(app.screen().count("role:tablist"), Ok(1));
     assert_eq!(app.screen().count("role:tablist[Sections]"), Ok(0));
+}
+
+#[test]
+fn a_list_reports_the_orientation_the_app_gives_it() {
+    let app = start::<TabsScreen>();
+    assert_eq!(
+        app.screen().accessibility_orientation("role:tablist"),
+        Ok(None),
+        "a list with no orientation reports none"
+    );
+    let app = start::<HorizontalTabsScreen>();
+    assert_eq!(
+        app.screen().accessibility_orientation("role:tablist"),
+        Ok(Some(Axis::Horizontal))
+    );
+    let app = start::<VerticalTabsScreen>();
+    assert_eq!(
+        app.screen().accessibility_orientation("role:tablist"),
+        Ok(Some(Axis::Vertical))
+    );
 }
 
 #[test]
@@ -323,7 +417,9 @@ fn ManyTabs(props: ManyProps) -> impl IntoElement {
 fn items_per_key(count: usize) -> (usize, usize) {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::new::<ManyTabs>(move || ManyProps { count }))
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ManyTabs>(move || {
+            ManyProps { count }
+        }))
     };
     config.environment.os = Os::MacOs;
     let mut app = Headless::start(config).unwrap();
@@ -451,10 +547,9 @@ impl Indicated {
     fn start_with(shape: u32, selected: u32, reduce_motion: bool) -> Self {
         let mut config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
-            ..EngineConfig::new(Root::new::<IndicatorTabs>(move || IndicatorProps {
-                shape,
-                selected,
-            }))
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<IndicatorTabs>(
+                move || IndicatorProps { shape, selected },
+            ))
         };
         config.environment.reduce_motion = reduce_motion;
         let mut app = Headless::start(config).unwrap();
@@ -574,17 +669,12 @@ fn a_selection_moves_only_the_indicator_with_a_spring() {
         motion_of(&pressed, id),
         Some(LayoutCurve::Spring(Spring::new(280.0).damping_ratio(0.85)))
     );
-    // Its frame alone moves, after its one layout animation; the rest is
+    // Its frame alone moves under its spring (plus the closing empty marker so
+    // later commits merged into the same frame do not inherit it); the rest is
     // the two tabs' states (selected, the focus stop).
     assert_eq!(frames(&pressed), [id]);
-    let animations = pressed
-        .iter()
-        .flatten()
-        .filter(|i| matches!(i, MountItem::LayoutAnimation(_)))
-        .count();
-    assert_eq!(animations, 1);
     let items: usize = pressed.iter().map(Vec::len).sum();
-    assert!(items <= 8, "{items} items: {pressed:#?}");
+    assert!(items <= 9, "{items} items: {pressed:#?}");
     // And back, the same way.
     app.app.press("text:One").unwrap();
     let back = app.take();
@@ -755,4 +845,115 @@ fn the_indicator_is_hidden_from_screen_readers_and_takes_no_presses() {
         .expect("the indicator's props");
     assert!(props.accessibility.hidden, "{props:?}");
     assert_eq!(props.pointer_events, PointerEvents::None);
+}
+
+/// `hitSlop` widens where presses count past its bounds, as a view's
+/// does: the platforms get it on the tab's pressable view, it follows a
+/// binding, and a tab without one gets none.
+mod hit_slop {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_base::{tab, tabs};
+    use nsh_core::{EdgeInsets, MountBatch, MountItem, NodeId, Size, prelude::*};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    /// Every batch's items.
+    type Seen = Arc<Mutex<Vec<MountItem>>>;
+
+    fn start<C: Component<Props = ()>>() -> (Headless, Seen) {
+        let config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<C>())
+        };
+        let mut app = Headless::start(config).unwrap();
+        let seen = Seen::default();
+        let log = seen.clone();
+        app.observe(move |_: &str, batch: &MountBatch| {
+            log.lock().unwrap().extend(batch.items.iter().cloned());
+        });
+        app.first_render().unwrap();
+        (app, seen)
+    }
+
+    /// The hit slop the platforms last got for view `id` (none: zero).
+    fn hit_slop(seen: &Seen, id: NodeId) -> EdgeInsets {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::ViewProps { id: of, props } if *of == id => Some(props.hit_slop),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_default()
+    }
+
+    fn target(app: &Headless, selector: &str) -> NodeId {
+        app.screen()
+            .press_target(selector)
+            .unwrap()
+            .unwrap_or_else(|| panic!("no pressable {selector}"))
+    }
+
+    /// A small tab with a slop on every side, a tab whose slop the app
+    /// widens, and a tab with none.
+    #[component]
+    fn SmallTabs() -> impl IntoElement {
+        let presses = signal(0u32);
+        let wide = signal(false);
+        tabs()
+            .child(
+                tab()
+                    .hit_slop(EdgeInsets::all(px(12.0)))
+                    .accessibility_label("Read")
+                    .on_press(move |_: &()| presses.update(|n| *n += 1))
+                    .child(text("R")),
+            )
+            .child(
+                tab()
+                    .hit_slop(Prop::bind(move || match wide.get() {
+                        true => EdgeInsets {
+                            top: px(4.0),
+                            left: px(2.0),
+                            ..EdgeInsets::default()
+                        },
+                        false => EdgeInsets::default(),
+                    }))
+                    .child(text("Grows")),
+            )
+            .child(
+                tab()
+                    .on_press(move |_: &()| wide.set(true))
+                    .child(text("Widen")),
+            )
+            .child(text(move || format!("presses:{}", presses.get())))
+    }
+
+    #[test]
+    fn hit_slop_reaches_the_pressable_view() {
+        let (mut app, seen) = start::<SmallTabs>();
+        let small = target(&app, "label:Read");
+        assert_eq!(hit_slop(&seen, small), EdgeInsets::all(px(12.0)));
+        // The slop changes nothing of what a press does.
+        app.press("label:Read").unwrap();
+        app.wait_for("text:presses:1").unwrap();
+    }
+
+    #[test]
+    fn hit_slop_follows_a_binding_and_is_none_by_default() {
+        let (mut app, seen) = start::<SmallTabs>();
+        let grows = target(&app, "text:Grows");
+        let widen = target(&app, "text:Widen");
+        assert_eq!(hit_slop(&seen, grows), EdgeInsets::default());
+        app.press("text:Widen").unwrap();
+        let expected = EdgeInsets {
+            top: px(4.0),
+            left: px(2.0),
+            ..EdgeInsets::default()
+        };
+        assert_eq!(hit_slop(&seen, grows), expected);
+        // A tab without `hitSlop` never gets one.
+        assert_eq!(hit_slop(&seen, widen), EdgeInsets::default());
+    }
 }

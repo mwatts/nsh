@@ -22,6 +22,24 @@ order: 16
 | `InputStyle` | `TextStyle` | `<Input>`：增加 `placeholderColor` 和 `caretColor` |
 | `ImageStyle` | `ViewStyle` | `<Image>` |
 
+```tsx tabs
+import type { ViewStyle, TextStyle } from "nsh";
+import { Text, View } from "nsh";
+
+const card: ViewStyle = {
+  padding: 16,
+  borderRadius: 12,
+  backgroundColor: "#fff",
+  boxShadow: "0 4px 12px rgb(0 0 0 / 0.08)",
+};
+
+const title: TextStyle = { fontSize: 17, fontWeight: "600", color: "#111" };
+
+<View style={card}>
+  <Text style={title}>Hello</Text>
+</View>;
+```
+
 ```rust tabs
 use nsh_core::prelude::*;
 
@@ -41,32 +59,14 @@ fn title(label: &str) -> Text {
 card().child(title("Hello"))
 ```
 
-```tsx tabs
-import type { ViewStyle, TextStyle } from "nsh";
-import { Text, View } from "nsh";
-
-const card: ViewStyle = {
-  padding: 16,
-  borderRadius: 12,
-  backgroundColor: "#fff",
-  boxShadow: "0 4px 12px rgb(0 0 0 / 0.08)",
-};
-
-const title: TextStyle = { fontSize: 17, fontWeight: "600", color: "#111" };
-
-<View style={card}>
-  <Text style={title}>Hello</Text>
-</View>;
-```
-
 `style` 也接受数组：各项从左到右合并，假值会被跳过，因此条件样式无需展开运算。在 Rust 中，`.style_when(condition, …)` 在条件成立时加上样式：
-
-```rust tabs
-card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
-```
 
 ```tsx tabs
 <View style={[card, selected() && { borderColor: "#2563eb", borderWidth: 2 }]} />
+```
+
+```rust tabs
+card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
 ```
 
 > [!NOTE]
@@ -104,10 +104,10 @@ card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
 |---|---|---|---|
 | `display` | `"flex" \| "grid" \| "block" \| "flow-root" \| "none"` | `.flex()`、`.grid()`、`.hidden()` | 子元素的布局方式。`"flex"` 把子元素横向排列，除非 `flexDirection` 设置了方向，与 CSS 相同；未设置 display 的视图把子元素纵向排列。`"none"` 将元素移出布局并隐藏。`"block"` 按 CSS 块级布局堆叠子元素。 |
 | `boxSizing` | `"border-box" \| "content-box"` | | 尺寸包含边框和内边距，或仅包含内容。默认 `"border-box"`。 |
-| `position` | `"relative" \| "absolute" \| "static" \| "fixed" \| "sticky"` | `.relative()`、`.absolute()` | `"absolute"` 使元素脱离文档流，按 `top` / `right` / `bottom` / `left` 相对最近的定位祖先定位（父元素为 `"static"` 时再向上找）。`"static"` 留在文档流中并忽略偏移。`"fixed"` 保留元素类型，在窗口或模态框根视图中布局和挂载，周围内容滚动时保持不动。`"sticky"` 留在文档流中，在其父元素可见时，吸附在外层滚动视图视口起始处 `top`（横向滚动视图中为 `left`）的位置，直到它的末端碰到父元素内容框的末端；它绘制在 `zIndex` 相同的兄弟元素之上。默认 `"relative"`。 |
+| `position` | `"relative" \| "absolute" \| "static" \| "fixed" \| "sticky"` | `.relative()`、`.absolute()` | `"absolute"` 使元素脱离文档流，按 `top` / `right` / `bottom` / `left` 相对最近的定位祖先定位（父元素为 `"static"` 时再向上找）。`"static"` 留在文档流中并忽略偏移。`"fixed"` 保留元素类型，在窗口或模态框根视图中布局和挂载，周围内容滚动时保持不动。`"sticky"` 留在文档流中，在其父元素可见时，吸附在外层滚动视图视口起始处 `top`（横向滚动视图中为 `left`）的位置，直到它的末端碰到父元素内容框的末端；使用 `bottom`（`right`）时，正常位置在视口减去该偏移的范围内就保持原位，越过时停在视口末端减去该偏移和自身尺寸的位置，且不会越过父元素内容框的起始端。两者都设置时 `top`（`left`）优先。它绘制在 `zIndex` 相同的兄弟元素之上。默认 `"relative"`。 |
 | `top` | `DimensionValue \| AnimatedNode` | `.top(…)`、`.inset(…)`、`.bind_sticky_top(&node)` | 距父元素上边（绝对定位），或相对自身位置的偏移（相对定位）。在吸附视图上表示吸附的位置，动画值让它逐帧移动。 |
-| `right` | `DimensionValue` | `.right(…)` | 距右边的偏移，两个方向都是如此。 |
-| `bottom` | `DimensionValue` | `.bottom(…)` | 距下边的偏移。 |
+| `right` | `DimensionValue` | `.right(…)` | 距右边的偏移，两个方向都是如此。在横向滚动视图的吸附视图上，正常位置越过视口末端时，它离视口末端保持的距离。 |
+| `bottom` | `DimensionValue` | `.bottom(…)` | 距下边的偏移。在吸附视图上，正常位置越过视口末端时，它离视口末端保持的距离。 |
 | `left` | `DimensionValue \| AnimatedNode` | `.left(…)`、`.bind_sticky_left(&node)` | 距左边的偏移，两个方向都是如此。在横向滚动视图中的吸附视图上表示吸附的位置，动画值让它逐帧移动。 |
 | `start` | `DimensionValue` | | 距行内起始边的偏移：从左到右布局中为左，从右到左布局中为右。 |
 | `end` | `DimensionValue` | | 距行内结束边的偏移：从左到右布局中为右，从右到左布局中为左。 |
@@ -152,6 +152,13 @@ card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
 | `justifyItems` | `"flex-start" \| "flex-end" \| "start" \| "end" \| "self-start" \| "self-end" \| "center" \| "stretch" \| "baseline" \| "normal"` | | 网格项在其区域内沿行方向的位置。 |
 | `justifySelf` | `"auto" \| "flex-start" \| "flex-end" \| "start" \| "end" \| "self-start" \| "self-end" \| "center" \| "stretch" \| "baseline" \| "normal"` | | 为当前项覆盖 `justifyItems`。 |
 
+```tsx tabs
+<View style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+  <View style={{ gridColumn: "span 2", height: 60, backgroundColor: "#c7d2fe" }} />
+  <View style={{ height: 60, backgroundColor: "#a5b4fc" }} />
+</View>
+```
+
 ```rust tabs
 view()
     .grid()
@@ -159,13 +166,6 @@ view()
     .gap_2()
     .child(view().col_span(2).h(px(60.0)).bg(rgb(0xc7d2fe)))
     .child(view().h(px(60.0)).bg(rgb(0xa5b4fc)))
-```
-
-```tsx tabs
-<View style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
-  <View style={{ gridColumn: "span 2", height: 60, backgroundColor: "#c7d2fe" }} />
-  <View style={{ height: 60, backgroundColor: "#a5b4fc" }} />
-</View>
 ```
 
 ### 尺寸
@@ -223,12 +223,12 @@ view()
 | `backgroundColor` | `ColorValue \| AnimatedNode` | `.bg(color)`、`.bind_background(&node)` | 填充色。接受原生动画颜色。 |
 | `backgroundImage` | `string` | `.bg_linear(angle)`、`.bg_radial()`、`.bg_conic()` 配合 `.gradient_from` / `_via` / `_to` | 画在背景色之上的 CSS 渐变：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`，多个用逗号分隔。 |
 
-```rust tabs
-view().h(px(120.0)).rounded(px(16.0)).bg_linear(deg(135.0)).gradient_from(rgb(0x6366f1)).gradient_to(rgb(0xec4899))
-```
-
 ```tsx tabs
 <View style={{ height: 120, borderRadius: 16, backgroundImage: "linear-gradient(135deg, #6366f1, #ec4899)" }} />
+```
+
+```rust tabs
+view().h(px(120.0)).rounded(px(16.0)).bg_linear(deg(135.0)).gradient_from(rgb(0x6366f1)).gradient_to(rgb(0xec4899))
 ```
 
 ### 边框
@@ -287,16 +287,16 @@ view().h(px(120.0)).rounded(px(16.0)).bg_linear(deg(135.0)).gradient_from(rgb(0x
 |---|---|---|---|
 | `boxShadow` | `string \| BoxShadowLayer[]` | `.shadow([BoxShadow { … }])`、`.shadow_md()`、`.shadow_color(c)` | CSS `box-shadow`：偏移、模糊、扩展和颜色，多层用逗号分隔，`inset` 表示内阴影；也可以用数字写出各层，`[{ x, y, blur, spread, color, inset }]`（只有 `x`、`y` 必填）；没写颜色的层使用文字颜色，即 CSS 的 `currentColor`。`.shadow_color(c)` 给预设或 `.shadow(…)` 的各层换色。 |
 
+```tsx tabs
+<View style={{ padding: 16, borderRadius: 12, backgroundColor: "#fff",
+  boxShadow: "0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px -4px rgb(0 0 0 / 0.12)" }} />
+```
+
 ```rust tabs
 view().p_4().rounded(px(12.0)).bg(white()).shadow([
     BoxShadow { offset_y: px(1.0), blur: px(2.0), color: rgba(0x0000000f).into(), ..BoxShadow::default() },
     BoxShadow { offset_y: px(8.0), blur: px(24.0), spread: px(-4.0), color: rgba(0x0000001f).into(), ..BoxShadow::default() },
 ])
-```
-
-```tsx tabs
-<View style={{ padding: 16, borderRadius: 12, backgroundColor: "#fff",
-  boxShadow: "0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px -4px rgb(0 0 0 / 0.12)" }} />
 ```
 
 > [!NOTE]
@@ -309,6 +309,7 @@ view().p_4().rounded(px(12.0)).bg(white()).shadow([
 | `opacity` | `number \| AnimatedNode` | `.opacity(o)`、`.bind_opacity(&value)` | 0（不可见）到 1。接受原生动画值。 |
 | `visibility` | `"visible" \| "hidden" \| "collapse"` | | 隐藏的视图仍占据布局空间（与 `display: "none"` 不同）。用在 span 上时，它的字符原地占位，复制和屏幕阅读器都会略过。 |
 | `overflow` | `"visible" \| "hidden"` | `.overflow_hidden()` | `"hidden"` 将子元素裁剪到视图边界（含圆角）。 |
+| `clipPath` | `string` | `.clip_path(ClipInset::new()…)`、`.clip_path_none()` | 即 CSS 的 `clip-path: inset(<top> <right> <bottom> <left> round <radius>)`：视图和它的子元素只在这个圆角矩形内绘制，矩形外的按压会落到后面的视图上。边距写一到四个长度或百分比（左右相对视图宽度，上下相对高度），`round` 后写一到四个圆角长度。`"none"`（默认）绘制整个视图。过渡可以为它播放动画（`transitionProperty: "clip-path"`、`.transition_clip_path()`），在两个 inset 之间变化；变成 `"none"` 或从 `"none"` 变过来时立即生效，与 CSS 一致。终端按矩形裁剪，圆角是直角。 |
 | `backfaceVisibility` | `"visible" \| "hidden"` | `.backface_hidden()`、`.backface_visible()` | `"hidden"`：3D 旋转转到背面时不可见。 |
 | `verticalAlign` | `"baseline" \| "text-top" \| "text-bottom" \| "middle"` | `.align_baseline()`、`.align_text_top()`、`.align_text_bottom()`、`.align_middle()` | `<Text>` 中的视图或图片在所在行中的位置，与 CSS 的 `vertical-align` 一致：底边落在基线上（默认）、顶边或底边对齐文本字体的顶部或底部，或中心位于基线上方半个 x 高度处。所在行会撑高以容纳它。 |
 
@@ -334,12 +335,12 @@ view().p_4().rounded(px(12.0)).bg(white()).shadow([
 | `skewX`、`skewY` | `number`（度）或 `string` | 不支持 |
 | `perspective` | `number`（点） | 不支持 |
 
-```rust tabs
-view().perspective(px(600.0)).child(view().rotate_y(deg(20.0)).scale(0.95))
-```
-
 ```tsx tabs
 <View style={{ transform: "perspective(600px) rotateY(20deg) scale(0.95)" }} />
+```
+
+```rust tabs
+view().perspective(px(600.0)).child(view().rotate_y(deg(20.0)).scale(0.95))
 ```
 
 动画值直接驱动 `translate`、`rotate` 和 `scale`，以及 `transform` 列表的各步骤：
@@ -359,9 +360,9 @@ const angle = createAnimatedValue(0);
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。 |
+| `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。启用 `transitionProperty: "filter"`（`.transition_filter()`、`.transition()` 或 `"all"`）时，原生过渡引擎会在绘制阶段支持前景模糊的后端（Linux 和 Windows）上为单独的 `blur()` 半径播放动画（含往返 `"none"`），其余滤镜列表立即生效；Web 端透传 CSS `transition-property: filter` 交由浏览器插值。 |
 | `backdropFilter` | `string` | `.backdrop_blur(r)`、`.backdrop_brightness(…)` 等 | 作用于视图背后内容的 CSS 滤镜，例如毛玻璃效果 `"blur(10px)"`。 |
-| `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。Windows 和 GPUI 上不绘制。 |
+| `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。过渡可以为它播放动画（`transitionProperty: "mask-image"`、`.transition_mask()`），在种类和色标数量都相同的渐变之间逐个色标变化；其他变化，以及变成 `"none"` 或从 `"none"` 变过来，都立即生效，与 CSS 一致。GPUI 上不绘制。 |
 | `glassEffect` | `"none" \| "regular" \| "clear"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。配合 `backdropFilter`，可在更早的 iOS 版本及其他平台上显示模糊效果。 |
 | `mixBlendMode` | `"normal" \| "multiply" \| "screen" \| "overlay" \| "darken" \| "lighten" \| "color-dodge" \| "color-burn" \| "hard-light" \| "soft-light" \| "difference" \| "exclusion" \| "hue" \| "saturation" \| "color" \| "luminosity" \| "plus-darker" \| "plus-lighter"` | `.mix_blend_mode(mode)` | 视图与背后内容的混合方式。 |
 
@@ -377,10 +378,18 @@ const angle = createAnimatedValue(0);
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `transitionProperty` | `string` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_shadow()`、`.transition_transform()`、`.transition_none()` | 参与动画的属性，用逗号分隔：`"all"`、`"colors"`（`color`、`backgroundColor`、`borderColor` 等）、`"opacity"`、`"transform"`（所有变换属性）、`"boxShadow"`、`"borderRadius"`、`"borderWidth"`，或 `"none"`。 |
+| `transitionProperty` | `string` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_shadow()`、`.transition_transform()`、`.transition_filter()`、`.transition_clip_path()`、`.transition_mask()`、`.transition_none()` | 参与动画的属性，用逗号分隔：`"all"`、`"colors"`（`color`、`backgroundColor`、`borderColor` 等）、`"opacity"`、`"transform"`（所有变换属性）、`"boxShadow"`、`"borderRadius"`、`"borderWidth"`、`"filter"`、`"clip-path"`、`"mask-image"`，或 `"none"`。 |
 | `transitionDuration` | `number \| "${number}ms" \| "${number}s"` | `.duration(ms)` | 数字表示毫秒，也可写 `"150ms"` / `"0.2s"`。 |
 | `transitionDelay` | `number \| "${number}ms" \| "${number}s"` | `.delay(ms)` | 过渡开始前的延迟。 |
 | `transitionTimingFunction` | `"linear" \| "ease" \| "ease-in" \| "ease-out" \| "ease-in-out" \| "cubic-bezier(...)" \| "spring(...)"` | `.ease_linear()`、`.ease_in()`、`.ease_out()`、`.ease_in_out()`、`.ease_bezier(…)`、`.ease_spring(…)` | 缓动曲线（`cubic-bezier()` 的 `y` 超出 0..1 时会越过目标），或 NSH 的 `spring(stiffness, damping[, mass])`：弹簧自己决定时长，持续到稳定为止，不使用 `transitionDuration`。 |
+
+```tsx tabs
+<View
+  onPress={() => open.set(!open())}
+  style={{ height: open() ? 160 : 56, opacity: open() ? 1 : 0.8,
+    transitionProperty: "opacity, transform", transitionDuration: 200 }}
+/>
+```
 
 ```rust tabs
 view()
@@ -389,14 +398,6 @@ view()
     .opacity(move || if open.get() { 1.0 } else { 0.8 })
     .transition()
     .duration(200.0)
-```
-
-```tsx tabs
-<View
-  onPress={() => open.set(!open())}
-  style={{ height: open() ? 160 : 56, opacity: open() ? 1 : 0.8,
-    transitionProperty: "opacity, transform", transitionDuration: 200 }}
-/>
 ```
 
 ### 关键帧动画
@@ -418,7 +419,7 @@ view()
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...`（所有 CSS 光标关键字及 `"none"`） | `.cursor(Cursor)`、`.cursor_pointer()` | 指针悬停在视图上时的形状，适用于指针设备（iPad 触控板、Mac Catalyst、桌面）。斜向 resize 关键字保留对应轴：`nwse-resize` / `nw-resize` / `se-resize`（`Cursor::NwseResize`）及 `nesw-resize` / `ne-resize` / `sw-resize`（`Cursor::NeswResize`）。Windows、Linux、Android、web 和 GPUI 显示斜向光标；AppKit 在 macOS 15+ 使用斜向光标，在 macOS 14 使用张开的手形。iPad 和 Mac Catalyst 使用 UIKit 指针效果。 |
+| `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...`（所有 CSS 光标关键字及 `"none"`） | `.cursor(Cursor)`、`.cursor_pointer()` | 指针悬停在视图上时的形状，适用于指针设备（iPad 触控板、Mac Catalyst、桌面）。每个 resize 关键字都保留 CSS 中的形状（`col-resize` 对应 `Cursor::ColResize`，`ew-resize` 对应 `Cursor::EwResize`，`n-resize` 对应 `Cursor::NResize`，以此类推）：`col-resize` / `row-resize` 是分隔条两侧带竖线的箭头，`ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` 是双向箭头，`n-resize` … `sw-resize` 是单向箭头。web、Linux 和 macOS 15+ 的 AppKit 显示各自形状（macOS 14 退回带竖线、单向或张开手形的光标）；GPUI 的斜向显示为双向箭头；Windows 和 Android 显示对应轴的双向箭头。iPad 和 Mac Catalyst 使用 UIKit 指针效果。 |
 | `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | 视图及其中的视图接收哪些触摸（`pointer-events-none`、`pointer-events-auto`）。`"none"`：都不接收，其中的视图也不接收，除非某个视图设置了 `"auto"`，与 CSS 一样会继承。`"box-none"`：视图本身不接收，其中的视图照常接收；`"box-only"`：视图本身接收，其中的视图都不接收（两者都来自 React Native，只作用于该视图）。默认为 `"auto"`。见 [触摸与手势](../docs/touch-and-gestures.md#pointerevents)。 |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`、`.select_none()` | `<Text>` 能否被选择和复制：`"text"`（`select-text`）可以，`"none"`（`select-none`）不可以；设在视图上时，作用于其中未自行设置的文本。`"auto"`（`select-auto`）为默认值，交给外层视图决定，没有则由平台决定。见 [text](../elements/text.md)。 |
 
@@ -495,6 +496,10 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 |---|---|---|---|
 | `textShadow` | `string \| TextShadowLayer[]` | `.text_shadow([TextShadow { … }])`、`.text_shadow_sm()`、`.text_shadow_color(c)` | CSS 的 `text-shadow`：偏移、模糊和颜色（`"0 1px 2px rgb(0 0 0 / 0.3)"`），也可以用数字写出各层，`[{ x, y, blur, color }]`；多层用逗号分隔，按最宽的一层绘制；没写颜色的层使用文字颜色；`"none"`。 |
 
+```tsx tabs
+<Text style={{ textShadow: "0 1px 2px rgb(0 0 0 / 0.3)" }}>Title</Text>
+```
+
 ```rust tabs
 text("Title").text_shadow([TextShadow {
     offset_y: px(1.0),
@@ -502,10 +507,6 @@ text("Title").text_shadow([TextShadow {
     color: rgba(0x0000004d).into(),
     ..TextShadow::default()
 }])
-```
-
-```tsx tabs
-<Text style={{ textShadow: "0 1px 2px rgb(0 0 0 / 0.3)" }}>Title</Text>
 ```
 
 > [!NOTE]

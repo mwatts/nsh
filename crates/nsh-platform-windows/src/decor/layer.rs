@@ -71,6 +71,16 @@ thread_local! {
     };
 }
 
+/// Releases all pooled offscreen device contexts.
+pub(crate) fn clear() {
+    let _ = POOL.try_with(|p| {
+        let mut p = p.borrow_mut();
+        p.free.clear();
+        p.free.shrink_to_fit();
+        p.generation = 0;
+    });
+}
+
 /// Runs `f` with a device context of `gfx`'s device that nobody else is
 /// drawing with (its target unset, no drawing begun).
 pub(crate) fn with_context<R>(gfx: &Gfx, f: impl FnOnce(&ID2D1DeviceContext) -> R) -> Option<R> {
@@ -130,6 +140,8 @@ pub(crate) fn draw_into(
             dc.SetTarget(target);
             dc.SetDpi(96.0 * scale, 96.0 * scale);
             dc.SetTextAntialiasMode(cx.dc.GetTextAntialiasMode());
+            let params = cx.dc.GetTextRenderingParams().ok();
+            dc.SetTextRenderingParams(params.as_ref());
             dc.BeginDraw();
             dc.SetTransform(&Matrix3x2::identity());
             if clear {

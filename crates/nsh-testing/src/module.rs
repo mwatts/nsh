@@ -276,6 +276,7 @@ impl Testing {
             width: options.width,
             height: options.height,
             safe_area: options.safe_area,
+            reserved_regions: options.reserved_regions,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
@@ -405,6 +406,11 @@ pub struct OpenOptions {
     pub height: Option<Points>,
     /// The safe area insets in points (none).
     pub safe_area: Option<SafeArea>,
+    /// The regions the device reserves (`reservedRegions()`), each a
+    /// `kind` and its `bounds` in points: a fold to lay out around
+    /// (none). Headless only: on a device the system reports its own, so
+    /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
+    pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -623,6 +629,53 @@ impl LocaleSettingsOptions {
                 .map(|s| format!("measurementSystem: {:?}", s.name())),
             self.temperature_unit
                 .map(|u| format!("temperatureUnit: {:?}", u.name())),
+        ];
+        let named: Vec<String> = named.into_iter().flatten().collect();
+        format!("{{ {} }}", named.join(", "))
+    }
+}
+
+/// How the device reaches the network, as a test gives it
+/// (`app.setNetworkState`; `network()`): the ones it names change, the
+/// others stay.
+#[derive(Debug, Default, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NetworkStateOptions {
+    /// The kind of link the default route takes, `"none"` offline.
+    pub kind: Option<nsh_core::platform::NetworkKind>,
+    /// The link costs the user.
+    pub expensive: Option<bool>,
+    /// The user asked to use less data on this link.
+    pub constrained: Option<bool>,
+    /// Whether the user lets the app use cellular data.
+    pub cellular_data: Option<nsh_core::platform::CellularData>,
+}
+
+impl NetworkStateOptions {
+    /// `network` with the ones these name.
+    pub(crate) fn apply(&self, network: &mut nsh_core::platform::Network) {
+        if let Some(kind) = self.kind {
+            network.kind = kind;
+        }
+        if let Some(expensive) = self.expensive {
+            network.expensive = expensive;
+        }
+        if let Some(constrained) = self.constrained {
+            network.constrained = constrained;
+        }
+        if let Some(cellular_data) = self.cellular_data {
+            network.cellular_data = cellular_data;
+        }
+    }
+
+    /// The ones these name, as a test writes them (`{ kind: "none" }`).
+    pub(crate) fn label(&self) -> String {
+        let named = [
+            self.kind.map(|k| format!("kind: {:?}", k.name())),
+            self.expensive.map(|e| format!("expensive: {e}")),
+            self.constrained.map(|c| format!("constrained: {c}")),
+            self.cellular_data
+                .map(|c| format!("cellularData: {:?}", c.name())),
         ];
         let named: Vec<String> = named.into_iter().flatten().collect();
         format!("{{ {} }}", named.join(", "))
@@ -851,34 +904,6 @@ impl JsValue for Time {
     }
 }
 
-/// Where a drag lifts the pointer (`app.drag`): over the middle of the
-/// view a selector names, or `{ x, y }` points from where it went down.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DragTarget(pub headless::DragTo);
-
-impl JsValue for DragTarget {
-    fn ts_type(types: &mut TsTypes) -> String {
-        format!("string | {}", <DragBy as JsValue>::ts_type(types))
-    }
-
-    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
-        if let Some(selector) = value.as_string() {
-            return Ok(DragTarget(headless::DragTo::Onto(selector)));
-        }
-        let by = <DragBy as JsValue>::from_js(value)?;
-        Ok(DragTarget(headless::DragTo::By(nsh_core::geometry::point(
-            by.x, by.y,
-        ))))
-    }
-
-    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        match &self.0 {
-            headless::DragTo::Onto(selector) => selector.to_js(host),
-            headless::DragTo::By(by) => DragBy { x: by.x, y: by.y }.to_js(host),
-        }
-    }
-}
-
 /// The system's appearance.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum ColorScheme {
@@ -938,10 +963,6 @@ pub enum Platform {
     /// A browser, in the desktop idiom.
     Web,
 }
-
-/// The platform a headless app is opened as.
-#[deprecated(note = "use `Platform`, which has the desktops too")]
-pub type MobilePlatform = Platform;
 
 /// A dialog the app showed (`AlertDialog.show`, an action sheet).
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1032,66 +1053,31 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
     }
 }
 
-/// How the user answers the share sheet (`app.onShare`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
-pub enum ShareAnswerAction {
-    /// The user shares.
-    Shared,
-    /// The user closes the sheet without sharing.
-    #[default]
-    Dismissed,
-}
-
-/// How the user answers every share sheet (`app.onShare`).
-#[derive(Debug, Clone, Default, PartialEq, JsObject)]
-#[prop(exact)]
-pub struct ShareAnswer {
-    /// `"shared"` or `"dismissed"`.
-    pub action: ShareAnswerAction,
-    /// The target chosen when shared (`"com.apple.UIKit.activity.Mail"`);
-    /// none: the platform names none.
-    pub target: Option<String>,
-}
-
-/// What the app shared (`Share.show`), as a test reads it.
+/// The work the app's core did since it started (`app.workCounts()`):
+/// counts the app and the test's steps alone decide, the same on every
+/// machine and run. Each only grows; a test compares two readings.
 #[derive(Debug, Clone, PartialEq, JsObject)]
-pub struct SharedContent {
-    /// The title; `null` when none was given.
-    pub title: Option<String>,
-    /// The text; `null` when none was given.
-    pub text: Option<String>,
-    /// The link; `null` when none was given.
-    pub url: Option<String>,
-    /// The files' real paths.
-    pub files: Vec<String>,
+pub struct WorkCounts {
+    /// Ops the app's code sent the core.
+    pub ops: f64,
+    /// Commits that changed what the platform shows.
+    pub commits: f64,
+    /// Mount items those commits sent the platform.
+    pub mount_items: f64,
+    /// Views laid out anew: layouts not taken from a cache.
+    pub layouts: f64,
+    /// Texts measured anew: measurements not taken from a cache.
+    pub text_measures: f64,
 }
 
-impl From<&nsh_core::share::ShareSheet> for SharedContent {
-    fn from(sheet: &nsh_core::share::ShareSheet) -> Self {
-        SharedContent {
-            title: sheet.title.clone(),
-            text: sheet.text.clone(),
-            url: sheet.url.clone(),
-            files: sheet.files.clone(),
-        }
-    }
-}
-
-/// A speech recognition session the app started (`Speech.start`), as a
-/// test reads it.
-#[derive(Debug, Clone, PartialEq, JsObject)]
-pub struct SpeechRequest {
-    /// The language asked for (`"en-US"`); `null`: the user's.
-    pub lang: Option<String>,
-    /// Whether results come while the user speaks.
-    pub interim: bool,
-}
-
-impl From<&nsh_core::speech::SpeechRequest> for SpeechRequest {
-    fn from(request: &nsh_core::speech::SpeechRequest) -> Self {
-        SpeechRequest {
-            lang: request.lang.clone(),
-            interim: request.interim,
+impl From<nsh_core::WorkCounts> for WorkCounts {
+    fn from(counts: nsh_core::WorkCounts) -> Self {
+        WorkCounts {
+            ops: counts.ops as f64,
+            commits: counts.commits as f64,
+            mount_items: counts.mount_items as f64,
+            layouts: counts.layouts as f64,
+            text_measures: counts.text_measures as f64,
         }
     }
 }
@@ -1217,6 +1203,15 @@ fn mime_of(name: &str) -> &'static str {
     }
 }
 
+/// Where a press lands ([`App::press`]), in points from the view's top left
+/// corner.
+#[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct PressOptions {
+    /// The point in the view the press lands on; its middle when omitted.
+    pub position: Option<Point<Points>>,
+}
+
 /// How far a drag moves the finger ([`App::drag`]), in points.
 #[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
 pub struct DragBy {
@@ -1226,6 +1221,128 @@ pub struct DragBy {
     /// Downwards (negative: upwards).
     #[prop(default)]
     pub y: Points,
+}
+
+/// Timing for a finger or mouse drag: [`crate::DragOptions`] as a test
+/// writes it, in milliseconds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct DragOptions {
+    /// Total milliseconds to rest before moving; defaults to 100. A hold
+    /// past `delayLongPress` delivers the long press before movement.
+    #[prop(skip_none)]
+    pub hold: Option<f64>,
+}
+
+impl DragOptions {
+    /// The options `options` asks for; a hold that is no duration is a
+    /// `RangeError`.
+    fn resolve(options: Option<Self>) -> Result<crate::DragOptions, JsError> {
+        crate::DragOptions::from_ms(options.and_then(|options| options.hold))
+            .map_err(JsError::Range)
+    }
+}
+
+/// A finger of [`App::touch`] and its actions, one per tick: W3C
+/// WebDriver's touch pointer input source.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchPointer {
+    /// The touch's `identifier` while the finger is down; later `touch`
+    /// steps name the finger by it.
+    pub id: u32,
+    /// What it does, the first in the first tick. A finger with fewer
+    /// actions rests in the ticks after its last.
+    pub actions: Vec<TouchAction>,
+}
+
+/// What a finger does in a tick ([`TouchPointer::actions`]).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchAction {
+    /// `"down"` on `target`, `"move"` to `position`, `"up"`, `"cancel"`
+    /// (the system cancels the touch) or `"pause"`.
+    #[prop(rename = "type")]
+    pub kind: TouchActionType,
+    /// What a `"down"` lands on (a selector).
+    pub target: Option<String>,
+    /// Where a `"down"` lands in `target` (its middle when omitted), or
+    /// where a `"move"` goes in the view the finger went down on: points
+    /// from the view's top left corner.
+    pub position: Option<Point<Points>>,
+    /// How long a `"pause"` makes its tick last, in milliseconds (a display
+    /// frame at least).
+    pub duration: Option<f64>,
+}
+
+/// A [`TouchAction`]'s `type`: W3C WebDriver's `pointerDown`,
+/// `pointerMove`, `pointerUp`, `pointerCancel` and `pause`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum TouchActionType {
+    /// The finger goes down.
+    #[default]
+    Down,
+    /// The finger moves.
+    Move,
+    /// The finger lifts.
+    Up,
+    /// The system cancels the finger's touch.
+    Cancel,
+    /// The finger does nothing this tick.
+    Pause,
+}
+
+impl TouchPointer {
+    /// The pointer `self` describes; an action with a field its type does
+    /// not take, or without one it needs, is a `TypeError`.
+    fn resolve(self) -> Result<crate::TouchPointer, JsError> {
+        let id = self.id;
+        let actions = self
+            .actions
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let wrong = |what: &str| {
+                    JsError::Type(format!(
+                        "touch pointer {id}, action {}: a `{}` {what}",
+                        i + 1,
+                        a.kind.js_name()
+                    ))
+                };
+                let action = match a.kind {
+                    TouchActionType::Down => crate::TouchAction::Down {
+                        target: a.target.clone().ok_or_else(|| wrong("needs a `target`"))?,
+                        position: a.position,
+                    },
+                    TouchActionType::Move => crate::TouchAction::Move {
+                        position: a.position.ok_or_else(|| wrong("needs a `position`"))?,
+                    },
+                    TouchActionType::Up => crate::TouchAction::Up,
+                    TouchActionType::Cancel => crate::TouchAction::Cancel,
+                    TouchActionType::Pause => crate::TouchAction::Pause {
+                        duration: a
+                            .duration
+                            .map(duration)
+                            .transpose()
+                            .map_err(JsError::Range)?,
+                    },
+                };
+                if a.target.is_some() && a.kind != TouchActionType::Down {
+                    return Err(wrong("takes no `target`"));
+                }
+                if a.position.is_some()
+                    && !matches!(a.kind, TouchActionType::Down | TouchActionType::Move)
+                {
+                    return Err(wrong("takes no `position`"));
+                }
+                if a.duration.is_some() && a.kind != TouchActionType::Pause {
+                    return Err(wrong("takes no `duration`"));
+                }
+                Ok(action)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(crate::TouchPointer::new(id, actions))
+    }
 }
 
 /// An action of the context menu the app shows (`app.menu()`).
@@ -1256,6 +1373,17 @@ pub struct SpanStyle {
     pub font_size: f64,
     /// Its font weight (400 regular, 700 bold).
     pub font_weight: f64,
+    /// Its line height, in points (a multiple or ems of the font size
+    /// resolved against it); absent for the font's natural line height.
+    #[prop(skip_none)]
+    pub line_height: Option<f64>,
+    /// The extra space between its characters, in points (ems resolved).
+    pub letter_spacing: f64,
+    /// The `fontFamily` it has, as the app wrote it (a list stays a list);
+    /// absent for the system font. It is the family asked for, not the
+    /// face a platform falls back to for characters it lacks.
+    #[prop(skip_none)]
+    pub font_family: Option<String>,
     /// Whether it is italic.
     pub italic: bool,
     /// Whether it is underlined.
@@ -1278,6 +1406,10 @@ impl From<nsh_core::ResolvedTextStyle> for SpanStyle {
             background_color: style.background.map(|b| css(b.color)),
             font_size: f64::from(style.font_size.0),
             font_weight: f64::from(style.font_weight),
+            line_height: (style.line_height > nsh_core::Points::ZERO)
+                .then_some(f64::from(style.line_height.0)),
+            letter_spacing: f64::from(style.letter_spacing.0),
+            font_family: style.font_family.map(|f| f.name().to_string()),
             italic: style.italic,
             underline: style.decoration.underline,
             line_through: style.decoration.line_through,
@@ -1311,6 +1443,100 @@ impl From<crate::screen::ViewStyle> for ViewStyle {
     }
 }
 
+/// Where layout placed a view (`app.layout`), in the root's points.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct ViewLayout {
+    /// Its left edge.
+    pub x: f64,
+    /// Its top edge.
+    pub y: f64,
+    /// Its width.
+    pub width: f64,
+    /// Its height.
+    pub height: f64,
+    /// It or a view around it is hidden (`visibility: hidden`).
+    pub hidden: bool,
+    /// A view around it that clips (`overflow: hidden`, a scroll view)
+    /// cuts part or all of it.
+    pub clipped: bool,
+}
+
+impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
+    fn from(l: nsh_dev::protocol::ViewLayout) -> Self {
+        ViewLayout {
+            x: f64::from(l.x),
+            y: f64::from(l.y),
+            width: f64::from(l.width),
+            height: f64::from(l.height),
+            hidden: l.hidden,
+            clipped: l.clipped,
+        }
+    }
+}
+
+/// A node of the accessibility tree (`app.accessibility`).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct AccessibilityNode {
+    /// Its `role`, absent without one.
+    #[prop(skip_none)]
+    pub role: Option<String>,
+    /// Its `accessibilityLabel`.
+    #[prop(skip_none)]
+    pub label: Option<String>,
+    /// Its accessible name, the one `role:<role>[<name>]` matches: its
+    /// `accessibilityLabel`, else the texts inside it.
+    pub name: String,
+    /// It takes no presses.
+    pub disabled: bool,
+    /// It is selected.
+    pub selected: bool,
+    /// Its checked state: `"true"`, `"false"` or `"mixed"`.
+    #[prop(skip_none)]
+    pub checked: Option<String>,
+    /// Whether it is expanded, for an expandable view.
+    #[prop(skip_none)]
+    pub expanded: Option<bool>,
+    /// A toggle button's toggle state (`accessibilityState.pressed`):
+    /// `"true"`, `"false"` or `"mixed"`; absent when it is unset.
+    #[prop(skip_none)]
+    pub pressed: Option<String>,
+    /// Its `accessibilityState.busy`: it is loading.
+    pub busy: bool,
+    /// Its `accessibilityValue.text`.
+    #[prop(skip_none)]
+    pub value: Option<String>,
+    /// Its `accessibilityLevel`.
+    #[prop(skip_none)]
+    pub level: Option<u32>,
+    /// Its `accessibilityDescription`.
+    #[prop(skip_none)]
+    pub description: Option<String>,
+    /// The views inside it with a role or a label, in tree order.
+    pub children: Vec<AccessibilityNode>,
+}
+
+impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
+    fn from(n: nsh_dev::protocol::AccessibilityNode) -> Self {
+        AccessibilityNode {
+            role: n.role,
+            label: n.label,
+            name: n.name,
+            disabled: n.disabled,
+            selected: n.selected,
+            checked: n.checked,
+            expanded: n.expanded,
+            pressed: n.pressed,
+            busy: n.busy,
+            value: n.value,
+            level: n.level,
+            description: n.description,
+            children: n.children.into_iter().map(Self::from).collect(),
+        }
+    }
+}
+
 /// What [`WaitOptions`] waits for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum WaitState {
@@ -1329,8 +1555,8 @@ impl WaitOptions {
     }
 }
 
-impl From<&nsh_core::Dialog> for Dialog {
-    fn from(dialog: &nsh_core::Dialog) -> Self {
+impl From<&nsh_core::AlertDialogRequest> for Dialog {
+    fn from(dialog: &nsh_core::AlertDialogRequest) -> Self {
         Dialog {
             title: dialog.title.clone(),
             message: dialog.message.clone(),
@@ -1529,6 +1755,8 @@ pub(crate) struct Launch {
     /// What the test gives of the environment: a real platform's host pins
     /// it, defaults included, and keeps its own for what it leaves out.
     pub(crate) safe_area: Option<SafeArea>,
+    /// The regions the device reserves (a headless run's only).
+    pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,
@@ -1922,6 +2150,25 @@ impl Clock {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
         app.as_mut().ok_or(CLOSED)?.set_system_time(time.0)
     }
+
+    /// Pauses the clock, as Playwright's `clock.pauseAt` does at the
+    /// current time: from now on only `runFor`, `fastForward` and gestures
+    /// (by the time they take) move it. The other steps run what is due
+    /// now and leave the clock where it is; a frame the app asks for waits
+    /// for the next move, and native animations keep their values. Waits
+    /// (`wait`, `waitFor`, `waitUntil`) wait in real time only and reject
+    /// at their timeout. Headless only for now.
+    pub fn pause(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.pause_clock()
+    }
+
+    /// Resumes the clock after `pause()`: steps and waits move it
+    /// again while the app animates.
+    pub fn resume(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.resume_clock()
+    }
 }
 
 /// A window of an app (`app.window(id)`), on a desktop: what the platform
@@ -2027,11 +2274,19 @@ const CLOSED: &str = "the app is closed: the test that opened it ended";
 #[class]
 impl App {
     /// Presses what `selector` names (or the nearest view around it that
-    /// hears presses, as a tap on a button's text does). On iOS, a header
-    /// button of `ios.headerRightItems` is pressed too, by `id:<key>` or
-    /// its label: it presses it, or opens its menu.
-    pub async fn press(this: Instance<Self>, selector: String) -> Result<(), JsError> {
-        step(&this, move |app| app.press(&selector)).await
+    /// hears presses, as a tap on a button's text does), at
+    /// `options.position` in it when given: points from its top left
+    /// corner, so a press can land on a part another view does not cover
+    /// (a sheet's backdrop around its panel). On iOS, a header button of
+    /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
+    /// `id:<key>` or its label: it presses it, or opens its menu.
+    pub async fn press(
+        this: Instance<Self>,
+        selector: String,
+        options: Option<PressOptions>,
+    ) -> Result<(), JsError> {
+        let at = options.and_then(|options| options.position);
+        step(&this, move |app| app.press(&selector, at)).await
     }
 
     /// Presses the characters of a text that `selector` names, as a tap on
@@ -2077,30 +2332,35 @@ impl App {
     }
 
     /// Drags what `selector` names: a finger lands on its middle, rests for
-    /// 100 ms, moves by `{ x, y }` points (or onto the middle of the view a
-    /// second selector names), 10 per display frame, and lifts. A pan
-    /// moves with it (`onPanStart`, `onPanEnd`), the views listening to
-    /// touches hear them, a scroll view scrolls (pulled past its top, it
-    /// refreshes), and the press under the finger is cancelled. Onto a
-    /// view: headless runs only.
+    /// `options.hold` milliseconds (100 by default), moves by `by` points,
+    /// 10 per display frame, and lifts. On a desktop or the web it is the
+    /// mouse, its button down. A pan moves with it (`onPanStart`, `onPanEnd`),
+    /// the views listening to touches hear them (`pointerType` `"touch"`,
+    /// or `"mouse"`), a scroll view scrolls with a finger (pulled past its
+    /// top, it refreshes) but not with the mouse, and the press is cancelled.
     pub async fn drag(
         this: Instance<Self>,
         selector: String,
-        to: DragTarget,
+        by: DragBy,
+        options: Option<DragOptions>,
     ) -> Result<(), JsError> {
-        step(&this, move |app| app.drag(&selector, to.0)).await
+        let by = nsh_core::geometry::point(by.x, by.y);
+        let options = DragOptions::resolve(options)?;
+        step(&this, move |app| app.drag(&selector, by, options)).await
     }
 
     /// Drags as `drag` does but keeps the finger down, so the test can look
     /// at the screen mid-drag (a drag preview, a drop line); `drop()` lifts
-    /// it. Headless only for now.
+    /// it. Headless, Linux and iOS; other native agents reject this step.
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,
         by: DragBy,
+        options: Option<DragOptions>,
     ) -> Result<(), JsError> {
         let by = nsh_core::geometry::point(by.x, by.y);
-        step(&this, move |app| app.drag_and_hold(&selector, by)).await
+        let options = DragOptions::resolve(options)?;
+        step(&this, move |app| app.drag_and_hold(&selector, by, options)).await
     }
 
     /// Drops local files (`file:` URLs, as a file manager drags them) on
@@ -2115,9 +2375,31 @@ impl App {
         step(&this, move |app| app.drop_files(&selector, uris)).await
     }
 
-    /// Lifts the finger `dragAndHold` left down, where it is.
+    /// Lifts the finger `dragAndHold` left down, where it is, at rest as a
+    /// finger held still: the time the steps between let pass (a `wait`)
+    /// passed for it, so its touch's `timestamp` comes that much after its
+    /// last move, and the gesture ends with no speed.
     pub async fn drop(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.drop_held()).await
+    }
+
+    /// Several fingers at once, as W3C WebDriver's Actions drive touch
+    /// pointers: each pointer is a finger with an action per tick, and a
+    /// tick runs the n-th action of every finger, then a display frame (or
+    /// its longest `pause`) passes. The views listening to touches hear
+    /// them (`onTouch*`, the responder's `onResponder*`, `PanResponder`),
+    /// `pointerType` `"touch"`, with each finger's `id` as its
+    /// `identifier`. Fingers stay down across steps until they lift or are
+    /// cancelled, and the time between steps (a `wait`) passes for them:
+    /// their touches' `timestamp` counts it. Native presses, pans and
+    /// scroll views do not take these touches (`press` and `drag` drive
+    /// those). Headless only for now.
+    pub async fn touch(this: Instance<Self>, pointers: Vec<TouchPointer>) -> Result<(), JsError> {
+        let pointers = pointers
+            .into_iter()
+            .map(TouchPointer::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        step(&this, move |app| app.touch(&pointers)).await
     }
 
     /// The mouse's secondary button over the middle of what `selector`
@@ -2159,14 +2441,15 @@ impl App {
 
     /// Chooses the open context menu's action labelled `label` (a
     /// submenu's: `"Share > Mail"`), as a click on it: the app hears
-    /// `onMenu`, then the menu closes. On iOS it is a menu the system
-    /// shows (a `MenuButton`'s, a `ContextMenu`'s, a header button's),
-    /// chosen from as a tap does.
+    /// `onMenu`, then the menu closes. On iOS and Android it is a menu the
+    /// system shows (a `MenuButton`'s, a `ContextMenu`'s; on iOS a header
+    /// button's too), chosen from as a tap does.
     pub async fn choose_menu_item(this: Instance<Self>, label: String) -> Result<(), JsError> {
         step(&this, move |app| app.choose_menu_item(&label)).await
     }
 
-    /// Closes the open context menu with nothing chosen, as Escape does.
+    /// Closes the open context menu with nothing chosen, as Escape does (on
+    /// iOS a tap outside the system's menu, on Android the back button).
     pub async fn close_menu(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.close_menu()).await
     }
@@ -2215,7 +2498,8 @@ impl App {
     /// no selector says
     /// (`app.storage().note === "Milk"`). On a manual clock it moves the
     /// clock as `waitFor` does, a display frame between two looks, by the
-    /// timeout at most, and rejects as `waitFor` does.
+    /// timeout at most, and rejects as `waitFor` does; on a paused one
+    /// (`clock.pause()`) it waits in real time only.
     pub async fn wait_until(
         this: Instance<Self>,
         condition: Callback<(), bool>,
@@ -2252,7 +2536,7 @@ impl App {
                 ))
                 .with_code(failure::TIMED_OUT));
             }
-            if let (Some(moved), Some(clock_left)) = (&mut moved, clock_left)
+            if let Some(clock_left) = clock_left
                 && !clock_left.is_zero()
             {
                 let by = serve(
@@ -2262,7 +2546,9 @@ impl App {
                 .await
                 .and_then(|framed| framed)
                 .map_err(step_error)?;
-                *moved += by;
+                // A paused clock (`clock.pause()`) does not move: the wait
+                // goes on in real time only.
+                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
                 continue;
             }
             let wait = left.min(Duration::from_millis(50));
@@ -2278,7 +2564,9 @@ impl App {
 
     /// Holds a finger on what `selector` names (or the nearest view around
     /// it that hears long presses or presses) for its `delayLongPress`
-    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`.
+    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`. The finger's
+    /// touches' `timestamp` count the hold: it lifts that long after it
+    /// went down.
     pub async fn long_press(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.long_press(&selector)).await
     }
@@ -2333,6 +2621,30 @@ impl App {
         self.with(|app| app.view_style(&selector).map(|s| s.map(ViewStyle::from)))
     }
 
+    /// Where layout placed the view `selector` names, in the root's
+    /// points: `x`, `y`, `width`, `height`, whether it is `hidden`, and
+    /// whether a view around it that clips cuts it (`clipped`); `null`
+    /// when none is on screen.
+    pub fn layout(&self, selector: String) -> Result<Option<ViewLayout>, JsError> {
+        self.with(|app| app.layout(&selector).map(|l| l.map(ViewLayout::from)))
+    }
+
+    /// The accessibility tree as assistive technologies read it: the
+    /// views on screen with a role or a label, each with `role`, `label`,
+    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `level`,
+    /// `description` and the nodes inside it (`children`). With a
+    /// selector, from the view it names (`null` when none is on screen);
+    /// without, from a root that has no role.
+    pub fn accessibility(
+        &self,
+        selector: Option<String>,
+    ) -> Result<Option<AccessibilityNode>, JsError> {
+        self.with(|app| {
+            app.accessibility(selector.as_deref())
+                .map(|n| n.map(AccessibilityNode::from))
+        })
+    }
+
     /// What the app's storage holds now.
     pub fn storage(&self) -> Result<Entries, String> {
         if let Some(storage) = &self.storage {
@@ -2385,43 +2697,43 @@ impl App {
         self.with(|app| Ok(app.picks()?.iter().map(PickRequest::from).collect()))
     }
 
-    /// The speech recognition sessions the app started (`Speech.start`),
-    /// in order. Headless apps recognize speech: a session listens at once
-    /// (its `start`), and `hear` speaks for the user. Headless runs only.
-    pub fn speech_requests(&self) -> Result<Vec<SpeechRequest>, JsError> {
-        self.with(|app| {
-            Ok(app
-                .speech_requests()?
-                .iter()
-                .map(SpeechRequest::from)
-                .collect())
+    /// Calls `method` of the fake named `name` with `args`: the stand-in a
+    /// native module the app turns on gives headless runs in place of a
+    /// device (`"nsh-extra/speech"`: the recognizer the test speaks into;
+    /// its methods are documented with the module).
+    /// Resolves with its answer once the app is quiet. Rejects when no
+    /// module of the app gives that fake, or the fake refuses the call.
+    /// Headless runs only.
+    pub async fn fake(
+        this: Instance<Self>,
+        name: String,
+        method: String,
+        args: Option<Vec<JsonValue>>,
+    ) -> Result<JsonValue, JsError> {
+        let answer = Arc::new(Mutex::new(JsonValue::Null));
+        let out = answer.clone();
+        let args = args.unwrap_or_default();
+        step(&this, move |app| {
+            *out.lock().unwrap_or_else(|e| e.into_inner()) =
+                app.call_fake(&name, &method, &args)?;
+            Ok(())
         })
+        .await?;
+        Ok(std::mem::take(
+            &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
+        ))
     }
 
-    /// The user says `text`, the whole transcript so far, to the speech
-    /// session listening: the app gets it as a `result` that is not final.
-    /// Then waits until the app is quiet. Rejects when no session listens.
+    /// The work the app's core did since the app opened, every step
+    /// taken so far included: ops applied, commits and their mount items,
+    /// views laid out and texts measured anew. They depend on the app and
+    /// the steps alone, so a test holds a change to them, where a timing
+    /// would vary with the machine:
+    /// `const before = app.workCounts(); await app.press("id:more");`
+    /// `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`.
     /// Headless runs only.
-    pub async fn hear(this: Instance<Self>, text: String) -> Result<(), JsError> {
-        step(&this, move |app| app.hear(&text)).await
-    }
-
-    /// Ends the speech session listening: with `error` (`"no-speech"`,
-    /// `"not-allowed"`, `"audio-capture"`, `"network"`,
-    /// `"language-not-supported"`, `"unavailable"`, `"failed"`), or without
-    /// one as when the user stops talking: the transcript as the final
-    /// `result`, then `end` (`no-speech` when nothing was heard). Then
-    /// waits until the app is quiet. Rejects when no session listens.
-    /// Headless runs only.
-    pub async fn end_speech(this: Instance<Self>, error: Option<String>) -> Result<(), JsError> {
-        let error = match error {
-            None => None,
-            Some(name) => Some(
-                nsh_core::speech::SpeechError::from_name(&name)
-                    .ok_or_else(|| JsError::Type(format!("no speech error {name:?}")))?,
-            ),
-        };
-        step(&this, move |app| app.end_speech(error)).await
+    pub fn work_counts(&self) -> Result<WorkCounts, JsError> {
+        self.with(|app| Ok(app.work_counts()?.into()))
     }
 
     /// What the app asked of the speaker (`Sound`, `AudioPlayer`), in
@@ -2471,6 +2783,42 @@ impl App {
             steps: self.steps.clone(),
             id,
         }
+    }
+
+    /// The OS asks the app to show itself (`Application.on("reopen")`);
+    /// headless runs only. Resolves once the app is quiet.
+    pub async fn reopen(this: Instance<Self>) -> Result<(), JsError> {
+        let steps = this.with(|app| app.steps.clone());
+        steps.run(move |app| app.reopen()).await
+    }
+
+    /// The user asks to quit as the Quit item or the platform's quit key
+    /// does (`Application.on("quitRequest")`); headless runs only. Resolves
+    /// once the app is quiet.
+    pub async fn quit_request(this: Instance<Self>) -> Result<(), JsError> {
+        step(&this, |app| app.quit_request()).await
+    }
+
+    /// The ids of the app's open windows, in opening order
+    /// (`app.windowIds()`).
+    pub fn window_ids(this: Instance<Self>) -> Result<Vec<String>, JsError> {
+        let steps = this.with(|app| app.steps.clone());
+        let mut app = steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(app) = app.as_deref_mut() else {
+            return Err(JsError::Error(CLOSED.to_owned()));
+        };
+        app.window_ids().map_err(step_error)
+    }
+
+    /// Whether the app quit: `Application.quit()`, its Quit item, or the
+    /// core quitting on the app's last window's close (`app.quit()`).
+    pub fn quit(this: Instance<Self>) -> Result<bool, JsError> {
+        let steps = this.with(|app| app.steps.clone());
+        let mut app = steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(app) = app.as_deref_mut() else {
+            return Err(JsError::Error(CLOSED.to_owned()));
+        };
+        app.quit().map_err(step_error)
     }
 
     /// The app's keyboard, whose keys the test presses.
@@ -2582,26 +2930,6 @@ impl App {
         step(&this, move |app| app.fail_open_urls(&url)).await
     }
 
-    /// The platform shows a share sheet from now on (`Share.available()`
-    /// resolves `true`), and the user answers every one the app shows
-    /// (`Share.show`) as `answer` says: shared, to its `target` if it names
-    /// one, or dismissed. What the app shares is listed by `shares`. Then
-    /// waits until the app is quiet. Headless only: a real platform shows
-    /// its own sheet.
-    pub async fn on_share(this: Instance<Self>, answer: ShareAnswer) -> Result<(), JsError> {
-        let outcome = match answer.action {
-            ShareAnswerAction::Shared => nsh_core::share::ShareOutcome::shared(answer.target),
-            ShareAnswerAction::Dismissed => nsh_core::share::ShareOutcome::dismissed(),
-        };
-        step(&this, move |app| app.on_share(outcome)).await
-    }
-
-    /// What the app shared (`Share.show`), in order: recorded, never
-    /// shared, and answered as `onShare` says. Headless only.
-    pub fn shares(&self) -> Result<Vec<SharedContent>, JsError> {
-        self.with(|app| Ok(app.shares()?.iter().map(SharedContent::from).collect()))
-    }
-
     /// Moves the app to `state`, as the system does when the user leaves it
     /// (`"background"`), switches to another app or window (`"inactive"`)
     /// and comes back (`"active"`); `lifecycle()` follows. Headless only.
@@ -2614,6 +2942,20 @@ impl App {
     /// Headless only.
     pub async fn wake(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, |app| app.wake()).await
+    }
+
+    /// Moves the device to the network `state` names
+    /// (`{ kind: "none" }` offline, `{ kind: "cellular", expensive: true }`,
+    /// `{ cellularData: "restricted" }`), as the system reports when the
+    /// route or the user's settings change; `network()` follows, with what
+    /// it does not name as it was. A headless app starts with the kind
+    /// `"unknown"`, which counts as online. It moves no request: routes
+    /// (`open`'s `network`) still answer. Headless only.
+    pub async fn set_network_state(
+        this: Instance<Self>,
+        state: NetworkStateOptions,
+    ) -> Result<(), JsError> {
+        step(&this, move |app| app.set_network_state(state)).await
     }
 
     /// Gives the user the locale settings `settings` names

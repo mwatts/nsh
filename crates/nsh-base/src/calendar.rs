@@ -6,7 +6,10 @@
 //!   a day selects it (`CalendarState::select_date`): with `range` the
 //!   first press starts a range and the second ends it (an earlier day
 //!   starts it again). `onChange({ value })` reports a complete value only
-//!   (`CalendarEvent::Selected`); a half range shows until it completes.
+//!   (`CalendarEvent::Selected`); a half range shows until it completes,
+//!   and `onChangeStart({ value })` reports it (`[start, null]`), so the
+//!   app can show its start elsewhere and wait for the end. An app that
+//!   sets `value` to it owns it: a value it sets next replaces it.
 //! - **Views**: the days of `numberOfMonths` months side by side, the
 //!   twelve months of the shown year (`monthToggle`) or a page of twenty
 //!   years of `yearRange` (`yearToggle`); picking a month or a year goes
@@ -23,6 +26,11 @@
 //!   ends, Page Up and Down a month (with Shift a year), Return and Space
 //!   select. Disabled days take no focus: a move passes over them, and
 //!   the stop is never on one. Moving past the shown months turns them.
+//!   The month and the year views are one stop of Tab each too, on the
+//!   shown month or year (else the page's first year): the arrows move a
+//!   month or a year, or a row, Home and End to the row's ends, Page Up
+//!   and Down (the year view) a page of years, a move past the page
+//!   turning it; Return and Space pick, handing the focus to the days.
 //! - **Items**: every control is an item the app draws (`renderItem`,
 //!   [`CalendarEntry`]: what it is, its kind, value and date, never its
 //!   state) and styles (`itemClass`): `selected:` on the selected date or
@@ -32,14 +40,18 @@
 //!   attributes Tailwind's `data-*:` variants read (as shadcn's calendar):
 //!   `data-range-start`, `data-range-end` and `data-range-middle` on a
 //!   complete range's days (a half range's start is `selected:` alone),
-//!   `data-today`, `data-outside` on the days of the months
-//!   around (`group-*:` inside, under `group`). So a drawing is made once
-//!   per item: the keys, a pick and the focus draw nothing again, and a
-//!   turn of the months draws the days it brings once each (a day's
-//!   drawing is kept by its month and date, so with several months the
-//!   ones still shown keep theirs). Without `renderItem` an item shows its
-//!   number, and Previous / Next `‹` / `›`, as `gpui-base`'s default
-//!   labels.
+//!   `data-range-preview-start`, `data-range-preview-end` and
+//!   `data-range-preview-middle` on the days from a half range's start to
+//!   the day the mouse or the keyboard is on (the range a pick there makes,
+//!   as React Aria's range calendar highlights it; none before the start,
+//!   where a pick starts again), `data-today`, `data-outside` on the days
+//!   of the months around (`group-*:` inside, under `group`). So a drawing
+//!   is made once per item: the keys, the mouse, a pick and the focus draw
+//!   nothing again, and a turn of the months draws the days it brings once
+//!   each (a day's drawing is kept by its month and date, so with several
+//!   months the ones still shown keep theirs). Without `renderItem` an item
+//!   shows its number, and Previous / Next `‹` / `›`, as `gpui-base`'s
+//!   default labels.
 //! - **Layout**: the grid fills the width it is given, as a table's
 //!   columns do: the months share the body, and the weekdays, the days and
 //!   the months and years to pick share their rows equally (`flex: 1`), so
@@ -468,6 +480,35 @@ impl JsValue for Matcher {
     }
 }
 
+/// A month of a calendar, as a date in it (TS: an ISO date,
+/// `"2026-12-01"`; the day is not used).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarMonth(pub NaiveDate);
+
+impl From<NaiveDate> for CalendarMonth {
+    fn from(date: NaiveDate) -> Self {
+        Self(date)
+    }
+}
+
+impl JsValue for CalendarMonth {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "string".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        value
+            .as_string()
+            .and_then(|s| parse_date(&s))
+            .map(Self)
+            .ok_or_else(|| value.expected("an ISO date (`2026-12-01`)"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        iso(self.0).to_js(host)
+    }
+}
+
 /// The years a calendar's year view pages through (TS `[start, end]`):
 /// `start` included, `end` not (`gpui-base`'s `year_range`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -542,8 +583,10 @@ pub enum CalendarItemKind {
 /// takes no press; the weekdays and the months' titles are labels, never
 /// disabled), `focus-visible:` (the day with the keyboard), and on the days the `data-*`
 /// attributes `data-range-start`, `data-range-end`, `data-range-middle`,
-/// `data-today` and `data-outside` (`group-selected:`,
-/// `group-data-range-start:`, ... inside, under `group` in `itemClass`).
+/// `data-range-preview-start`, `data-range-preview-end`,
+/// `data-range-preview-middle`, `data-today` and `data-outside`
+/// (`group-selected:`, `group-data-range-start:`, ... inside, under `group`
+/// in `itemClass`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct CalendarEntry {
@@ -581,6 +624,9 @@ pub struct CalendarProps {
     /// The value at first, while `value` is not set.
     #[prop(default)]
     pub default_value: Prop<Date>,
+    /// The month the calendar shows at first while it has no value, as a
+    /// date in it (default: today's month). A value's month comes first.
+    pub default_month: Prop<Option<CalendarMonth>>,
     /// Pick a range: the first press starts it, the second ends it.
     #[prop(default)]
     pub range: Prop<bool>,
@@ -630,6 +676,9 @@ pub struct CalendarProps {
     /// weekdays and the months' titles are labels, never disabled),
     /// `focus-visible:` with the keyboard on it; on the days `data-range-start:`,
     /// `data-range-end:`, `data-range-middle:` (a range's days),
+    /// `data-range-preview-start:`, `data-range-preview-end:`,
+    /// `data-range-preview-middle:` (while a range is half picked, the days
+    /// from its start to the day the mouse or the keyboard is on),
     /// `data-today:` and `data-outside:` (a day of the months around); with `group`, the
     /// content follows them (`group-selected:`, `group-data-today:`, ...).
     pub item_class: Prop<Option<SharedString>>,
@@ -645,11 +694,19 @@ pub struct CalendarProps {
 
 /// The events of a [`Calendar`].
 #[derive(Debug, Clone, PartialEq, Event)]
+#[non_exhaustive]
 pub enum CalendarEvent {
     /// The user picked a complete value (`gpui-base`'s `Selected`): a day,
     /// or a range's end. A `value` the app passes is never reported.
     #[args(value)]
     Change(Date),
+    /// The user started a range (`[start, null]`): the first press, or a
+    /// press that starts it again. It shows half picked until a press ends
+    /// it, which `onChange` reports. An app that sets `value` to it owns
+    /// it: a value the app sets next (the one before, on a Cancel)
+    /// replaces it.
+    #[args(value)]
+    ChangeStart(Date),
 }
 
 /// Which view the calendar shows (`gpui-base`'s `CalendarView`).
@@ -714,6 +771,7 @@ pub(crate) fn today() -> NaiveDate {
 /// `DatePicker` passes on.
 #[derive(Clone, Copy)]
 pub(crate) struct Config {
+    pub(crate) default_month: Prop<Option<CalendarMonth>>,
     pub(crate) number_of_months: Prop<u32>,
     pub(crate) first_day_of_week: Prop<u32>,
     pub(crate) disabled_matcher: Prop<Option<Matcher>>,
@@ -753,6 +811,12 @@ pub(crate) struct Grid {
     today: NaiveDate,
     /// The day the keyboard is on while the days have the focus.
     cursor: Signal<Option<NaiveDate>>,
+    /// The day a half range's preview reaches to ([`Marks::of`]): the
+    /// enabled day the mouse moved over or the keyboard moved to, whichever
+    /// came last. It stays when the mouse leaves the days: the keyboard's
+    /// day is not the user's aim unless the keyboard moves (a date picker
+    /// opening on the desktops puts it on today).
+    reach: Signal<Option<NaiveDate>>,
     /// The day to give the focus to once it is made.
     focus_to: Signal<Option<NaiveDate>>,
     /// The days' stop of Tab as each day reads it ([`Grid::is_stop`]).
@@ -765,6 +829,18 @@ pub(crate) struct Grid {
     /// A day asked for the focus while another has it: the other's blur is
     /// the keyboard moving, not leaving the days.
     moving: Stored<bool>,
+    /// The month (its number) or the year the keyboard is on while an item
+    /// of the month or the year view has the focus.
+    pick_cursor: Signal<Option<i32>>,
+    /// The month or the year to give the focus to once its item is made.
+    pick_focus_to: Signal<Option<i32>>,
+    /// An item of the month or the year view has the keyboard focus.
+    picker_focused: Signal<bool>,
+    /// The place of the month or the year view's item with the focus.
+    picker_cell: Stored<Option<usize>>,
+    /// An item of the view asked for the focus while another has it: the
+    /// other's blur is the keyboard moving, not leaving the view.
+    picker_moving: Stored<bool>,
     /// The days the app's JS function disabled (of every month it was
     /// asked about), read after [`Grid::js_answered`].
     js_disabled: Stored<HashSet<NaiveDate>>,
@@ -780,7 +856,13 @@ impl Grid {
     pub(crate) fn new(config: Config, value: impl Fn() -> Date + 'static) -> Self {
         let today = today();
         let start = untracked(&value);
-        let shown_month = start.start().unwrap_or(today).with_day(1).unwrap_or(today);
+        // Read once: the month is where the calendar starts, and the
+        // header's turns are the user's from then on.
+        let first = start
+            .start()
+            .or_else(|| config.default_month.get_untracked().map(|month| month.0))
+            .unwrap_or(today);
+        let shown_month = first.with_day(1).unwrap_or(first);
         let grid = Self {
             config,
             shown: signal(start),
@@ -789,11 +871,17 @@ impl Grid {
             year_page: signal(0),
             today,
             cursor: signal(None),
+            reach: signal(None),
             focus_to: signal(None),
             stop_lit: stored(std::array::from_fn(|_| signal(None))),
             days_focused: signal(false),
             focused_cell: stored(None),
             moving: stored(false),
+            pick_cursor: signal(None),
+            pick_focus_to: signal(None),
+            picker_focused: signal(false),
+            picker_cell: stored(None),
+            picker_moving: stored(false),
             js_disabled: stored(HashSet::new()),
             js_answered: signal(0),
             terminal: is_terminal(),
@@ -927,17 +1015,16 @@ impl Grid {
         });
     }
 
-    /// The user picked `day`: the new value, reported to `changed` once
-    /// complete (`CalendarState::activate_date`).
+    /// The user picked `day`: the new value, reported to `changed`
+    /// whether complete (`CalendarState::activate_date`) or a range's
+    /// start.
     fn pick(self, day: NaiveDate, changed: &dyn Fn(Date)) {
         if untracked(|| self.disabled(day)) {
             return;
         }
         let next = self.shown.get_untracked().picked(day);
         self.show(next);
-        if next.is_complete() {
-            changed(next);
-        }
+        changed(next);
     }
 
     /// The days are on screen: their month is shown.
@@ -1099,18 +1186,211 @@ impl Grid {
             }
         });
     }
+
+    /// The first year of the page of years with `year` (the pages run on
+    /// from [`YearRange::start`] [`YEARS_PER_PAGE`] at a time).
+    fn year_page_of(self, year: i32) -> i32 {
+        let start = self.years().start;
+        start + (year - start).div_euclid(YEARS_PER_PAGE as i32) * YEARS_PER_PAGE as i32
+    }
+
+    /// How many years a row of the year view has.
+    fn years_per_row(self) -> i32 {
+        match self.terminal {
+            true => TERMINAL_YEARS_PER_ROW as i32,
+            false => YEARS_PER_ROW as i32,
+        }
+    }
+
+    /// The years the shown page holds: from its first to before the
+    /// range's end.
+    fn page_years(self) -> std::ops::Range<i32> {
+        let page = self.year_page.get();
+        page..(page + YEARS_PER_PAGE as i32).min(self.years().end)
+    }
+
+    /// How many items a row of the month or the year view has.
+    fn pick_per_row(self) -> i32 {
+        match self.view.get_untracked() {
+            Mode::Month => MONTHS_PER_ROW as i32,
+            _ => self.years_per_row(),
+        }
+    }
+
+    /// The first and the last month or year of the row of the month or the
+    /// year view with `value`.
+    fn pick_row(self, value: i32) -> (i32, i32) {
+        let per = self.pick_per_row();
+        let (first, last) = match self.view.get_untracked() {
+            Mode::Month => (1, 12),
+            _ => {
+                let page = self.year_page.get_untracked();
+                (page, self.years().end - 1)
+            }
+        };
+        let start = first + (value - first).div_euclid(per) * per;
+        (start, (start + per - 1).min(last))
+    }
+
+    /// The month or the year view's stop of Tab (tracked): the keyboard's
+    /// month or year, else the shown one, else (a page of years without
+    /// it) the page's first.
+    fn pick_stop(self) -> i32 {
+        if self.view.get() == Mode::Month {
+            return self
+                .pick_cursor
+                .get()
+                .unwrap_or_else(|| self.page.with(NaiveDate::month) as i32);
+        }
+        let years = self.page_years();
+        self.pick_cursor
+            .get()
+            .filter(|y| years.contains(y))
+            .or(Some(self.page.with(NaiveDate::year)).filter(|y| years.contains(y)))
+            .unwrap_or(years.start)
+    }
+
+    /// Picks month or year `value` of the month or the year view: the days
+    /// of that month show, the keyboard's focus handed to them with
+    /// `refocus`.
+    fn choose(self, value: i32, refocus: bool) {
+        let is_month = self.view.get_untracked() == Mode::Month;
+        self.page.update(|p| {
+            let (year, month) = if is_month {
+                (p.year(), value as u32)
+            } else {
+                (value, p.month())
+            };
+            *p = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(*p);
+        });
+        self.view.set(Mode::Day);
+        if refocus {
+            self.focus_days();
+        }
+    }
+
+    /// The keys of the month and the year views while one of their items
+    /// has the focus, as the days' ([`Grid::bind_keys`]): the arrows move a
+    /// month or a year, or a row; Home and End to the row's ends; in the
+    /// year view Page Up and Down a page, and a move past the page turns
+    /// it; Return and Space pick.
+    fn bind_pick_keys(self) {
+        effect(move || {
+            if !self.picker_focused.get() {
+                return;
+            }
+            let rtl = layout_rtl();
+            // Where a key moves the keyboard from `from`, `None` where the
+            // view has no such move.
+            type PickStep = fn(Grid, i32) -> Option<i32>;
+            let keys: [(&str, PickStep); 8] = [
+                ("left", |_, v| Some(v - 1)),
+                ("right", |_, v| Some(v + 1)),
+                ("up", |g, v| Some(v - g.pick_per_row())),
+                ("down", |g, v| Some(v + g.pick_per_row())),
+                ("home", |g, v| Some(g.pick_row(v).0)),
+                ("end", |g, v| Some(g.pick_row(v).1)),
+                ("pageup", |g, v| {
+                    (g.view.get_untracked() == Mode::Year)
+                        .then(|| (v - YEARS_PER_PAGE as i32).max(g.years().start))
+                }),
+                ("pagedown", |g, v| {
+                    (g.view.get_untracked() == Mode::Year)
+                        .then(|| (v + YEARS_PER_PAGE as i32).min(g.years().end - 1))
+                }),
+            ];
+            for (key, step) in keys {
+                on_key_with(
+                    &directed(key, rtl),
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: true,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        let from = untracked(|| self.pick_stop());
+                        let Some(to) = untracked(|| step(self, from)) else {
+                            return;
+                        };
+                        let fits = match self.view.get_untracked() {
+                            Mode::Month => (1..=12).contains(&to),
+                            _ => untracked(|| {
+                                let years = self.years();
+                                (years.start..years.end).contains(&to)
+                            }),
+                        };
+                        if !fits || to == from {
+                            return;
+                        }
+                        batch(|| {
+                            if self.view.get_untracked() == Mode::Year
+                                && !untracked(|| self.page_years()).contains(&to)
+                            {
+                                self.year_page.set(untracked(|| self.year_page_of(to)));
+                            }
+                            self.pick_cursor.set(Some(to));
+                            self.pick_focus_to.set(Some(to));
+                        });
+                    },
+                );
+            }
+            for key in ["enter", "space"] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: false,
+                        for_focus: true,
+                        ..Default::default()
+                    },
+                    move |_| self.choose(untracked(|| self.pick_stop()), true),
+                );
+            }
+        });
+    }
 }
 
-/// Makes a calendar: the header and the body of `grid`, reporting complete
-/// values to `changed`.
+/// Makes a calendar: the header and the body of `grid`, reporting each
+/// pick to `changed`: a complete value, or a range's start
+/// ([`Date::is_complete`] tells them apart).
 pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyElement> {
     let config = grid.config;
     grid.bind_keys(changed.clone());
+    grid.bind_pick_keys();
+    // A change of view takes the months' or the years' items away, and an
+    // item taken away hears no blur: the keyboard leaves that view here,
+    // its keys unbound, or they would stay bound over the next view.
+    effect(move || {
+        let _ = grid.view.get();
+        untracked(|| {
+            grid.picker_cell.replace(None);
+            grid.picker_moving.replace(false);
+            batch(|| {
+                grid.pick_focus_to.set(None);
+                grid.picker_focused.set(false);
+            });
+        });
+    });
+    // Leaving the months or the years forgets where the keyboard was
+    // there: the stop goes back to the shown one.
+    effect(move || {
+        if !grid.picker_focused.get() {
+            untracked(|| grid.pick_cursor.set(None));
+        }
+    });
     // Leaving the days for the rest of the calendar forgets where the
     // keyboard was: the stop goes back to the selected day.
     effect(move || {
         if !grid.days_focused.get() {
             untracked(|| grid.cursor.set(None));
+        }
+    });
+    // A move of the keyboard takes a half range's preview to its day, as
+    // the mouse does to the day it moves over: the later one wins, and the
+    // preview stays where it was left (React Aria's highlighted range).
+    effect(move || {
+        if let Some(day) = grid.cursor.get() {
+            untracked(|| grid.reach.set(Some(day)));
         }
     });
 
@@ -1526,9 +1806,7 @@ fn toggle(grid: Grid, kind: CalendarItemKind) -> AnyElement {
                 .get_untracked()
                 .year()
                 .clamp(years.start, years.end - 1);
-            let page =
-                years.start + (year - years.start) / YEARS_PER_PAGE as i32 * YEARS_PER_PAGE as i32;
-            grid.year_page.set(page);
+            grid.year_page.set(grid.year_page_of(year));
         }
         grid.view.set(next);
     })
@@ -1612,6 +1890,30 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
         role: AccessibilityRole::Button,
     };
     let key: SharedString = format!("{}-{at}", if is_month { "month" } else { "year" }).into();
+    // The view is one stop of Tab, on the keyboard's month or year, else
+    // the shown one ([`Grid::pick_stop`]); the arrows move the focus among
+    // its items ([`Grid::bind_pick_keys`]).
+    let is_stop = computed(move || value() == grid.pick_stop());
+    let me = element_ref();
+    let laid_out = signal(false);
+    effect(move || {
+        if !laid_out.get() || !is_stop.get() || grid.pick_focus_to.get() != Some(untracked(value)) {
+            return;
+        }
+        untracked(|| {
+            grid.pick_focus_to.set(None);
+            let held = grid.picker_cell.get();
+            if held == Some(at) {
+                // The page of years turned under the item with the focus.
+                return;
+            }
+            if held.is_some() {
+                grid.picker_moving.replace(true);
+            }
+            me.focus();
+        });
+    });
+    let focused = stored(false);
     item(
         grid,
         move || key.clone(),
@@ -1628,18 +1930,41 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
     .when(grid.terminal && is_month, |v| {
         v.min_w(cells(DAY_CELLS)).items_end()
     })
-    .on_press(move || {
-        let value = untracked(value);
-        grid.page.update(|p| {
-            let (year, month) = if is_month {
-                (p.year(), value as u32)
-            } else {
-                (value, p.month())
-            };
-            *p = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(*p);
-        });
-        grid.view.set(Mode::Day);
+    .element_ref(&me)
+    .on_layout(move |_: &Bounds<Points>| {
+        if !laid_out.get_untracked() {
+            laid_out.set(true);
+        }
     })
+    .focusable(move || is_stop.get())
+    // The pressed item goes with its view: a keyboard pick (or a press
+    // where presses take the focus) hands the focus on to the days' stop,
+    // with the modality of the pick; a press that left the focus elsewhere
+    // (macOS, iOS) leaves it there.
+    .on_focus(move || {
+        focused.replace(true);
+        grid.picker_moving.replace(false);
+        grid.picker_cell.replace(Some(at));
+        batch(|| {
+            grid.picker_focused.set(true);
+            grid.pick_cursor.set(Some(untracked(value)));
+        });
+    })
+    .on_blur(move || {
+        focused.replace(false);
+        match grid.picker_cell.get() {
+            // Another item has the focus already.
+            Some(held) if held != at => return,
+            _ => grid.picker_cell.replace(None),
+        };
+        // The keyboard moves to another item, whose focus comes next: the
+        // keys stay bound.
+        if grid.picker_moving.replace(false) {
+            return;
+        }
+        grid.picker_focused.set(false);
+    })
+    .on_press(move || grid.choose(untracked(value), focused.get()))
     .into_element()
 }
 
@@ -1740,30 +2065,63 @@ struct Marks {
     end: bool,
     /// A day inside a complete range, not an end (`data-range-middle`).
     middle: bool,
+    /// The range a pick would make of a half one, as [`Marks::start`],
+    /// [`Marks::end`] and [`Marks::middle`] mark a complete one
+    /// (`data-range-preview-start`, `-end`, `-middle`).
+    preview: Span,
+}
+
+/// Where a day is in a range: its start, its end (a range of one day is
+/// both), or a day between them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Span {
+    start: bool,
+    end: bool,
+    middle: bool,
+}
+
+impl Span {
+    fn of(day: NaiveDate, start: NaiveDate, end: NaiveDate) -> Self {
+        Self {
+            start: day == start,
+            end: day == end,
+            middle: day > start && day < end,
+        }
+    }
 }
 
 impl Marks {
-    fn of(value: &Date, day: NaiveDate) -> Self {
+    /// What `value` makes of `day`; while a range is half picked, the range
+    /// a pick of `reach()`'s day would end it with (read only then, so the
+    /// mouse and the keyboard change no day's marks otherwise).
+    fn of(value: &Date, day: NaiveDate, reach: impl FnOnce() -> Option<NaiveDate>) -> Self {
         match *value {
             Date::Single(v) => Self {
                 selected: v == Some(day),
                 ..Self::default()
             },
             Date::Range(Some(start), Some(end)) => {
-                let inside = day >= start && day <= end;
-                let (start, end) = (day == start, day == end);
+                let span = Span::of(day, start, end);
                 Self {
-                    selected: inside,
-                    start,
-                    end,
-                    middle: inside && !start && !end,
+                    selected: day >= start && day <= end,
+                    start: span.start,
+                    end: span.end,
+                    middle: span.middle,
+                    ..Self::default()
                 }
             }
-            // Half a range: its start is selected, and no range shows.
-            Date::Range(start, _) => Self {
-                selected: start == Some(day),
+            // Half a range: its start is selected, and the range a pick
+            // makes previews up to the day reached; a pick before the start
+            // starts again, so none shows there.
+            Date::Range(Some(start), None) => Self {
+                selected: day == start,
+                preview: reach()
+                    .filter(|reach| *reach >= start)
+                    .map(|reach| Span::of(day, start, reach))
+                    .unwrap_or_default(),
                 ..Self::default()
             },
+            Date::Range(None, _) => Self::default(),
         }
     }
 }
@@ -1796,11 +2154,12 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     let label = computed(move || iso(date.get()));
     let disabled = computed(move || grid.disabled(date.get()));
     let is_stop = computed(move || own.get() && grid.is_stop(date.get()));
-    // What the value makes of the day: a pick checks every day, and
+    // What the value makes of the day: a pick (or, while a range is half
+    // picked, a move of the mouse or the keyboard) checks every day, and
     // changes the states of those it changed only.
     let marks = computed(move || {
         let date = date.get();
-        grid.shown.with(|v| Marks::of(v, date))
+        grid.shown.with(|v| Marks::of(v, date, || grid.reach.get()))
     });
     let entry = computed(move || {
         let (date, page) = (date.get(), page.get());
@@ -1860,6 +2219,9 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     .project_data("range-start", move || marks.get().start)
     .project_data("range-end", move || marks.get().end)
     .project_data("range-middle", move || marks.get().middle)
+    .project_data("range-preview-start", move || marks.get().preview.start)
+    .project_data("range-preview-end", move || marks.get().preview.end)
+    .project_data("range-preview-middle", move || marks.get().preview.middle)
     .project_data("today", move || entry.with(|e| e.today))
     .project_data("outside", move || entry.with(|e| e.outside))
     .column(grid)
@@ -1903,6 +2265,16 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
         }
         grid.days_focused.set(false);
     })
+    // Where a half range's preview reaches: a move rather than an entry,
+    // so a cell whose date changed under a still mouse (a pick of a day of
+    // the months around turns them) is taken at its date on the next move.
+    // A disabled day takes no pick, so the preview stays where it was.
+    .on_mouse_move(move |_: &MouseEvent| {
+        let day = date.get_untracked();
+        if grid.reach.get_untracked() != Some(day) && !disabled.get_untracked() {
+            grid.reach.set(Some(day));
+        }
+    })
     .on_press(move || grid.pick(date.get_untracked(), &*changed))
     .into_element()
 }
@@ -1912,7 +2284,8 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
 /// `numberOfMonths` months; the toggles show the months of the year or a
 /// page of years to pick from. The value is `value` and `onChange` (or the
 /// calendar's own, from `defaultValue`): one date, or with `range` a start
-/// and an end; `disabledMatcher` says which dates cannot be picked. The
+/// and an end (`onChangeStart` reports the start while the end is still to
+/// pick); `disabledMatcher` says which dates cannot be picked. The
 /// arrows, Home, End and Page Up / Down move among the days, Return and
 /// Space pick. It looks like nothing: the app styles the parts or draws the
 /// items (`renderItem`).
@@ -1932,6 +2305,7 @@ pub fn Calendar(props: CalendarProps, cx: Scope<CalendarEvent>) -> impl IntoElem
         .shaped(props.range.get())
     };
     let config = Config {
+        default_month: props.default_month,
         number_of_months: props.number_of_months,
         first_day_of_week: props.first_day_of_week,
         disabled_matcher: props.disabled_matcher,
@@ -1951,7 +2325,13 @@ pub fn Calendar(props: CalendarProps, cx: Scope<CalendarEvent>) -> impl IntoElem
         render_item: props.render_item,
     };
     let grid = Grid::new(config, value);
-    let changed: Rc<dyn Fn(Date)> = Rc::new(move |date| {
+    let changed: Rc<dyn Fn(Date)> = Rc::new(move |date: Date| {
+        // A half range is the grid's until it completes: the own value
+        // stays the last complete one.
+        if !date.is_complete() {
+            cx.emit(CalendarEvent::ChangeStart(date));
+            return;
+        }
         if matches!(props.value.get_untracked(), CalendarValue::Uncontrolled) {
             own.set(date);
         }
@@ -1981,6 +2361,34 @@ mod tests {
             Date::Range(Some(b), None).picked(a),
             Date::Range(Some(a), None)
         );
+    }
+
+    #[test]
+    fn a_half_range_previews_from_its_start_to_the_day_reached() {
+        let (start, reach) = (d(2026, 10, 20), d(2026, 10, 23));
+        let half = Date::Range(Some(start), None);
+        let marks = |day, reach: Option<NaiveDate>| Marks::of(&half, day, || reach);
+        let span = |start, end, middle| Span { start, end, middle };
+        assert_eq!(marks(start, Some(reach)).preview, span(true, false, false));
+        assert!(marks(start, Some(reach)).selected);
+        assert_eq!(
+            marks(d(2026, 10, 21), Some(reach)).preview,
+            span(false, false, true)
+        );
+        assert!(!marks(d(2026, 10, 21), Some(reach)).selected);
+        assert_eq!(marks(reach, Some(reach)).preview, span(false, true, false));
+        assert_eq!(marks(d(2026, 10, 24), Some(reach)).preview, Span::default());
+        // On the start: a range of one day. Before it: a pick starts again.
+        assert_eq!(marks(start, Some(start)).preview, span(true, true, false));
+        assert_eq!(marks(start, Some(d(2026, 10, 19))).preview, Span::default());
+        assert_eq!(marks(start, None).preview, Span::default());
+        // A complete range previews nothing and never reads the reach.
+        let whole = Date::Range(Some(start), Some(reach));
+        let m = Marks::of(&whole, d(2026, 10, 21), || unreachable!());
+        assert!(m.selected && m.middle && m.preview == Span::default());
+        // Ends the wrong way round select nothing between them.
+        let inverted = Date::Range(Some(reach), Some(start));
+        assert!(!Marks::of(&inverted, start, || None).selected);
     }
 
     #[test]

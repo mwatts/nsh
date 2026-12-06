@@ -106,7 +106,8 @@ pub enum Workspaces {
     All,
 }
 
-/// Whether a window takes the pointer (CSS's `pointer-events` names).
+/// Whether a window takes the pointer (the names of a view's
+/// `pointerEvents`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
 pub enum WindowPointerEvents {
     /// It takes the pointer.
@@ -115,6 +116,18 @@ pub enum WindowPointerEvents {
     /// Presses and the pointer go through it to what is below. Needs the
     /// `windows` capability's `overlay`.
     None,
+    /// Its root view is `box-none`: the window takes the pointer where it
+    /// is over a view in the root that takes it under the views' own
+    /// rules (`hidden`, `pointerEvents`, `hitSlop`, `overflow`), and lets
+    /// it through to what is below everywhere else, as if the window were
+    /// not there. Like a view's `box-none`, a view that fills the root
+    /// still takes the pointer unless it is `box-none` (or `none`) itself;
+    /// a background does not decide it. Needs the `windows` capability's
+    /// `overlay`. Every desktop lets the pointer through this way; on
+    /// Linux a rotated or skewed view and a rounded `clipPath` count by the
+    /// box around them.
+    #[prop(rename = "box-none")]
+    BoxNone,
 }
 
 /// The system material behind a window's content, named for what it is
@@ -172,7 +185,10 @@ pub struct TitleBarOptions {
     /// centered in it; the platform's own without it.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
-    /// window's top left corner (macOS's traffic lights).
+    /// window's top left corner. macOS only (the traffic lights): Windows
+    /// keeps its caption buttons at the top right and GTK places its window
+    /// buttons by the desktop's decoration layout, so elsewhere it has no
+    /// effect.
     pub controls_offset: Option<Point<Points>>,
 }
 
@@ -457,6 +473,9 @@ attributes! {
     min_size: Option<Size<Points>> = "minSize", nullable;
     /// The largest size the user may give it (content size, points).
     max_size: Option<Size<Points>> = "maxSize", nullable;
+    /// The ratio of width to height the user's resizes keep its content
+    /// at (`16 / 9`); the app's own `setBounds` is not limited.
+    aspect_ratio: Option<f32> = "aspectRatio", nullable;
     /// The window follows its content's laid-out size.
     size_to_content: SizeToContent = "sizeToContent", plain;
     /// The user may resize it.
@@ -511,6 +530,7 @@ impl WindowAttributes {
             frame: Some(super::WindowFrameStyle::Default),
             min_size: Some(None),
             max_size: Some(None),
+            aspect_ratio: Some(None),
             size_to_content: Some(SizeToContent::Off),
             resizable: Some(true),
             movable: Some(true),
@@ -589,14 +609,17 @@ impl WindowAttributes {
     }
 
     /// Whether these make the window an overlay's: click-through
-    /// (`pointerEvents: "none"`), which the `windows` capability's
-    /// `overlay` grants.
+    /// (`pointerEvents: "none"`, or `"box-none"` where nothing in it takes
+    /// the pointer), which the `windows` capability's `overlay` grants.
     pub fn passes_pointer(&self) -> bool {
-        self.pointer_events == Some(WindowPointerEvents::None)
+        matches!(
+            self.pointer_events,
+            Some(WindowPointerEvents::None | WindowPointerEvents::BoxNone)
+        )
     }
 
-    /// Keeps the values in their ranges: a size not finite and positive and
-    /// a progress out of 0 to 1 are left out (with `false`), the title bar's height capped as
+    /// Keeps the values in their ranges: a size or an aspect ratio not
+    /// finite and positive and a progress out of 0 to 1 are left out (with `false`), the title bar's height capped as
     /// [`super::title_bar_height`] does.
     pub fn sanitize(&mut self) -> bool {
         let mut fine = true;
@@ -610,6 +633,12 @@ impl WindowAttributes {
                 *size = None;
                 fine = false;
             }
+        }
+        if let Some(Some(r)) = self.aspect_ratio
+            && !(r.is_finite() && r > 0.0)
+        {
+            self.aspect_ratio = None;
+            fine = false;
         }
         if let Some(Some(p)) = &mut self.progress
             && let Some(v) = p.value
@@ -661,6 +690,10 @@ pub struct WindowOptions {
     pub restore_bounds: bool,
     /// Its attributes (over its kind's defaults).
     pub attributes: WindowAttributes,
+    /// One of NSH's own windows (the update prompt of `nsh/updater`), not
+    /// the app's: `capabilities.windows` neither grants nor counts it. Set
+    /// only by [`crate::element::desktop::open_builtin_window`].
+    pub(crate) builtin: bool,
 }
 
 impl WindowOptions {
@@ -673,22 +706,20 @@ impl WindowOptions {
     }
 }
 
-/// The main window's launch-time options: nsh.json `"window"`, which the
-/// command line writes into the app's `app.json` (and the dev server's
-/// app info) and the runners read before any JS runs, so the first frame
-/// shows the window as the app wants it. The same keys as `WindowOptions`
-/// without `id`, `kind`, `parent` and `modal`: every attribute,
-/// `defaultSize`, `defaultPosition`, `display`, `defaultMode` and
-/// `restoreBounds`; and `defaultVisible`, which only the main window takes
-/// (the app opens its other windows when it wants them). At run time the
-/// app changes it with `currentWindow().set()`; the engine also sends its
-/// attributes to the main window with the first frame
-/// ([`crate::Core::set_main_window`]), so a window made before the app was
-/// known (a development host's) follows them too.
+/// Launch-time options for the first app window: nsh.json `"window"`, which
+/// the command line writes into the app's `app.json` (and the dev server's
+/// app info) and the runners read before any JS runs. The same keys as
+/// `WindowOptions` without `id`, `kind`, `parent` and `modal`: every
+/// attribute, `defaultSize`, `defaultPosition`, `display`, `defaultMode`
+/// and `restoreBounds`. The app declares the window with `<Window>` or
+/// [`crate::element::desktop::window()`] and inherits these; its own options
+/// override them. The retired `defaultVisible` is ignored with a warning
+/// (window model v2: the app host never shows). An unmodified window made before the
+/// app was known (a development host's) follows the attributes the engine
+/// sends with the first frame ([`crate::Core::set_main_window`]).
 ///
 /// Only standalone builds read it (their `app.json`). Signed packages
-/// (`.nshpkg`) carry none: they run in host apps, which own the main
-/// window.
+/// (`.nshpkg`) carry none: they run in host apps, which own their windows.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MainWindowOptions {
@@ -700,13 +731,6 @@ pub struct MainWindowOptions {
     pub display: Option<DisplayId>,
     /// The mode it opens in.
     pub default_mode: Option<WindowMode>,
-    /// Whether it shows when the app starts (`None`: it does). With `false`
-    /// the window is made and the app runs in it, unseen and unfocused,
-    /// until the app shows it (`show()`, `focus()`), a link of one of its
-    /// URL schemes opens it, or the user opens it again on macOS (its Dock
-    /// icon, the Finder): a tray app starts with only its tray icon. Read
-    /// at launch only.
-    pub default_visible: Option<bool>,
     /// Opens where the user left it (the runner keeps its placement).
     pub restore_bounds: bool,
     /// The attributes the app sets (the platform's main window keeps its
@@ -739,11 +763,12 @@ impl MainWindowOptions {
         Some(placement.fit_on_displays(displays))
     }
 
-    /// Whether the main window shows when the app starts: unless
-    /// `defaultVisible` is `false`. For the runners, as they launch the app.
+    /// Whether the host shows when the app starts: never in the window model
+    /// v2, where it is the invisible app host; the app declares its windows
+    /// with `<Window>`.
     #[doc(hidden)]
     pub fn visible_at_launch(&self) -> bool {
-        self.default_visible != Some(false)
+        false
     }
 
     /// The keys `"window"` takes besides the attributes.
@@ -752,17 +777,25 @@ impl MainWindowOptions {
         "defaultPosition",
         "display",
         "defaultMode",
-        "defaultVisible",
         "restoreBounds",
     ];
 
+    /// Keys `"window"` no longer takes: ignored with a warning, whatever
+    /// their value, so an older nsh.json still builds.
+    const RETIRED: &'static [&'static str] = &["defaultVisible"];
+
     /// Reads nsh.json's (or `app.json`'s) `"window"`: an unknown key or a
-    /// wrong value is an error, as in the rest of nsh.json.
+    /// wrong value is an error, as in the rest of nsh.json. A retired key
+    /// (`defaultVisible`) is ignored with a warning.
     pub fn from_json(json: &crate::JsonValue) -> Result<MainWindowOptions, String> {
         let object = json
             .as_object()
             .ok_or_else(|| "\"window\" is an object".to_owned())?;
         for key in object.keys() {
+            if Self::RETIRED.contains(&key.as_str()) {
+                log::warn!("nsh.json \"window.{key}\" is retired and has no effect: remove it");
+                continue;
+            }
             if !WindowAttributes::NAMES.contains(&key.as_str())
                 && !Self::KEYS.contains(&key.as_str())
             {
@@ -777,15 +810,19 @@ impl MainWindowOptions {
             })
             .transpose()
         }
-        let mut own = crate::element::from_json::<WindowAttributes>(json)
-            .map_err(|e| format!("\"window\": {e}"))?;
+        let mut attributes = object.clone();
+        for key in Self::RETIRED {
+            attributes.remove(*key);
+        }
+        let mut own =
+            crate::element::from_json::<WindowAttributes>(&crate::JsonValue::Object(attributes))
+                .map_err(|e| format!("\"window\": {e}"))?;
         own.sanitize();
         let options = MainWindowOptions {
             default_size: typed("defaultSize", read("defaultSize"))?,
             default_position: typed("defaultPosition", read("defaultPosition"))?,
             display: typed("display", read("display"))?,
             default_mode: typed("defaultMode", read("defaultMode"))?,
-            default_visible: typed("defaultVisible", read("defaultVisible"))?,
             restore_bounds: typed("restoreBounds", read("restoreBounds"))?.unwrap_or(false),
             attributes: own,
         };
@@ -848,7 +885,8 @@ pub fn declarations() -> String {
          * also changes, and its attributes. */\n\
          export interface WindowOptions extends Partial<WindowAttributes> {{\n  \
          /** The app's id for it: one window per id, the key its bounds are kept\n   \
-         * under (`restoreBounds`). `\"main\"` is the main window's. */\n  \
+         * under (`restoreBounds`). `\"main\"` is a conventional first-window id,\n   \
+         * with no special behavior. */\n  \
          id: string;\n  \
          /** What it is for: its attributes' defaults (`\"normal\"`). */\n  \
          kind?: WindowKind;\n  \
@@ -975,8 +1013,12 @@ impl JsValue for WindowOptions {
 pub struct OpenWindow {
     /// The options, [`WindowOptions::attributes`] resolved.
     pub options: WindowOptions,
-    /// The root node of the parent window ([`crate::ROOT_ID`] for the main
-    /// window), if it has one.
+    /// The implicit first window `mount` opens around a released app's
+    /// plain root: the main window that app always had, not a window of
+    /// its own, so `capabilities.windows` does not grant it.
+    #[doc(hidden)]
+    pub implicit: bool,
+    /// The root node of the parent window, if the app has it open.
     pub parent: Option<NodeId>,
     /// The placement kept for its id ([`WindowOptions::restore_bounds`]),
     /// fitted on the displays there are now: it wins over the default size,
@@ -1063,6 +1105,11 @@ pub enum WindowEvent {
         /// Which policy.
         cause: WindowCloseCause,
     },
+    /// The OS asked the app to show itself: macOS's Dock or Finder reopen,
+    /// or a second launch on Windows or Linux. Reported on the root only.
+    /// The app opens or focuses the window it wants; NSH shows none by
+    /// itself ([`crate::element::desktop::on_reopen`]).
+    Reopen,
     /// The user asked to quit the app (its Quit item, the platform's quit
     /// key) while the app listens to quit requests
     /// ([`super::DesktopCommand::SetQuitOnRequest`]): the platform did not
@@ -1083,16 +1130,29 @@ pub(crate) struct WindowRecord {
     /// The size it opened at, its content's until the platform reports
     /// it (`Core::set_root_size`).
     pub(crate) size: Option<Size<Points>>,
+    /// Whether this window is the implicit first window created by `mount`
+    /// for a plain root that declared no `<Window>` scenes.
+    pub(crate) implicit: bool,
+    /// Whether this is one of NSH's own windows
+    /// ([`WindowOptions::builtin`]).
+    pub(crate) builtin: bool,
 }
 
 impl WindowRecord {
     /// A window the platform opened with `attributes`, at `size`.
-    pub(crate) fn opened(attributes: WindowAttributes, size: Option<Size<Points>>) -> WindowRecord {
+    pub(crate) fn opened(
+        attributes: WindowAttributes,
+        size: Option<Size<Points>>,
+        implicit: bool,
+        builtin: bool,
+    ) -> WindowRecord {
         WindowRecord {
             sent: attributes,
             pending: WindowAttributes::default(),
             fitted: None,
             size,
+            implicit,
+            builtin,
         }
     }
 
@@ -1158,6 +1218,19 @@ mod tests {
     }
 
     #[test]
+    fn a_box_none_window_passes_the_pointer() {
+        let json = serde_json::json!({ "pointerEvents": "box-none" });
+        let a = crate::element::from_json::<WindowAttributes>(&json).unwrap();
+        assert_eq!(a.pointer_events, Some(WindowPointerEvents::BoxNone));
+        // It lets the pointer through where nothing takes it: the
+        // `overlay` grant, as `none`.
+        assert!(a.passes_pointer());
+        // The view's spelling only.
+        let json = serde_json::json!({ "pointerEvents": "boxNone" });
+        assert!(crate::element::from_json::<WindowAttributes>(&json).is_err());
+    }
+
+    #[test]
     fn the_apps_attributes_override_the_kinds() {
         let own = WindowAttributes {
             taskbar: Some(true),
@@ -1217,22 +1290,25 @@ mod tests {
         let read = |json: &str| {
             MainWindowOptions::from_json(&serde_json::from_str::<crate::JsonValue>(json).unwrap())
         };
-        // Shown unless the app says otherwise.
-        assert!(MainWindowOptions::default().visible_at_launch());
+        // The host never shows. The retired `defaultVisible` is ignored
+        // with a warning, whatever its value, so an older nsh.json builds.
+        assert!(!MainWindowOptions::default().visible_at_launch());
         let shown = read(r#"{"title":"Mail"}"#).unwrap();
-        assert_eq!(shown.default_visible, None);
-        assert!(shown.visible_at_launch());
+        assert!(!shown.visible_at_launch());
         assert!(
-            read(r#"{"defaultVisible":true}"#)
+            !read(r#"{"defaultVisible":true}"#)
                 .unwrap()
                 .visible_at_launch()
         );
         let hidden = read(r#"{"defaultVisible":false,"title":"Mail"}"#).unwrap();
-        assert_eq!(hidden.default_visible, Some(false));
         assert!(!hidden.visible_at_launch());
         assert_eq!(hidden.attributes.title.as_deref(), Some("Mail"));
-        // A value of another form is an error, as every key's.
-        assert!(read(r#"{"defaultVisible":"no"}"#).is_err());
+        assert_eq!(
+            read(r#"{"defaultVisible":"no","title":"Mail"}"#).unwrap(),
+            hidden
+        );
+        // Other unknown keys are still errors.
+        assert!(read(r#"{"defaultHidden":true}"#).is_err());
     }
 
     #[test]
@@ -1240,6 +1316,8 @@ mod tests {
         let mut record = WindowRecord::opened(
             WindowAttributes::resolve(WindowKind::Normal, &Default::default()),
             None,
+            false,
+            false,
         );
         // Setting what it has sends nothing.
         record.pending.title = Some(String::new());
@@ -1278,6 +1356,7 @@ mod tests {
     fn values_out_of_range_are_left_out() {
         let mut a = WindowAttributes {
             min_size: Some(Some(size(px(-1.0), px(10.0)))),
+            aspect_ratio: Some(Some(0.0)),
             progress: Some(Some(WindowProgress {
                 value: Some(Percentage(2.0)),
                 state: ProgressState::Normal,
@@ -1286,6 +1365,24 @@ mod tests {
         };
         assert!(!a.sanitize());
         assert_eq!(a.min_size, None);
+        assert_eq!(a.aspect_ratio, None);
         assert_eq!(a.progress.unwrap().unwrap().value, Some(Percentage(1.0)));
+        for bad in [f32::NAN, f32::INFINITY, -1.5] {
+            let mut a = WindowAttributes {
+                aspect_ratio: Some(Some(bad)),
+                ..Default::default()
+            };
+            assert!(!a.sanitize());
+            assert_eq!(a.aspect_ratio, None);
+        }
+        // A ratio given and `null` (cleared) are both kept.
+        for fine in [Some(16.0 / 9.0), None] {
+            let mut a = WindowAttributes {
+                aspect_ratio: Some(fine),
+                ..Default::default()
+            };
+            assert!(a.sanitize());
+            assert_eq!(a.aspect_ratio, Some(fine));
+        }
     }
 }

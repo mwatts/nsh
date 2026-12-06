@@ -243,7 +243,9 @@ fn span_at(spans: &[TextSpan], index: u32) -> usize {
 /// Metrics of a font a run is set in.
 #[derive(Debug)]
 struct FontInfo {
-    /// `Font::describe_with_absolute_size`, to load it on the main thread.
+    /// `Font::describe_with_absolute_size`, then a newline and the font's
+    /// file when Fontconfig knows it: the main thread loads that same file
+    /// (#3583).
     desc: Arc<str>,
     /// Em size (points).
     size: f32,
@@ -345,6 +347,10 @@ pub(crate) struct Prepared {
     layout: pango::Layout,
     /// UTF-16 offset of each byte offset of the text.
     utf16: Box<[u32]>,
+    /// How far the root strut's baseline is below its line's top with a
+    /// fixed `lineHeight` (`None`: no fixed line height), and the root
+    /// font's size.
+    strut: Option<(f32, f32)>,
     /// Byte offsets of the attachments' placeholders, in order, with how
     /// far the attachment's top is above the baseline
     /// (`TextAttachment::ascent`).
@@ -369,6 +375,21 @@ pub(crate) struct Prepared {
     /// Where lines go in extra width when Pango does not align them (no
     /// width set): 0 left, 0.5 center, 1 right.
     flush: f32,
+    /// Text with runs in fallback fonts: their rises depend on which run
+    /// starts each line ([`natural_line_heights`]), so they are measured
+    /// again for each width.
+    natural: Option<NaturalHeights>,
+    /// The layout width and text length the rises were measured for.
+    natural_for: Cell<(i32, i32)>,
+}
+
+/// What [`natural_line_heights`] measures the line heights from: the
+/// attributes without them, and its inputs.
+struct NaturalHeights {
+    attrs: pango::AttrList,
+    natural: Vec<(u32, u32, i32, i32)>,
+    placeholders: Vec<(u32, u32)>,
+    root_height: i32,
 }
 
 /// The text engine of one engine thread.
@@ -389,24 +410,29 @@ pub(crate) struct PangoTextEngine {
 /// height (`natural`: byte range, ascent and descent of the spans' own
 /// fonts), around the attachments' placeholders, which keep their own.
 ///
-/// Runs in fallback fonts (CJK, emoji) must not grow the line either: Pango
-/// spreads an absolute line height evenly above and below a run, so a face
-/// with other proportions would still stick out of the primary font's
-/// ascent or descent. Those runs get the line height that brings them
-/// inside. Finding them takes a layout pass, skipped for ASCII text (no
-/// fallback).
+/// Runs in fallback fonts (CJK, emoji) take exactly the primary font's box
+/// too: Pango spreads an absolute line height evenly above and below a run,
+/// so a face with other proportions would stick out of the primary font's
+/// ascent or descent, or (shrunk to fit) leave a line of fallback text
+/// alone shorter than its primary font with its baseline elsewhere. Those
+/// runs get the primary font's line height and a rise that moves their box
+/// onto its ascent and descent; glyphs are drawn on the line's baseline,
+/// so the rise moves only the box. Finding them takes a layout pass,
+/// skipped for ASCII text (no fallback).
 fn natural_line_heights(
     layout: &pango::Layout,
     attrs: &pango::AttrList,
     s: &str,
     natural: &[(u32, u32, i32, i32)],
     placeholders: &[(u32, u32)],
+    root_height: i32,
 ) {
     if natural.is_empty() {
         return;
     }
-    // Byte range and line height of each run in a fallback face.
-    let mut fallbacks: Vec<(u32, u32, i32)> = Vec::new();
+    // Byte range, line height and rise of each run whose box is not the
+    // primary font's.
+    let mut fallbacks: Vec<(u32, u32, i32, i32)> = Vec::new();
     if !s.is_ascii() {
         let mut iter = layout.iter();
         loop {
@@ -417,11 +443,31 @@ fn natural_line_heights(
                 let on_placeholder = placeholders.iter().any(|&(a, b)| a < end && b > start);
                 let span = natural.iter().find(|&&(a, b, _, _)| start >= a && end <= b);
                 if let (false, Some(&(_, _, ascent, descent))) = (on_placeholder, span) {
-                    let metrics = item.analysis().font().metrics(None);
-                    let (a, d) = (metrics.ascent(), metrics.descent());
-                    if a > ascent || d > descent {
-                        let height = (2 * ascent - a + d).min(2 * descent - d + a).max(1);
-                        fallbacks.push((start, end, height));
+                    // The run's box as Pango places it (its glyphs' box,
+                    // moved by the baseline Pango aligns the line's runs
+                    // to), around the line's baseline.
+                    let (_, logical) = iter.run_extents();
+                    let (_, line) = iter.line_extents();
+                    let (_, own) = iter.line_readonly().map_or_else(
+                        || {
+                            (
+                                pango::Rectangle::new(0, 0, 0, 0),
+                                pango::Rectangle::new(0, 0, 0, 0),
+                            )
+                        },
+                        |l| l.extents(),
+                    );
+                    let baseline = line.y() - own.y();
+                    let above = baseline - logical.y();
+                    let below = logical.y() + logical.height() - baseline;
+                    if (above, below) != (ascent, descent) {
+                        // Pango moves the box up by half the leading; the
+                        // rise moves it onto the primary font's box,
+                        // moved the same way.
+                        let height = (ascent + descent).max(root_height);
+                        let target = ascent + (height - ascent - descent) / 2;
+                        let rise = target - above - (height - above - below) / 2;
+                        fallbacks.push((start, end, ascent + descent, rise));
                     }
                 }
             }
@@ -432,7 +478,7 @@ fn natural_line_heights(
     }
     let insert = |start: u32, end: u32, height: i32| {
         if end > start {
-            let mut attr = pango::AttrInt::new_line_height_absolute(height);
+            let mut attr = pango::AttrInt::new_line_height_absolute(height.max(root_height));
             attr.set_start_index(start);
             attr.set_end_index(end);
             attrs.insert(attr);
@@ -443,7 +489,7 @@ fn natural_line_heights(
         let mut cuts: Vec<(u32, u32)> = placeholders
             .iter()
             .copied()
-            .chain(fallbacks.iter().map(|&(a, b, _)| (a, b)))
+            .chain(fallbacks.iter().map(|&(a, b, _, _)| (a, b)))
             .filter(|&(a, b)| a < end && b > start)
             .collect();
         cuts.sort_unstable();
@@ -453,8 +499,14 @@ fn natural_line_heights(
             from = from.max(b);
         }
     }
-    for &(start, end, height) in &fallbacks {
+    for &(start, end, height, rise) in &fallbacks {
         insert(start, end, height);
+        if rise != 0 {
+            let mut attr = pango::AttrInt::new_rise(rise);
+            attr.set_start_index(start);
+            attr.set_end_index(end);
+            attrs.insert(attr);
+        }
     }
     // The layout holds this very list (not a copy), so setting it again
     // would compare equal and change nothing: unset it first.
@@ -645,8 +697,13 @@ impl PangoTextEngine {
         // scaled to the size asked for.
         desc.set_absolute_size(f64::from(size) * f64::from(pango::SCALE));
         let metrics = font.metrics(None);
+        let mut desc = desc.to_str().to_string();
+        if let Some(file) = font_file_of(font) {
+            desc.push('\n');
+            desc.push_str(&file);
+        }
         let info = Arc::new(FontInfo {
-            desc: desc.to_str().as_str().into(),
+            desc: desc.into(),
             size,
             underline: (
                 from_pango(metrics.underline_position()),
@@ -670,6 +727,32 @@ impl PangoTextEngine {
 
     /// Sets `p`'s layout up for `width` (`None`: unbounded) and returns
     /// how many of its lines show.
+    /// Measures the fallback runs' rises again when the lines may start
+    /// with other runs than when they were measured (another width).
+    fn refresh_natural(p: &Prepared) {
+        let Some(n) = &p.natural else {
+            return;
+        };
+        let layout = &p.layout;
+        let key = (layout.width(), layout.text().len() as i32);
+        if p.natural_for.replace(key) == key {
+            return;
+        }
+        let Some(attrs) = n.attrs.copy() else {
+            return;
+        };
+        layout.set_attributes(Some(&attrs));
+        let text = layout.text();
+        natural_line_heights(
+            layout,
+            &attrs,
+            &text,
+            &n.natural,
+            &n.placeholders,
+            n.root_height,
+        );
+    }
+
     fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
         let layout = &p.layout;
         let ellipsize = p.max_lines > 0 && p.ellipsize != pango::EllipsizeMode::None;
@@ -688,6 +771,7 @@ impl PangoTextEngine {
                 pango::EllipsizeMode::None
             });
             layout.set_height(if p.no_wrap { -1 } else { -(p.max_lines as i32) });
+            Self::refresh_natural(p);
         } else {
             if p.joined.replace(false)
                 && let Some(text) = &p.paragraphs
@@ -696,6 +780,7 @@ impl PangoTextEngine {
             }
             layout.set_ellipsize(pango::EllipsizeMode::None);
             layout.set_height(-1);
+            Self::refresh_natural(p);
             if ellipsize
                 && layout.line_count() > p.max_lines as i32
                 && let Some(text) = &p.paragraphs
@@ -739,6 +824,25 @@ impl TextEngine for PangoTextEngine {
         self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
     }
 
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        let prepared = self.prepare_aligned(text, alignments);
+        // CSS's `text-indent`: Pango starts the first line of each paragraph
+        // (each line break of the text) `indent` in from the layout's edge.
+        // `TextOptions` has dropped a value that is not positive: Pango's
+        // negative indent is the opposite, a hanging indent of the lines
+        // after the first (its documentation), not CSS's first line
+        // outdented into the margin.
+        if let Some(indent) = options.indent {
+            prepared.layout.set_indent(to_pango(indent.0));
+        }
+        prepared
+    }
+
     fn prepare_aligned(
         &self,
         text: &AttributedText,
@@ -778,11 +882,21 @@ impl TextEngine for PangoTextEngine {
         hyphens.set_start_index(0);
         hyphens.set_end_index(u32::MAX);
         attrs.insert(hyphens);
-        let base = text
-            .spans
-            .first()
-            .map_or_else(ResolvedTextStyle::default, |s| s.style);
-        layout.set_font_description(Some(&font_description(&base, &self.ui_family)));
+        let root_strut = text.paragraph_strut_or_first();
+        layout.set_font_description(Some(&font_description(&root_strut, &self.ui_family)));
+        let root_height = if root_strut.line_height.0 > 0.0 {
+            to_pango(root_strut.line_height.0)
+        } else {
+            0
+        };
+        let strut = if root_height > 0 {
+            let desc = font_description(&root_strut, &self.ui_family);
+            let (ascent, descent) = self.natural_metrics(context, &desc);
+            let up = ascent + (root_height - ascent - descent) / 2;
+            Some((from_pango(up), root_strut.font_size.0))
+        } else {
+            None
+        };
         // The attachments' placeholders (byte ranges): they make their
         // line as tall as they are.
         let mut placeholders = Vec::with_capacity(text.attachments.len());
@@ -827,7 +941,7 @@ impl TextEngine for PangoTextEngine {
                 // run under it exactly that height, so an attachment
                 // taller than the line would not grow it. Their shapes
                 // reserve the line's own box instead (below).
-                let height = to_pango(style.line_height.0);
+                let height = to_pango(style.line_height.0).max(root_height);
                 let mut from = start;
                 for (a, b) in placeholders
                     .iter()
@@ -883,13 +997,22 @@ impl TextEngine for PangoTextEngine {
             let style = text
                 .span_at(a.index)
                 .map_or_else(Default::default, |s| s.style);
-            if style.line_height.0 > 0.0 {
-                let desc = font_description(&style, &self.ui_family);
+            let reserve = |style: &ResolvedTextStyle, height: f32| {
+                let desc = font_description(style, &self.ui_family);
                 let (ascent, descent) = self.natural_metrics(context, &desc);
-                let height = to_pango(style.line_height.0);
+                let height = to_pango(height);
                 let above = ascent + (height - ascent - descent) / 2;
+                (above, height - above)
+            };
+            if root_strut.line_height.0 > 0.0 {
+                let (above, below) = reserve(&root_strut, root_strut.line_height.0);
                 up = up.max(above);
-                down = down.max(height - above);
+                down = down.max(below);
+            }
+            if style.line_height.0 > 0.0 {
+                let (above, below) = reserve(&style, style.line_height.0);
+                up = up.max(above);
+                down = down.max(below);
             }
             let ink = pango::Rectangle::new(
                 0,
@@ -905,8 +1028,22 @@ impl TextEngine for PangoTextEngine {
             attachments.push((start as u32, top.0));
             attachment_extents.push((a.index, a.width.0));
         }
+        if let Some(locale) = text.locale {
+            let lang = pango::Language::from_string(locale.as_str());
+            attrs.insert(pango::AttrLanguage::new(&lang));
+        }
         layout.set_attributes(Some(&attrs));
-        natural_line_heights(&layout, &attrs, s, &natural, &placeholders);
+        let base = (!s.is_ascii() && !natural.is_empty())
+            .then(|| attrs.copy())
+            .flatten();
+        natural_line_heights(&layout, &attrs, s, &natural, &placeholders, root_height);
+        let natural = base.map(|attrs| NaturalHeights {
+            attrs,
+            natural,
+            placeholders,
+            root_height,
+        });
+        let natural_for = Cell::new((layout.width(), layout.text().len() as i32));
         let flush = match alignment {
             pango::Alignment::Center => 0.5,
             pango::Alignment::Right => 1.0,
@@ -915,6 +1052,7 @@ impl TextEngine for PangoTextEngine {
         Prepared {
             layout,
             utf16: utf16_offsets(s),
+            strut,
             attachments,
             attachment_extents,
             max_lines: text.max_lines,
@@ -925,6 +1063,8 @@ impl TextEngine for PangoTextEngine {
                 EllipsizeMode::Clip => pango::EllipsizeMode::None,
             },
             no_wrap: text.no_wrap,
+            natural_for,
+            natural,
             paragraphs: (text.max_lines > 0
                 && text.ellipsize != EllipsizeMode::Clip
                 && s.contains(['\n', '\r', '\u{2029}']))
@@ -1115,6 +1255,33 @@ impl TextEngine for PangoTextEngine {
                 baseline,
             });
         }
+        if let Some((strut_up, strut_size)) = prepared.strut {
+            for line in &mut out.lines {
+                let current = line.baseline - line.info.y.0;
+                if current >= strut_up - 0.01 {
+                    continue;
+                }
+                let runs = &out.runs[line.runs.clone()];
+                // Attachments reserve the strut themselves; larger fonts
+                // and ellipsis lines keep the layout they already had.
+                let large = runs.iter().any(|r| r.font.size > strut_size + 0.01);
+                let ellipsis = runs.iter().any(|r| r.ellipsis);
+                let attachment = prepared
+                    .attachment_extents
+                    .iter()
+                    .any(|&(at, _)| at >= line.info.start && at < line.info.end);
+                if large || ellipsis || attachment {
+                    continue;
+                }
+                let delta = strut_up - current;
+                line.baseline += delta;
+                line.info.ascender += Points(delta);
+                line.info.descender = Points((line.info.descender.0 - delta).max(0.0));
+                for run in &mut out.runs[line.runs.clone()] {
+                    run.baseline += delta;
+                }
+            }
+        }
         TextLayout(Arc::new(out))
     }
 
@@ -1159,12 +1326,8 @@ impl TextEngine for PangoTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let has_family = face.names().into_iter().any(|n| {
-            (n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY
-                || n.name_id == ttf_parser::name_id::FAMILY)
-                && n.to_string().is_some_and(|s| !s.is_empty())
-        });
+        let font = parse_font(data)?;
+        let has_family = family_names(&font).next().is_some();
         if !has_family {
             return Err("the font has no family name".to_owned());
         }
@@ -1210,11 +1373,25 @@ mod fontconfig {
         pub(super) fn FcInitLoadConfigAndFonts() -> *mut c_void;
         pub(super) fn FcConfigDestroy(config: *mut c_void);
         pub(super) fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> c_int;
+        pub(super) fn FcConfigCreate() -> *mut c_void;
+        pub(super) fn FcConfigParseAndLoadFromMemory(
+            config: *mut c_void,
+            buffer: *const u8,
+            complain: c_int,
+        ) -> c_int;
+        pub(super) fn FcPatternGetString(
+            pattern: *mut c_void,
+            object: *const c_char,
+            n: c_int,
+            value: *mut *const u8,
+        ) -> c_int;
     }
 
     #[link(name = "pangoft2-1.0")]
     unsafe extern "C" {
         pub(super) fn pango_fc_font_map_get_type() -> usize;
+        pub(super) fn pango_fc_font_get_type() -> usize;
+        pub(super) fn pango_fc_font_get_pattern(font: *mut c_void) -> *mut c_void;
         #[cfg(test)]
         pub(super) fn pango_fc_font_map_get_config(map: *mut c_void) -> *mut c_void;
         pub(super) fn pango_fc_font_map_set_config(map: *mut c_void, config: *mut c_void);
@@ -1267,6 +1444,96 @@ fn set_font_files(map: &pango::FontMap, files: &[PathBuf]) -> Result<(), String>
     Ok(())
 }
 
+/// The file Fontconfig loaded `font` from, if it is a Fontconfig font.
+fn font_file_of(font: &pango::Font) -> Option<String> {
+    let ptr: *mut pango::ffi::PangoFont = font.to_glib_none().0;
+    // SAFETY: a GType query, then an instance check on the live `font`.
+    let is_fc = unsafe {
+        let fc_type = fontconfig::pango_fc_font_get_type();
+        gtk::glib::gobject_ffi::g_type_check_instance_is_a(ptr.cast(), fc_type as _) != 0
+    };
+    if !is_fc {
+        return None;
+    }
+    // SAFETY: `ptr` is a PangoFcFont; the pattern is owned by it and the
+    // string by the pattern, both alive while `font` is.
+    unsafe {
+        let pattern = fontconfig::pango_fc_font_get_pattern(ptr.cast());
+        let mut file = std::ptr::null();
+        if pattern.is_null()
+            || fontconfig::FcPatternGetString(pattern, c"file".as_ptr(), 0, &mut file) != 0
+            || file.is_null()
+        {
+            return None;
+        }
+        let file = std::ffi::CStr::from_ptr(file.cast()).to_str().ok()?;
+        (!file.contains('\n')).then(|| file.to_owned())
+    }
+}
+
+/// Fontconfig's `10-scale-bitmap-fonts.conf`, which every system config
+/// includes: a bitmap face (color emoji) is scaled from its strike to the
+/// size asked for. Without it, cairo draws the strike as is (Noto Color
+/// Emoji's is 109px), far bigger than the space the text was laid out in.
+const SCALE_BITMAP_FONTS: &std::ffi::CStr = cr#"<?xml version="1.0"?><fontconfig>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<edit name="pixelsizefixupfactor" mode="assign"><divide>
+<name target="pattern">pixelsize</name><name target="font">pixelsize</name>
+</divide></edit></match>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<test name="pixelsizefixupfactor" compare="not_eq"><double>1.0</double></test>
+<edit name="matrix" mode="assign"><times><name>matrix</name><matrix>
+<name>pixelsizefixupfactor</name><double>0</double>
+<double>0</double><name>pixelsizefixupfactor</name>
+</matrix></times></edit>
+<edit name="size" mode="assign"><divide><name>size</name><name>pixelsizefixupfactor</name></divide></edit>
+</match></fontconfig>"#;
+
+/// A font map whose Fontconfig configuration holds only `file`, without
+/// the user's rules: a description resolves to a face of that file, never
+/// to another font a `<match>` rule prefers (#3583). Bitmap faces are still
+/// scaled to the size asked for ([`SCALE_BITMAP_FONTS`]).
+fn single_file_font_map(file: &str) -> Option<pango::FontMap> {
+    struct Config(*mut c_void);
+    impl Drop for Config {
+        fn drop(&mut self) {
+            // SAFETY: our owned reference to a non-null FcConfig.
+            unsafe { fontconfig::FcConfigDestroy(self.0) };
+        }
+    }
+    let path = std::ffi::CString::new(file).ok()?;
+    // SAFETY: an owned, empty config, not the process's current one.
+    let config = unsafe { fontconfig::FcConfigCreate() };
+    if config.is_null() {
+        return None;
+    }
+    let config = Config(config);
+    // SAFETY: the config is ours alone; the rules are a NUL-terminated
+    // string that outlives the call.
+    if unsafe {
+        fontconfig::FcConfigParseAndLoadFromMemory(config.0, SCALE_BITMAP_FONTS.as_ptr().cast(), 1)
+    } == 0
+    {
+        log::warn!("cannot load the bitmap font scaling rules");
+    }
+    // SAFETY: the config is ours alone; the path outlives the call.
+    if unsafe { fontconfig::FcConfigAppFontAddFile(config.0, path.as_ptr()) } == 0 {
+        return None;
+    }
+    let map: pango::FontMap = pangocairo::FontMap::new().upcast();
+    let ptr: *mut pango::ffi::PangoFontMap = map.to_glib_none().0;
+    // SAFETY: as in set_font_files; pangocairo's map on Linux is a
+    // PangoFcFontMap (checked), which takes its own reference.
+    unsafe {
+        let fc_type = fontconfig::pango_fc_font_map_get_type();
+        if gtk::glib::gobject_ffi::g_type_check_instance_is_a(ptr.cast(), fc_type as _) == 0 {
+            return None;
+        }
+        fontconfig::pango_fc_font_map_set_config(ptr.cast(), config.0);
+    }
+    Some(map)
+}
+
 /// Writes font data to `<user cache>/nsh/fonts/<hash>.ttf` (once).
 fn font_file(data: &[u8]) -> std::io::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
@@ -1287,6 +1554,8 @@ fn font_file(data: &[u8]) -> std::io::Result<PathBuf> {
 struct MainFonts {
     context: pango::Context,
     fonts: FxHashMap<Arc<str>, Option<pango::Font>>,
+    /// A context per font file, see [`single_file_font_map`].
+    files_contexts: FxHashMap<Box<str>, Option<pango::Context>>,
     /// How many of [`FONT_FILES`] were added to the font map.
     files: usize,
 }
@@ -1301,6 +1570,7 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
         let fonts = fonts.get_or_insert_with(|| MainFonts {
             context: context(&pangocairo::FontMap::default(), font_rendering(), true),
             fonts: FxHashMap::default(),
+            files_contexts: FxHashMap::default(),
             files: 0,
         });
         if let Some(font) = fonts.fonts.get(desc) {
@@ -1317,8 +1587,25 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
             fonts.context.changed();
         }
         drop(files);
-        let font = fonts.context.font_map().and_then(|map| {
-            map.load_font(&fonts.context, &pango::FontDescription::from_string(desc))
+        let (description, file) = desc.split_once('\n').unwrap_or((desc, ""));
+        let description = pango::FontDescription::from_string(description);
+        let mut font = None;
+        if !file.is_empty() {
+            if fonts.files_contexts.len() >= 64 {
+                fonts.files_contexts.clear();
+            }
+            let file_context = fonts.files_contexts.entry(file.into()).or_insert_with(|| {
+                single_file_font_map(file).map(|map| context(&map, font_rendering(), true))
+            });
+            font = file_context
+                .as_ref()
+                .and_then(|c| c.font_map()?.load_font(c, &description));
+        }
+        let font = font.or_else(|| {
+            fonts
+                .context
+                .font_map()
+                .and_then(|map| map.load_font(&fonts.context, &description))
         });
         if font.is_none() {
             log::warn!("cannot load font {desc}");
@@ -1365,7 +1652,7 @@ pub(crate) fn set(
             // is no more (`select` cannot clear a range already `None`).
             if old.text != text.text && s.range.take().is_some() {
                 s.watch_outside(view, false);
-                view.set_focusable(false);
+                s.release(view);
             }
             selection = Some(s);
         }
@@ -1872,7 +2159,16 @@ impl Selection {
         }
         view.insert_action_group("clipboard", None::<&gio::ActionGroup>);
         view.insert_action_group("selection", None::<&gio::ActionGroup>);
+        self.release(view);
+    }
+
+    /// Gives up what a selection took of the keyboard: GTK leaves the
+    /// focus on a widget that stops being focusable, and a focused view
+    /// still takes Ctrl+A, Ctrl+C and Ctrl+Insert for a selection that is
+    /// no more (`key_focus::blur` releases it the same way).
+    fn release(&self, view: &NshView) {
         view.set_focusable(false);
+        crate::key_focus::blur(view);
     }
 
     /// Starts or stops clearing the selection on presses outside `view`.
@@ -1954,7 +2250,7 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
         }
         None => {
             s.watch_outside(view, false);
-            view.set_focusable(false);
+            s.release(view);
         }
     }
 }
@@ -2067,7 +2363,7 @@ fn copy(view: &NshView) {
     }
 }
 
-/// The selected text, without attachments' placeholders and hidden runs.
+/// The selected text as a copy gives it ([`nsh_core::AttributedText::copied_text`]).
 fn selected_text(view: &NshView) -> Option<String> {
     let (a, b) = view_selection(view)?.range.get()?;
     let state = view.state();
@@ -2472,6 +2768,34 @@ impl LinuxLayout {
     }
 }
 
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's non-empty family names in Unicode encodings (the Unicode
+/// platform, or Windows' symbol or BMP encoding): typographic (name 16)
+/// and family (name 1).
+fn family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> + 'a {
+    use skrifa::raw::{TableProvider as _, types::NameId};
+    let name = font.name().ok();
+    let data = name.as_ref().map(|n| n.string_data());
+    name.into_iter()
+        .flat_map(|n| n.name_record().iter())
+        .filter(|r| {
+            matches!(
+                r.name_id(),
+                NameId::TYPOGRAPHIC_FAMILY_NAME | NameId::FAMILY_NAME
+            ) && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .filter_map(move |r| r.string(data?).ok())
+        .map(|s| s.chars().collect::<String>())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2479,8 +2803,45 @@ mod tests {
     /// #2504: the engine measures on its own thread while the main thread
     /// draws with cairo-ft. Over more than ten font files, cairo-ft evicts
     /// faces across threads unsafely, so the engine must not use it.
+    ///
+    /// The race runs in a process of its own (#3531): in this binary the
+    /// tests' GTK thread draws with cairo-ft too, for other tests' frames,
+    /// so racing it here would crash that thread instead of testing the
+    /// engine.
     #[test]
     fn engine_measuring_does_not_race_main_thread_cairo() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "text::tests::engine_measuring_races_main_thread_cairo_worker",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The worker reports whether it raced, so a filter that matches no
+        // test cannot pass silently.
+        assert!(
+            output.status.success() && log.contains(RACE_DONE),
+            "cairo race worker: {}\n{log}",
+            output.status
+        );
+    }
+
+    const RACE_DONE: &str = "cairo race worker:";
+
+    /// The race for [`engine_measuring_does_not_race_main_thread_cairo`],
+    /// run in its own process.
+    #[test]
+    #[ignore = "run in its own process by engine_measuring_does_not_race_main_thread_cairo"]
+    fn engine_measuring_races_main_thread_cairo_worker() {
         use pangocairo::cairo;
         let families: Vec<String> = {
             let map = pangocairo::FontMap::new();
@@ -2494,7 +2855,9 @@ mod tests {
             f.into_iter().take(30).collect()
         };
         if families.len() <= 10 {
-            return; // Too few fonts to reach cairo's face eviction.
+            // Too few fonts to reach cairo's face eviction.
+            println!("{RACE_DONE} skipped, {} families", families.len());
+            return;
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let engine_families = families.clone();
@@ -2529,6 +2892,7 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         engine.join().unwrap();
+        println!("{RACE_DONE} raced {} families", families.len());
     }
 
     #[test]
@@ -2633,6 +2997,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The paragraph's fixed line height is its root strut's, not the line
+    /// height of a smaller inline span that happens to start the text.
+    #[test]
+    fn the_paragraph_line_height_is_the_root_struts() {
+        let root = ResolvedTextStyle {
+            font_size: Points(14.0),
+            line_height: Points(22.75),
+            ..Default::default()
+        };
+        let small = ResolvedTextStyle {
+            font_size: Points(12.6),
+            line_height: Points(20.475),
+            ..Default::default()
+        };
+        let make = |first_small| {
+            let mut t = if first_small {
+                text(&[("`code`", small), (" 中文正文", root)])
+            } else {
+                text(&[("中文正文 ", root), ("`code`", small)])
+            };
+            t.paragraph_strut = Some(root);
+            t
+        };
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let measure = |first_small| {
+            let t = make(first_small);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, Some(Points(300.0)));
+            let baseline = engine
+                .first_baseline(&prepared, Points(300.0))
+                .expect("a first line");
+            (size.height.0, baseline.0)
+        };
+        let small_first = measure(true);
+        let plain_first = measure(false);
+        assert!(
+            (small_first.0 - plain_first.0).abs() < 0.01,
+            "height: small first {small_first:?}, plain first {plain_first:?}"
+        );
+        assert!(
+            (small_first.1 - plain_first.1).abs() < 0.01,
+            "baseline: small first {small_first:?}, plain first {plain_first:?}"
+        );
+        assert!(plain_first.0 >= 22.75, "{plain_first:?}");
+
+        // Even when no root-sized glyph is present, the strut keeps the
+        // smaller inline box from lowering the paragraph or moving its baseline.
+        let only = |small_style| {
+            let mut t = text(&[("`code`", if small_style { small } else { root })]);
+            t.paragraph_strut = Some(root);
+            t
+        };
+        let measure_only = |small_style| {
+            let t = only(small_style);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, Some(Points(300.0)));
+            let baseline = engine
+                .first_baseline(&prepared, Points(300.0))
+                .expect("a first line");
+            (size.height.0, baseline.0)
+        };
+        let small_only = measure_only(true);
+        let root_only = measure_only(false);
+        assert!(
+            (small_only.0 - root_only.0).abs() < 0.01,
+            "height: small only {small_only:?}, root only {root_only:?}"
+        );
+        assert!(
+            (small_only.1 - root_only.1).abs() < 0.01,
+            "baseline: small only {small_only:?}, root only {root_only:?}"
+        );
     }
 
     /// A text's first baseline (what `align-items: baseline` lines it up
@@ -2841,10 +3278,9 @@ mod tests {
         }
     }
 
-    /// Nothing of a hidden run is drawn: not its color emoji, its
-    /// decorations or its shadow.
     /// A selectable text whose content changes ends its selection as a
-    /// cleared one: not focusable, no watcher on the root (#2436).
+    /// cleared one: no range, no watcher on the root, not focusable and
+    /// not the focus (#2436).
     #[test]
     fn new_content_ends_the_selection_and_its_focus() {
         crate::gtk_test::run(|| {
@@ -2869,26 +3305,29 @@ mod tests {
                     s.range.get(),
                     s.outside.borrow().is_some(),
                     view.is_focusable(),
+                    view.is_focus(),
                 )
             };
             set_text("hello world");
             select(&view, Some((0, 5)));
-            assert_eq!(selected(&view), (Some((0, 5)), true, true));
+            assert_eq!(selected(&view), (Some((0, 5)), true, true, true));
             // The same content keeps it.
             set_text("hello world");
-            assert_eq!(selected(&view), (Some((0, 5)), true, true));
+            assert_eq!(selected(&view), (Some((0, 5)), true, true, true));
             // Other content ends it, focus and watcher included.
             set_text("goodbye");
-            assert_eq!(selected(&view), (None, false, false));
+            assert_eq!(selected(&view), (None, false, false, false));
             // A later selection clears as any other.
             select(&view, Some((0, 4)));
-            assert_eq!(selected(&view), (Some((0, 4)), true, true));
+            assert_eq!(selected(&view), (Some((0, 4)), true, true, true));
             select(&view, None);
-            assert_eq!(selected(&view), (None, false, false));
+            assert_eq!(selected(&view), (None, false, false, false));
             window.destroy();
         });
     }
 
+    /// Nothing of a hidden run is drawn: not its color emoji, its
+    /// decorations or its shadow.
     #[test]
     fn hidden_runs_draw_nothing() {
         crate::gtk_test::run(|| {
@@ -3017,6 +3456,83 @@ mod tests {
             l.runs[0].font.desc.starts_with("Pacifico"),
             "{}",
             l.runs[0].font.desc
+        );
+    }
+
+    /// Fontconfig rules like these make a description of the CJK face the
+    /// text was shaped in resolve to a Latin one; the main thread must draw
+    /// with the shaped face's file anyway (#3583). Runs itself in a child
+    /// process, as the rules must be in place before Fontconfig starts.
+    #[test]
+    fn the_main_thread_draws_with_the_shaped_face() {
+        const RULES: &str = r#"<?xml version="1.0"?><fontconfig>
+<include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+<match target="pattern"><test name="family"><string>sans-serif</string></test>
+<edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK SC</string><string>Noto Sans</string></edit></match>
+<match target="pattern"><test name="lang" compare="contains"><string>en</string></test>
+<test name="family" compare="contains"><string>Noto Sans CJK</string></test>
+<edit name="family" mode="prepend" binding="strong"><string>Noto Sans</string></edit></match>
+</fontconfig>"#;
+        if std::env::var_os("NSH_TEST_FONT_RULES").is_none() {
+            let dir = std::env::temp_dir().join(format!("nsh-3583-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let conf = dir.join("fonts.conf");
+            std::fs::write(&conf, RULES).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "text::tests::the_main_thread_draws_with_the_shaped_face",
+                ])
+                .args(["--nocapture", "--test-threads=1"])
+                .env("NSH_TEST_FONT_RULES", "1")
+                .env("FONTCONFIG_FILE", &conf)
+                .env("LC_ALL", "en_US.UTF-8")
+                .env("LANGUAGE", "en_US")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.success());
+            return;
+        }
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let t = text(&[("中文", ResolvedTextStyle::default())]);
+        let prepared = engine.prepare(&t);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let desc = &l.runs[0].font.desc;
+        if !desc.starts_with("Noto Sans CJK") {
+            eprintln!("skipped: Noto Sans CJK is not installed ({desc})");
+            return;
+        }
+        let (_, shaped) = desc.split_once('\n').expect("the shaped face's file");
+        let drawn = main_font(desc).expect("a font");
+        assert_eq!(font_file_of(&drawn).as_deref(), Some(shaped));
+    }
+
+    /// A color emoji is drawn at the size it was laid out at, not at its
+    /// bitmap strike's (109px for Noto Color Emoji): the main thread's
+    /// single-file font map keeps Fontconfig's bitmap scaling.
+    #[test]
+    fn color_emoji_are_drawn_at_the_laid_out_size() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let size = style.font_size.0;
+        let t = text(&[("\u{1F4A1}", style)]);
+        let prepared = engine.prepare(&t);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let run = &l.runs[0];
+        if !run.font.desc.contains('\n') {
+            eprintln!("skipped: no font file for {}", run.font.desc);
+            return;
+        }
+        let drawn = main_font(&run.font.desc).expect("a font");
+        let (ink, _) = drawn.glyph_extents(run.glyphs[0].id);
+        let height = from_pango(ink.height());
+        assert!(
+            height > 0.0 && height < size * 2.0,
+            "{} drawn {height}pt tall at {size}pt",
+            run.font.desc
         );
     }
 
@@ -3274,6 +3790,61 @@ mod fallback_tests {
         assert_eq!(h("Grace你好世界"), latin, "CJK");
         assert_eq!(h("Grace😀"), latin, "emoji");
     }
+
+    /// A line of fallback text alone (no run in the primary font) is as
+    /// tall as the primary font's, with the same baseline, so it lines up
+    /// with Latin or mixed text beside it; in mixed text the fallback
+    /// glyphs stay on the line's baseline.
+    #[test]
+    fn fallback_only_lines_keep_the_primary_box() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let line = |s: &str| {
+            let prepared = engine.prepare(&one(s));
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            let runs: Vec<f32> = layout.runs.iter().map(|r| r.baseline).collect();
+            (size.height, layout.lines[0].baseline, runs)
+        };
+        let (height, baseline, _) = line("Grace");
+        for s in ["主会话", "😀", "你好世界"] {
+            let (h, b, runs) = line(s);
+            assert_eq!(h, height, "{s} height");
+            assert_eq!(b, baseline, "{s} baseline");
+            assert!(runs.iter().all(|&r| r == baseline), "{s} runs");
+        }
+        let (h, b, runs) = line("机器 macbook");
+        assert_eq!((h, b), (height, baseline), "mixed");
+        assert!(runs.iter().all(|&r| r == baseline), "mixed runs");
+    }
+
+    /// Pango aligns a line's runs to the baseline of the run that starts
+    /// it, so the boxes are measured again when wrapping changes which run
+    /// that is: every wrapped line still takes the primary font's box.
+    #[test]
+    fn wrapped_fallback_lines_keep_the_primary_box() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let one_line = {
+            let prepared = engine.prepare(&one("Grace"));
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let line = &layout.downcast::<LinuxLayout>().unwrap().lines[0];
+            (line.info.height, line.baseline - line.info.y.0)
+        };
+        for s in ["Grace 你好世界", "你好世界 Grace", "机器 macbook 主会话"] {
+            let prepared = engine.prepare(&one(s));
+            let natural = engine.measure(&prepared, None);
+            for width in [natural.width.0 * 0.6, natural.width.0 + 1.0] {
+                let size = engine.measure(&prepared, Some(Points(width)));
+                let layout = engine.layout(&prepared, size);
+                let lines = &layout.downcast::<LinuxLayout>().unwrap().lines;
+                for line in lines.iter() {
+                    let got = (line.info.height, line.baseline - line.info.y.0);
+                    assert_eq!(got, one_line, "{s} at {width}, {} lines", lines.len());
+                }
+            }
+        }
+    }
     /// The core shares measurements between the widths from a text's widest
     /// line to the one measured (`breaks_lines_greedily`): each of them
     /// must measure the same.
@@ -3311,8 +3882,9 @@ mod fallback_tests {
 
 #[cfg(test)]
 mod font_rendering_tests {
-    use super::*;
     use pangocairo::cairo::{HintMetrics, HintStyle};
+
+    use super::*;
 
     /// By default layout is unhinted and drawing slightly hinted; hinted
     /// metrics (manual font rendering) hint and round layout too.

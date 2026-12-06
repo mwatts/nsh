@@ -275,12 +275,28 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         return Next::Done;
     }
     view.moved();
+    if step.resized {
+        crate::shader::resized(view);
+    }
+    if matches!(
+        view.kind(),
+        ViewKind::WebView | ViewKind::Video | ViewKind::Native
+    ) {
+        // A hosted page or video follows the frame shown on each tick, not
+        // the one it had when the layout animation started (#2517).
+        crate::native::resized(view);
+    }
     match deadline {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
         // Only keyframes repeating for good: they only draw.
         None => Next::Frame,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn step_for_test(surface: &Rc<Surface>, view: &NshView, now: f64) {
+    let _ = tick(surface, view, now);
 }
 
 #[cfg(test)]

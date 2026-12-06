@@ -3,13 +3,16 @@
 // `id:case-<case>` (a one-point view over the corner, out of the layout);
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
 import EventsComposition from "./events-composition";
 import EventsContextMenu from "./events-context-menu";
 import EventsGestures from "./events-gestures";
+import EventsHeldDrag from "./events-held-drag";
 import EventsInput from "./events-input";
 import EventsKeyboard from "./events-keyboard";
 import EventsLayout from "./events-layout";
 import EventsMedia from "./events-media";
+import EventsMultiTouch from "./events-multi-touch";
 import EventsPinch from "./events-pinch";
 import EventsPointer from "./events-pointer";
 import EventsScroll from "./events-scroll";
@@ -19,10 +22,12 @@ const cases: Record<string, () => JSX.Element> = {
   "events-composition": EventsComposition,
   "events-context-menu": EventsContextMenu,
   "events-gestures": EventsGestures,
+  "events-held-drag": EventsHeldDrag,
   "events-input": EventsInput,
   "events-keyboard": EventsKeyboard,
   "events-layout": EventsLayout,
   "events-media": EventsMedia,
+  "events-multi-touch": EventsMultiTouch,
   "events-pinch": EventsPinch,
   "events-pointer": EventsPointer,
   "events-scroll": EventsScroll,
@@ -30,7 +35,7 @@ const cases: Record<string, () => JSX.Element> = {
 };
 const shown = signal("");
 
-mount(() => (
+mount(() => <Window id="main">{() => (
   <>
     {() => {
       const Case = cases[shown()];
@@ -42,4 +47,4 @@ mount(() => (
       ))}
     </View>
   </>
-));
+)}</Window>);

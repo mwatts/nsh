@@ -84,7 +84,6 @@ fn start() -> (Engine, Receiver<MountBatch>) {
         clipboard: None,
         host: Default::default(),
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,
@@ -265,7 +264,6 @@ fn start_app_culling(
         clipboard: None,
         host: Default::default(),
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,
@@ -428,6 +426,33 @@ fn dialogs_in_a_scroll_view_open_with_content_culling() {
     assert_eq!(modals(&batch), 2);
     assert!(text_id(&batch, "in sheet").is_some());
     assert!(text_id(&batch, "far down").is_some());
+}
+
+const BUTTON_STRINGS: &str = r#"import { mount, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+mount(() => (
+  <View>
+    <Button testID="plain">Apply</Button>
+    <Button testID="wrapped">
+      <Text>Wrapped</Text>
+    </Button>
+  </View>
+));
+"#;
+
+/// A string in a `Button` (`<Button>Apply</Button>`, issue #3982) shows,
+/// as a text the button wraps it in, beside a `Text` child, which the
+/// button places as it is.
+#[test]
+fn a_string_in_a_button_shows() {
+    let (_engine, rx) = start_app(BUTTON_STRINGS);
+    let batch = next(&rx, |b| text_id(b, "Wrapped").is_some());
+    let shown = texts(&batch);
+    assert!(shown.contains(&"Apply".to_string()), "{shown:?}");
+    // The app's `Text` is its own node (JS's ids are even), not a span in
+    // a text of the button's.
+    assert_eq!(text_id(&batch, "Wrapped").map(|id| id % 2), Some(0));
 }
 
 const SLIDING_CARDS: &str = r#"import { createAnimatedValue, mount, Scroll, Text, View } from "nsh";
@@ -961,6 +986,83 @@ fn an_if_hands_its_function_child_the_value() {
     next(&rx, |b| texts(b).contains(&"signed out".to_owned()));
 }
 
+const IF_VALUE_CLEANUP: &str = r#"
+import { cleanup, mount, signal, Text, View } from "nsh";
+
+const user = signal<{ name: string } | null>(null);
+const log = signal<string[]>([]);
+const note = (line: string) => log.set([...log(), line]);
+
+function Greeting(props: { user: { name: string } }) {
+  cleanup(() => note(`child ${props.user.name}`));
+  return <Text>{`hello ${props.user.name}`}</Text>;
+}
+
+mount(() => (
+  <View>
+    <If when={user()} else={<Text>signed out</Text>}>
+      {(u) => {
+        cleanup(() => note(`branch ${u().name}`));
+        return <Greeting user={u()} />;
+      }}
+    </If>
+    <Text>{`log: ${log().join(", ")}`}</Text>
+    <Text onPress={() => user.set({ name: user()?.name === "Ada" ? "Grace" : "Ada" })}>next</Text>
+    <Text onPress={() => user.set(null)}>out</Text>
+  </View>
+));
+"#;
+
+/// While an `<If>`'s branch is disposed because `when` turned falsy, its
+/// `cleanup()`s and its children's prop getters still read the accessor
+/// as the branch's last truthy value (`NonNullable<T>`), and a branch made
+/// again starts from the new value, not the closed one's (#3131).
+#[test]
+fn an_if_branch_reads_its_last_value_while_it_is_cleaned_up() {
+    let (engine, rx) = start_app(IF_VALUE_CLEANUP);
+    let control = engine.control();
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    assert!(texts(&first).contains(&"signed out".to_owned()));
+    let (next_id, out) = (
+        text_id(&first, "next").expect("next"),
+        text_id(&first, "out").expect("out"),
+    );
+    let press = |id| control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    press(next_id);
+    next(&rx, |b| texts(b).contains(&"hello Ada".to_owned()));
+    press(next_id);
+    next(&rx, |b| texts(b).contains(&"hello Grace".to_owned()));
+    press(out);
+    let batch = next(&rx, |b| {
+        texts(b)
+            .iter()
+            .any(|t| t.starts_with("log: b") || t.starts_with("log: c"))
+    });
+    let log = texts(&batch)
+        .into_iter()
+        .find(|t| t.starts_with("log: "))
+        .unwrap();
+    assert!(
+        log.contains("branch Grace") && log.contains("child Grace"),
+        "{log}"
+    );
+    // Shown and closed again: the new branch reads the new value, and its
+    // cleanups read that one, not the first branch's.
+    press(next_id);
+    next(&rx, |b| texts(b).contains(&"hello Ada".to_owned()));
+    press(out);
+    let batch = next(&rx, |b| texts(b).iter().any(|t| t.contains("branch Ada")));
+    let log = texts(&batch)
+        .into_iter()
+        .find(|t| t.starts_with("log: "))
+        .unwrap();
+    assert!(log.contains("child Ada"), "{log}");
+    assert_eq!(log.matches("Grace").count(), 2, "{log}");
+    assert!(!log.contains("null") && !log.contains("undefined"), "{log}");
+}
+
 const REFS: &str = r#"
 import { mount, signal, Text, View, type InputRef, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
@@ -1409,6 +1511,15 @@ fn dialogs_render_their_parts_and_close_from_the_backdrop() {
         i,
         MountItem::Insert { parent, child, before: Some(b) } if *parent == modal && *child == backdrop && *b == parts[0]
     )));
+    // Its presses are the pointer's: assistive technologies don't get an
+    // unnamed button (Escape and the dialog's controls close it).
+    assert!(
+        batch.items.iter().any(|i| matches!(
+            i,
+            MountItem::ViewProps { id, props } if *id == backdrop && props.accessibility.hidden
+        )),
+        "the backdrop is hidden from assistive technologies"
+    );
     // Pressing it closes the dialog although `open` stays true.
     control.dispatch_event(backdrop, EventKind::Press, EventPayload::None);
     let batch = next(&rx, |b| {
@@ -1653,7 +1764,7 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         })
         .expect("updated page");
     assert!(
-        nsh_core::element::header::same_right_buttons(&config.right_items, &updated.right_items),
+        nsh_core::element::header::same_buttons(&config.right_items, &updated.right_items),
         "same keys keep the UIBarButtonItems"
     );
     let new_edit_id = updated.right_items[0].press_id;

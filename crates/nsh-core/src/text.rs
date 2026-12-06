@@ -361,6 +361,13 @@ pub struct AttributedText {
     pub text: String,
     /// Non-overlapping, sorted style runs covering `text`.
     pub spans: Vec<TextSpan>,
+    /// The root paragraph's strut when the core mounted the text (`None`
+    /// for a directly constructed text, whose engines keep their historic
+    /// first-span fallback). A nested span's smaller resolved line height
+    /// never lowers the paragraph below this strut, while a taller inline
+    /// box can still grow its own line.
+    #[doc(hidden)]
+    pub paragraph_strut: Option<ResolvedTextStyle>,
     /// Paragraph alignment.
     pub align: TextAlign,
     /// Maximum number of lines; 0 means no limit (`numberOfLines`).
@@ -374,15 +381,30 @@ pub struct AttributedText {
     pub shadow: Option<TextShadow>,
     /// Nested `<text>` spans that take presses (they may nest).
     pub links: Vec<TextLink>,
+    /// Where links of [`links`](Self::links) go: the `href` of their span
+    /// (`nsh-base`'s `TextView` gives its links their URL), by the link's
+    /// index there. It changes nothing drawn or laid out; a platform that
+    /// makes links hyperlinks takes it (the web draws a link's characters
+    /// as an `<a href>`). Hidden: only the web reads it so far, so it is
+    /// not yet a stable part of the core's API.
+    #[doc(hidden)]
+    pub link_hrefs: Vec<LinkHref>,
     /// Nested `<Text>` spans with a `testID` (they may nest). Platforms
     /// draw nothing from them. Tests name a span by its id.
     pub test_ids: Vec<SpanTestId>,
+    /// What attachments give in place of their placeholder when the text
+    /// is copied (`copyText` of a view inside the text), in text order.
+    /// Platforms draw nothing from them: they are what
+    /// [`AttributedText::copied_text`] puts where the attachment is.
+    pub copy_texts: Vec<AttachmentCopyText>,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
     /// from the content (`None`).
     pub writing_direction: Option<bool>,
     /// The block is laid out right to left: `auto` alignment is the right
     /// side.
     pub rtl: bool,
+    /// Active BCP 47 locale for platform glyph selection (such as CJK Han unification variants).
+    pub locale: Option<crate::platform::Locale>,
     /// A long press copies the text (`userSelect: "text"` or `select-text`;
     /// drawing only): `Some(false)` when set off, `None` when not set, which
     /// is not selectable except where text is by default (desktop
@@ -606,6 +628,20 @@ fn utf16_len(s: &str) -> u32 {
     s.chars().map(|c| c.len_utf16() as u32).sum()
 }
 
+/// Appends `s` to `out` with the characters HTML gives a meaning (`&`, `<`,
+/// `>`, `"`) escaped: text or an attribute's value of a copy's `text/html`.
+pub(crate) fn escape_html(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+}
+
 /// The byte offset in `s` of the UTF-16 offset `to` and the UTF-16 offset
 /// it is at, counting on from byte `byte`, which is at UTF-16 offset `at`:
 /// the end of `s` past it, the start of a character whose surrogate pair
@@ -661,6 +697,51 @@ pub struct SpanTestId {
     pub test_id: Arc<str>,
 }
 
+/// Where a link of a text goes (`AttributedText::link_hrefs`). Hidden, as
+/// that field is.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct LinkHref {
+    /// The link's index in [`AttributedText::links`].
+    pub link: u32,
+    /// Its span's `href`: a URL or a path of the app's, as a `Link`'s.
+    pub href: Arc<str>,
+}
+
+impl LinkHref {
+    /// Link `link` of the text goes to `href`.
+    pub fn new(link: u32, href: impl Into<Arc<str>>) -> Self {
+        Self {
+            link,
+            href: href.into(),
+        }
+    }
+}
+
+/// What an attachment of a text gives when the text is copied
+/// ([`AttributedText::copy_texts`]): a formula's source, an emoji image's
+/// character.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct AttachmentCopyText {
+    /// The attachment's placeholder character (UTF-16 offset,
+    /// [`TextAttachment::index`]).
+    pub index: u32,
+    /// What a copy gives in its place.
+    pub text: Arc<str>,
+}
+
+impl AttachmentCopyText {
+    /// `text` in place of the attachment at UTF-16 offset `index`.
+    pub fn new(index: u32, text: impl Into<Arc<str>>) -> Self {
+        Self {
+            index,
+            text: text.into(),
+        }
+    }
+}
+
 impl AttributedText {
     /// Whether the text was made selectable (`userSelect: "text"`, `select-text`).
     pub fn is_selectable(&self) -> bool {
@@ -672,6 +753,34 @@ impl AttributedText {
         self.spans.iter().any(|s| s.style.background.is_some())
     }
 
+    /// The explicit root strut, or the first span's style for a directly
+    /// constructed text without one (the platform engines' historic input).
+    #[doc(hidden)]
+    pub fn paragraph_strut_or_first(&self) -> ResolvedTextStyle {
+        self.paragraph_strut.unwrap_or_else(|| {
+            self.spans
+                .first()
+                .map_or_else(ResolvedTextStyle::default, |s| s.style)
+        })
+    }
+
+    /// Whether the root struts reserve the same line box. The reused style
+    /// is plumbing for a zero-width inline box: colors, decorations,
+    /// transforms and letter spacing change nothing of it.
+    #[inline]
+    fn paragraph_strut_layout_eq(&self, other: &Self) -> bool {
+        let (a, b) = (
+            self.paragraph_strut_or_first(),
+            other.paragraph_strut_or_first(),
+        );
+        a.font_size == b.font_size
+            && a.font_weight == b.font_weight
+            && a.line_height == b.line_height
+            && a.font_family == b.font_family
+            && a.italic == b.italic
+            && a.font_variant == b.font_variant
+    }
+
     /// The largest clamped font size across spans (`14 pt` when empty) and
     /// the tallest [`ResolvedTextStyle::approx_line_height`] across spans,
     /// shared by [`ApproxTextEngine`] and offscreen text estimates.
@@ -680,15 +789,16 @@ impl AttributedText {
             let font = px(14.0);
             return (font, font * 1.2);
         }
-        self.spans
-            .iter()
-            .fold((Points::ZERO, Points::ZERO), |(font, line), span| {
+        self.spans.iter().fold(
+            (Points::ZERO, self.paragraph_strut_or_first().line_height),
+            |(font, line), span| {
                 let s = &span.style;
                 (
                     font.max(s.font_size.max(px(1.0))),
                     line.max(s.approx_line_height()),
                 )
-            })
+            },
+        )
     }
 
     /// The color every character is drawn in, decoration lines included,
@@ -724,7 +834,7 @@ impl AttributedText {
             return std::borrow::Cow::Borrowed(&self.text);
         }
         let mut out = String::with_capacity(self.text.len());
-        self.each_shown(0..self.len_utf16(), |s| out.push_str(s));
+        self.each_shown(0..self.len_utf16(), |s, _| out.push_str(s));
         if spacers {
             // Offsets in `out` shift where hidden runs were dropped: find the
             // empty attachments by counting placeholders instead.
@@ -747,21 +857,150 @@ impl AttributedText {
     }
 
     /// The characters of the UTF-16 range `range` as a copy gives them:
-    /// without attachments' placeholders ([`ATTACHMENT_CHAR`]) and hidden
-    /// runs ([`ResolvedTextStyle::hidden`]). The range is clamped to the
-    /// text; offsets inside a surrogate pair round down.
+    /// an attachment as its copy text ([`Self::copy_texts`]), or nothing
+    /// without one (its placeholder, [`ATTACHMENT_CHAR`], is left out), and
+    /// without hidden runs ([`ResolvedTextStyle::hidden`]). The range is
+    /// clamped to the text; offsets inside a surrogate pair round down.
     pub fn copied_text(&self, range: Range<u32>) -> String {
+        if self.copy_texts.is_empty() {
+            return self.text_without_attachments(range);
+        }
         let mut out = String::new();
-        self.each_shown(range, |s| {
+        let mut copies = self.copy_texts.iter().peekable();
+        self.each_shown(range, |s, mut at| {
+            for c in s.chars() {
+                if c == ATTACHMENT_CHAR {
+                    while copies.next_if(|t| t.index < at).is_some() {}
+                    if let Some(copy) = copies.next_if(|t| t.index == at) {
+                        out.push_str(&copy.text);
+                    }
+                } else {
+                    out.push(c);
+                }
+                at += c.len_utf16() as u32;
+            }
+        });
+        out
+    }
+
+    /// The characters of the UTF-16 range `range` as an HTML fragment, for
+    /// the `text/html` flavor of a copy: the characters
+    /// [`Self::copied_text`] gives, escaped, with bold runs (weight 600 or
+    /// more) in `<b>`, italic ones in `<i>`, links with an `href`
+    /// ([`Self::link_hrefs`]) in `<a href>` and line breaks as `<br>`.
+    /// The second value is whether any run was bold, italic or a link:
+    /// without one the fragment is the plain text, escaped. Hidden, as
+    /// `link_hrefs` is: only the platforms' copy reads it.
+    #[doc(hidden)]
+    pub fn copied_html(&self, range: Range<u32>) -> (String, bool) {
+        #[derive(Clone, Copy, PartialEq)]
+        struct Format<'a> {
+            href: Option<&'a str>,
+            bold: bool,
+            italic: bool,
+        }
+        fn close(out: &mut String, f: Format<'_>) {
+            if f.italic {
+                out.push_str("</i>");
+            }
+            if f.bold {
+                out.push_str("</b>");
+            }
+            if f.href.is_some() {
+                out.push_str("</a>");
+            }
+        }
+        fn open(out: &mut String, f: Format<'_>) {
+            if let Some(href) = f.href {
+                out.push_str("<a href=\"");
+                escape_html(out, href);
+                out.push_str("\">");
+            }
+            if f.bold {
+                out.push_str("<b>");
+            }
+            if f.italic {
+                out.push_str("<i>");
+            }
+        }
+        let plain = Format {
+            href: None,
+            bold: false,
+            italic: false,
+        };
+        let mut out = String::new();
+        let mut formatted = false;
+        let mut current = plain;
+        let mut copies = self.copy_texts.iter().peekable();
+        let mut piece = String::new();
+        self.each_shown(range, |s, mut at| {
+            for c in s.chars() {
+                let format = match self.span_at(at) {
+                    Some(span) => Format {
+                        href: self
+                            .links
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| at >= l.start && at < l.end)
+                            .filter_map(|(n, l)| Some((l.end - l.start, self.link_href(n)?)))
+                            .min_by_key(|&(len, _)| len)
+                            .map(|(_, href)| href),
+                        bold: span.style.font_weight >= 600,
+                        italic: span.style.italic,
+                    },
+                    None => plain,
+                };
+                piece.clear();
+                if c == ATTACHMENT_CHAR {
+                    while copies.next_if(|t| t.index < at).is_some() {}
+                    if let Some(copy) = copies.next_if(|t| t.index == at) {
+                        piece.push_str(&copy.text);
+                    }
+                } else {
+                    piece.push(c);
+                }
+                at += c.len_utf16() as u32;
+                if piece.is_empty() {
+                    continue;
+                }
+                if format != current {
+                    close(&mut out, current);
+                    open(&mut out, format);
+                    current = format;
+                    formatted |= format != plain;
+                }
+                for line in piece.split_inclusive('\n') {
+                    match line.strip_suffix('\n') {
+                        Some(line) => {
+                            escape_html(&mut out, line);
+                            out.push_str("<br>");
+                        }
+                        None => escape_html(&mut out, line),
+                    }
+                }
+            }
+        });
+        close(&mut out, current);
+        (out, formatted)
+    }
+
+    /// The characters of the UTF-16 range `range` without attachments'
+    /// placeholders ([`ATTACHMENT_CHAR`], whatever they copy as) and
+    /// hidden runs: the text's own characters, as accessibility reads them
+    /// beside the inline views it reads on their own. Clamped as
+    /// [`Self::copied_text`].
+    pub fn text_without_attachments(&self, range: Range<u32>) -> String {
+        let mut out = String::new();
+        self.each_shown(range, |s, _| {
             out.extend(s.chars().filter(|&c| c != ATTACHMENT_CHAR));
         });
         out
     }
 
     /// Calls `f` with each piece of `range` (UTF-16 units) that no hidden
-    /// run covers, in order. Characters past the runs (a text built without
-    /// them) count as shown.
-    fn each_shown(&self, range: Range<u32>, mut f: impl FnMut(&str)) {
+    /// run covers, in order, and the offset it starts at. Characters past
+    /// the runs (a text built without them) count as shown.
+    fn each_shown(&self, range: Range<u32>, mut f: impl FnMut(&str, u32)) {
         let end = range.end.min(self.len_utf16().max(utf16_len(&self.text)));
         let (mut byte, mut at) = seek(&self.text, 0, 0, range.start.min(end));
         // The first span ending after `at`.
@@ -773,7 +1012,7 @@ impl AttributedText {
             };
             let (next, reached) = seek(&self.text, byte, at, to);
             if !hidden {
-                f(&self.text[byte..next]);
+                f(&self.text[byte..next], at);
             }
             if reached == at {
                 break;
@@ -846,6 +1085,16 @@ impl AttributedText {
             .min_by_key(|l| l.end - l.start)
     }
 
+    /// Where link `link` (its index in [`Self::links`]) goes, when its
+    /// span has an `href` (`link_hrefs`). Hidden, as that field is.
+    #[doc(hidden)]
+    pub fn link_href(&self, link: usize) -> Option<&str> {
+        self.link_hrefs
+            .iter()
+            .find(|h| h.link as usize == link)
+            .map(|h| &*h.href)
+    }
+
     /// Appends an attachment of `size` on the baseline.
     pub fn push_attachment(&mut self, size: Size<Points>, style: ResolvedTextStyle) {
         let index = self.len_utf16();
@@ -909,15 +1158,16 @@ impl AttributedText {
 
     /// Whether the two texts differ at most in their spans' colors (text,
     /// decoration and background), which of them are hidden
-    /// ([`ResolvedTextStyle::hidden`]) and test metadata: the same
-    /// characters in the same styles but for those, wherever the spans
-    /// begin and end (neighbors that take the same color merge into one
-    /// span).
+    /// ([`ResolvedTextStyle::hidden`]) and metadata (test ids, copy texts,
+    /// links' hrefs): the same characters in the same styles but for those,
+    /// wherever the spans begin and end (neighbors that take the same color
+    /// merge into one span).
     pub(crate) fn same_but_colors(&self, other: &Self) -> bool {
         // Enumerating the fields makes additions revisit this comparison.
         let Self {
             text,
             spans,
+            paragraph_strut: _,
             align,
             max_lines,
             ellipsize,
@@ -926,12 +1176,16 @@ impl AttributedText {
             links,
             writing_direction,
             rtl,
+            locale,
             selectable,
             selection_color,
             attachments,
             test_ids: _,
+            copy_texts: _,
+            link_hrefs: _,
         } = self;
         text == &other.text
+            && self.paragraph_strut_layout_eq(other)
             && align == &other.align
             && max_lines == &other.max_lines
             && ellipsize == &other.ellipsize
@@ -940,6 +1194,7 @@ impl AttributedText {
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl
+            && locale == &other.locale
             && selectable == &other.selectable
             && selection_color == &other.selection_color
             && attachments == &other.attachments
@@ -983,12 +1238,31 @@ impl AttributedText {
         Some(out)
     }
 
-    /// Equality of the content the platform draws, excluding test metadata.
+    /// Whether the two texts have the same metadata: what
+    /// [`Self::rendering_eq`] leaves out (test ids, copy texts, links'
+    /// hrefs).
+    pub(crate) fn metadata_eq(&self, other: &Self) -> bool {
+        self.test_ids == other.test_ids
+            && self.copy_texts == other.copy_texts
+            && self.link_hrefs == other.link_hrefs
+    }
+
+    /// Takes `other`'s metadata ([`Self::metadata_eq`]), keeping what is
+    /// drawn: a fitted text's scaled spans mounted again with new metadata.
+    pub(crate) fn set_metadata(&mut self, other: &Self) {
+        self.test_ids = other.test_ids.clone();
+        self.copy_texts = other.copy_texts.clone();
+        self.link_hrefs = other.link_hrefs.clone();
+    }
+
+    /// Equality of the content the platform draws, excluding metadata (test
+    /// ids, copy texts, links' hrefs).
     pub(crate) fn rendering_eq(&self, other: &Self) -> bool {
         // Enumerating the fields makes additions revisit this comparison.
         let Self {
             text,
             spans,
+            paragraph_strut: _,
             align,
             max_lines,
             ellipsize,
@@ -997,13 +1271,18 @@ impl AttributedText {
             links,
             writing_direction,
             rtl,
+            locale,
             selectable,
             selection_color,
             attachments,
+            // Metadata: `metadata_eq` and `set_metadata` take these.
             test_ids: _,
+            copy_texts: _,
+            link_hrefs: _,
         } = self;
         text == &other.text
             && spans == &other.spans
+            && self.paragraph_strut_layout_eq(other)
             && align == &other.align
             && max_lines == &other.max_lines
             && ellipsize == &other.ellipsize
@@ -1012,6 +1291,7 @@ impl AttributedText {
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl
+            && locale == &other.locale
             && selectable == &other.selectable
             && selection_color == &other.selection_color
             && attachments == &other.attachments
@@ -1021,8 +1301,10 @@ impl AttributedText {
     /// metrics and alignment. Decorative attributes (colors) are ignored.
     pub fn layout_eq(&self, other: &Self) -> bool {
         self.align == other.align
+            && self.paragraph_strut_layout_eq(other)
             && self.writing_direction == other.writing_direction
             && self.rtl == other.rtl
+            && self.locale == other.locale
             && self.max_lines == other.max_lines
             && self.ellipsize == other.ellipsize
             && self.no_wrap == other.no_wrap
@@ -1041,7 +1323,23 @@ impl AttributedText {
     pub fn layout_hash(&self) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
         self.text.hash(&mut h);
-        (self.align as u8, self.writing_direction, self.rtl).hash(&mut h);
+        let strut = self.paragraph_strut_or_first();
+        strut.line_height.0.to_bits().hash(&mut h);
+        (
+            strut.font_size.0.to_bits(),
+            strut.font_weight,
+            strut.font_family,
+            strut.italic,
+            strut.font_variant,
+        )
+            .hash(&mut h);
+        (
+            self.align as u8,
+            self.writing_direction,
+            self.rtl,
+            self.locale,
+        )
+            .hash(&mut h);
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
         for s in &self.spans {
             (s.start, s.end, s.style.font_weight).hash(&mut h);
@@ -1076,6 +1374,39 @@ impl fmt::Debug for TextLayout {
     }
 }
 
+/// What a text block asks of its engine besides its characters, runs and
+/// attachments: CSS's `text-indent`, and whatever a later release adds.
+///
+/// Passed to [`TextEngine::prepare_with`]; an engine that does not opt into
+/// that method lays the text out without them, as it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct TextOptions {
+    /// `textIndent`: how far the first line of each paragraph starts in
+    /// from the leading edge, in points. `None` is no indent.
+    ///
+    /// CSS's `text-indent` also takes a negative value, which hangs the
+    /// first line into the margin; the engines here cannot do that the
+    /// same way on every platform (DirectWrite has no width to hang into,
+    /// Pango indents the lines after the first instead, a terminal has no
+    /// margin), so a value that is not positive is no indent, as
+    /// [`Self::indent`] keeps it.
+    pub indent: Option<Points>,
+}
+
+impl TextOptions {
+    /// Sets [`Self::indent`], dropping a value that is not positive (or
+    /// not finite): it would hang the first line, which no engine does the
+    /// same way on every platform.
+    #[must_use]
+    pub fn indent(mut self, indent: impl Into<Option<Points>>) -> Self {
+        self.indent = indent
+            .into()
+            .filter(|indent| indent.0.is_finite() && indent.0 > 0.0);
+        self
+    }
+}
+
 /// The platform text engine (CoreText, Android `StaticLayout`, ...).
 ///
 /// All methods run on the engine thread, so implementations must not touch
@@ -1101,6 +1432,18 @@ pub trait TextEngine {
         self.prepare(text)
     }
 
+    /// Prepares text with the block's [`TextOptions`]. Existing engines keep
+    /// their layout until they opt into this extension.
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let _ = options;
+        self.prepare_aligned(text, alignments)
+    }
+
     /// Size of the prepared text with an optional maximum width.
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points>;
 
@@ -1112,6 +1455,12 @@ pub trait TextEngine {
     fn first_baseline(&self, prepared: &Self::Prepared, width: Points) -> Option<Points> {
         let _ = (prepared, width);
         None
+    }
+
+    /// Whether a single-line input's intrinsic height depends only on its
+    /// text style, including when a glyph comes from a fallback font.
+    fn uniform_input_line_height(&self) -> bool {
+        false
     }
 
     /// Whether each line takes all that fits and [`TextEngine::measure`]'s
@@ -1216,12 +1565,25 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         (**self).prepare_aligned(text, alignments)
     }
 
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        (**self).prepare_with(text, alignments, options)
+    }
+
     fn breaks_lines_greedily(&self) -> bool {
         (**self).breaks_lines_greedily()
     }
 
     fn draws_colors_from_text(&self) -> bool {
         (**self).draws_colors_from_text()
+    }
+
+    fn uniform_input_line_height(&self) -> bool {
+        (**self).uniform_input_line_height()
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -1423,8 +1785,14 @@ mod estimate {
 pub struct ApproxPrepared {
     chars: usize,
     font: Points,
+    /// The root strut's font for the baseline when a fixed paragraph line
+    /// height is set (otherwise `font`, preserving the natural model).
+    strut_font: Points,
     line: Points,
     max_lines: u32,
+    /// `textIndent`: how far each paragraph's first line starts in, in
+    /// points (0 by default).
+    indent: Points,
     attachments: Vec<TextAttachment>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
@@ -1444,8 +1812,10 @@ impl Default for ApproxPrepared {
         Self {
             chars: 0,
             font,
+            strut_font: font,
             line: font * 1.2,
             max_lines: 0,
+            indent: Points::ZERO,
             attachments: Vec::new(),
             astral: Vec::new(),
             breaks: Vec::new(),
@@ -1461,7 +1831,8 @@ impl Default for ApproxPrepared {
 /// half-leading around the natural `1.2 × font size` ascent (its descent 0 when
 /// unspaced, its x height `0.5 × font size`), where attachments are placed by
 /// [`TextAttachment::ascent`] on the line their character wraps to (its lines,
-/// carets and hits are those of one line).
+/// carets and hits are those of one line). A `textIndent` starts each
+/// paragraph's first line that far in and narrows it by as much.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ApproxTextEngine;
 
@@ -1495,8 +1866,15 @@ impl TextEngine for ApproxTextEngine {
         ApproxPrepared {
             chars: text.text.chars().count(),
             font,
+            strut_font: match text.paragraph_strut {
+                Some(strut) if strut.line_height.0 > 0.0 => strut.font_size,
+                // A directly constructed text has no root strut: keep the
+                // historic estimate based on its largest span font.
+                _ => font,
+            },
             line,
             max_lines: text.max_lines,
+            indent: Points::ZERO,
             attachments: text
                 .attachments
                 .iter()
@@ -1510,10 +1888,22 @@ impl TextEngine for ApproxTextEngine {
         }
     }
 
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let mut prepared = self.prepare_aligned(text, alignments);
+        // `TextOptions` keeps an indent that is not positive out.
+        prepared.indent = options.indent.unwrap_or(Points::ZERO);
+        prepared
+    }
+
     /// The first line's baseline from the top of the box (natural ascent plus
     /// half-leading).
     fn first_baseline(&self, prepared: &Self::Prepared, _: Points) -> Option<Points> {
-        let natural = prepared.font * 1.2;
+        let natural = prepared.strut_font * 1.2;
         Some(natural + (prepared.line - natural) * 0.5)
     }
 
@@ -1522,8 +1912,28 @@ impl TextEngine for ApproxTextEngine {
         let wrap = |chars: usize| {
             let width = Points(chars as f32 * prepared.font.0 * 0.55);
             match max_width {
-                Some(max) if width > max && max > Points::ZERO => (max, (width / max).ceil()),
-                _ => (width, 1.0),
+                // No indent: the historic product order decides the last
+                // bit, and with it how many lines a width gives.
+                Some(max) if max > Points::ZERO && prepared.indent == Points::ZERO => {
+                    match width > max {
+                        true => (max, (width / max).ceil()),
+                        false => (width, 1.0),
+                    }
+                }
+                Some(max) if max > Points::ZERO => {
+                    // A paragraph's first line starts `indent` in, so it
+                    // holds `indent` less and is `indent` wider as a box.
+                    let first = (max - prepared.indent).max(Points::ZERO);
+                    if width <= first {
+                        (width + prepared.indent, 1.0)
+                    } else {
+                        (
+                            first + prepared.indent,
+                            1.0 + ((width - first) / max).ceil(),
+                        )
+                    }
+                }
+                _ => (width + prepared.indent, 1.0),
             }
         };
         let (width, mut lines) = match prepared.breaks.is_empty() {
@@ -1550,7 +1960,7 @@ impl TextEngine for ApproxTextEngine {
         // height already counts the breaks.
         let line = prepared.line;
         let font = prepared.font;
-        let natural = font * 1.2;
+        let natural = prepared.strut_font * 1.2;
         let baseline = natural + (line - natural) * 0.5;
         let advance = font * 0.55;
         let chars_n = prepared.chars;
@@ -1603,11 +2013,18 @@ impl TextEngine for ApproxTextEngine {
         };
         let mut layout = ApproxLayout {
             attachments: Vec::new(),
+            attachment_widths: Vec::new(),
             lines,
             advance,
             chars: u32::try_from(chars_n).unwrap_or(u32::MAX),
             astral: astral.clone(),
         };
+        layout.attachment_widths = prepared
+            .attachments
+            .iter()
+            .map(|a| (layout.char_at(a.index), a.width))
+            .collect();
+        layout.attachment_widths.sort_unstable_by_key(|&(k, _)| k);
         // An attachment sits on the line its character wraps to, as
         // `measure` wraps the text in a box this wide.
         layout.attachments = prepared
@@ -1649,40 +2066,28 @@ impl TextEngine for ApproxTextEngine {
         let Some(l) = layout.downcast::<ApproxLayout>() else {
             return TextPosition::default();
         };
-        // One line: x only, the same edges the single-line layout reports.
-        if l.lines.len() <= 1 {
-            let k = if l.advance > Points::ZERO {
-                // Clamped to `0..=chars` first: the cast cannot truncate.
-                (p.x / l.advance).round().clamp(0.0, l.chars as f32) as u32
-            } else {
-                0
-            };
-            return TextPosition::new(l.unit_of(k), Affinity::Downstream);
-        }
         let line = l
             .lines
             .iter()
             .find(|line| p.y < line.y + line.height)
-            .unwrap_or(l.lines.last().expect("more than one line"));
-        let first = l.char_at(line.start);
-        let last = l.char_at(line.end);
-        let column = if l.advance > Points::ZERO {
-            ((p.x - line.x) / l.advance).round().max(0.0) as u32
-        } else {
-            0
-        };
-        let k = first.saturating_add(column).min(last).min(l.chars);
+            .unwrap_or(
+                l.lines
+                    .last()
+                    .expect("an approximate layout has at least one line"),
+            );
+        let x = (p.x - line.x).max(Points::ZERO) + l.x_of(line.start);
+        let k = l.hit_x(x).clamp(l.char_at(line.start), l.char_at(line.end));
         TextPosition::new(l.unit_of(k), Affinity::Downstream)
     }
 
     fn caret_rect(&self, layout: &TextLayout, position: TextPosition) -> Option<Bounds<Points>> {
         let l = layout.downcast::<ApproxLayout>()?;
         let line = l.line_at(position.offset)?;
-        let column = l
-            .char_at(position.offset)
-            .saturating_sub(l.char_at(line.start));
         Some(Bounds::new(
-            point(line.x + l.advance * column as f32, line.y),
+            point(
+                line.x + l.x_of(position.offset) - l.x_of(line.start),
+                line.y,
+            ),
             size(Points::ZERO, line.height),
         ))
     }
@@ -1700,10 +2105,8 @@ impl TextEngine for ApproxTextEngine {
             }
             let from = range.start.max(line.start);
             let to = range.end.min(line.end);
-            let x1 =
-                line.x + l.advance * l.char_at(from).saturating_sub(l.char_at(line.start)) as f32;
-            let x2 =
-                line.x + l.advance * l.char_at(to).saturating_sub(l.char_at(line.start)) as f32;
+            let x1 = line.x + l.x_of(from) - l.x_of(line.start);
+            let x2 = line.x + l.x_of(to) - l.x_of(line.start);
             out.push(Bounds::new(point(x1, line.y), size(x2 - x1, line.height)));
         }
     }
@@ -1757,6 +2160,8 @@ fn approx_place(
 struct ApproxLayout {
     attachments: Vec<Option<Point<Points>>>,
     lines: Vec<TextLine>,
+    /// `(char_index, width)` of each attachment, sorted by `char_index`.
+    attachment_widths: Vec<(u32, Points)>,
     /// The width of every character.
     advance: Points,
     chars: u32,
@@ -1797,6 +2202,72 @@ impl ApproxLayout {
             .find(|line| o < line.end)
             .or(self.lines.last())
     }
+
+    /// The x of the caret at UTF-16 offset `o`.
+    fn x_of(&self, o: u32) -> Points {
+        let k = self.char_at(o);
+        let mut x = self.advance * k as f32;
+        for &(at, width) in &self.attachment_widths {
+            if at >= k {
+                break;
+            }
+            x += width - self.advance;
+        }
+        x
+    }
+
+    /// The character boundary nearest horizontal position `x`.
+    fn hit_x(&self, x: Points) -> u32 {
+        if x <= Points::ZERO {
+            return 0;
+        }
+        if self.attachment_widths.is_empty() {
+            return if self.advance > Points::ZERO {
+                // Clamped to `0..=chars` first: the cast cannot truncate.
+                (x / self.advance).round().clamp(0.0, self.chars as f32) as u32
+            } else {
+                0
+            };
+        }
+        let mut seg_start = 0u32;
+        let mut cur_x = Points::ZERO;
+        for &(at, width) in &self.attachment_widths {
+            let at = at.min(self.chars);
+            if at > seg_start {
+                let n = at - seg_start;
+                let run_end = cur_x + self.advance * n as f32;
+                if x < run_end {
+                    let step = if self.advance > Points::ZERO {
+                        ((x - cur_x) / self.advance).round().clamp(0.0, n as f32) as u32
+                    } else {
+                        0
+                    };
+                    return seg_start + step;
+                }
+                cur_x = run_end;
+            }
+            let att_end = cur_x + width;
+            if x < att_end {
+                return if x < cur_x + width * 0.5 {
+                    at
+                } else {
+                    (at + 1).min(self.chars)
+                };
+            }
+            cur_x = att_end;
+            seg_start = (at + 1).min(self.chars);
+        }
+        if seg_start < self.chars {
+            let n = self.chars - seg_start;
+            let step = if self.advance > Points::ZERO {
+                ((x - cur_x) / self.advance).round().clamp(0.0, n as f32) as u32
+            } else {
+                0
+            };
+            return seg_start + step;
+        }
+        self.chars
+    }
 }
 
 /// Content-addressed text measurements shared by all nodes of a surface,
@@ -1820,6 +2291,13 @@ pub(crate) struct MeasureCache {
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
     /// text it did not find near the screen is not measured.
     pub(crate) resizing: Option<u32>,
+    /// The height of a line of each style (with the paragraph's strut) a
+    /// text far from the screen was estimated in, measured on one
+    /// character ([`MeasureCache::line`]): a few styles make most texts.
+    lines: Vec<(ResolvedTextStyle, Option<ResolvedTextStyle>, Points)>,
+    /// How many times the text engine measured a text, which no clearing
+    /// resets ([`crate::WorkCounts::text_measures`]).
+    pub(crate) measures: u64,
 }
 
 impl Default for MeasureCache {
@@ -1830,12 +2308,17 @@ impl Default for MeasureCache {
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
+            lines: Vec::new(),
+            measures: 0,
         }
     }
 }
 
 impl MeasureCache {
     const GENERATION: usize = 512;
+    /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
+    /// another style is estimated as before.
+    const LINES: usize = 32;
 
     /// The device pixels per point the measurements are rounded to.
     pub(crate) fn pixel_ratio(&self) -> f32 {
@@ -1886,6 +2369,33 @@ impl MeasureCache {
     pub(crate) fn clear(&mut self) {
         self.current.clear();
         self.previous.clear();
+        self.lines.clear();
+    }
+
+    /// The height of a line of text in `style` under `strut`, as measured
+    /// and kept by [`MeasureCache::learn_line`].
+    pub(crate) fn line(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> Option<Points> {
+        self.lines
+            .iter()
+            .find(|(s, t, _)| s == style && t == strut)
+            .map(|&(_, _, line)| line)
+    }
+
+    /// Keeps the height of a line of text in `style` under `strut`, up to
+    /// [`MeasureCache::LINES`] styles.
+    pub(crate) fn learn_line(
+        &mut self,
+        style: ResolvedTextStyle,
+        strut: Option<ResolvedTextStyle>,
+        line: Points,
+    ) {
+        if self.lines.len() < Self::LINES {
+            self.lines.push((style, strut, line));
+        }
     }
 
     #[inline]
@@ -2004,16 +2514,32 @@ fn woff_tables_size(data: &[u8]) -> Result<Option<u64>, String> {
 /// 1). A WOFF or WOFF2 font's is the one of the font it holds.
 pub fn font_family(data: &[u8]) -> Result<String, String> {
     let data = font_data(data)?;
-    let face = ttf_parser::Face::parse(&data, 0).map_err(|e| format!("not a font: {e}"))?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id && n.is_unicode())
-            .find_map(|n| n.to_string())
-    };
-    name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
+    let font = parse_font(&data).map_err(|e| format!("not a font: {e}"))?;
+    font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
         .ok_or_else(|| "the font has no family name".to_owned())
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
 }
 
 #[cfg(test)]
@@ -2036,6 +2562,79 @@ mod tests {
         assert_eq!(t.spans.len(), 2);
         assert_eq!((t.spans[0].start, t.spans[0].end), (0, 4));
         assert_eq!((t.spans[1].start, t.spans[1].end), (4, 5));
+    }
+
+    #[test]
+    fn a_direct_text_falls_back_to_its_first_span_until_the_root_strut_is_set() {
+        let small = ResolvedTextStyle {
+            font_size: px(12.6),
+            line_height: px(20.475),
+            ..Default::default()
+        };
+        let root = ResolvedTextStyle {
+            font_size: px(14.0),
+            line_height: px(22.75),
+            ..Default::default()
+        };
+        let mut text = AttributedText::default();
+        text.push("`code`", small);
+        text.push(" body", root);
+
+        let fallback = text.paragraph_strut_or_first();
+        assert_eq!(fallback.font_size, small.font_size);
+        assert_eq!(fallback.line_height, small.line_height);
+
+        text.paragraph_strut = Some(root);
+        let explicit = text.paragraph_strut_or_first();
+        assert_eq!(explicit.font_size, root.font_size);
+        assert_eq!(explicit.line_height, root.line_height);
+
+        // An explicit zero is meaningful too: the core can say the root has
+        // no fixed line height even when the first span has one.
+        text.paragraph_strut = Some(ResolvedTextStyle {
+            line_height: Points::ZERO,
+            ..root
+        });
+        assert_eq!(text.paragraph_strut_or_first().line_height, Points::ZERO);
+    }
+
+    #[test]
+    fn only_the_root_struts_layout_metrics_compare() {
+        let root = ResolvedTextStyle {
+            color: Color(0xff00_00ff),
+            font_size: px(14.0),
+            line_height: px(22.75),
+            letter_spacing: px(2.0),
+            decoration: TextDecoration {
+                underline: true,
+                line_through: false,
+            },
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("hello", root);
+        a.paragraph_strut = Some(root);
+        let mut b = a.clone();
+        b.paragraph_strut = Some(ResolvedTextStyle {
+            color: Color(0x0000_ffff),
+            letter_spacing: Points::ZERO,
+            decoration: TextDecoration::default(),
+            transform: TextTransform::Uppercase,
+            hidden: true,
+            ..root
+        });
+
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        assert!(a.rendering_eq(&b));
+        assert!(a.same_but_colors(&b));
+
+        let mut c = b.clone();
+        c.paragraph_strut.as_mut().unwrap().font_weight = 700;
+        assert!(!a.layout_eq(&c));
+        assert_ne!(a.layout_hash(), c.layout_hash());
+        assert!(!a.rendering_eq(&c));
+        assert!(!a.same_but_colors(&c));
     }
 
     #[test]
@@ -2510,13 +3109,14 @@ mod tests {
         let ttf: &[u8] =
             include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
         let face = |data: &[u8]| {
-            let face = ttf_parser::Face::parse(data, 0).expect("a font");
-            let family = face
-                .names()
-                .into_iter()
-                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
-                .and_then(|n| n.to_string());
-            (family, face.number_of_glyphs(), face.glyph_index('P'))
+            use skrifa::{MetadataProvider as _, raw::TableProvider as _};
+            let font = parse_font(data).expect("a font");
+            let family = font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME);
+            (
+                family,
+                font.maxp().expect("maxp").num_glyphs(),
+                font.charmap().map('P'),
+            )
         };
         let original = face(ttf);
         assert_eq!(original.0.as_deref(), Some("Pacifico"));
@@ -2642,5 +3242,326 @@ mod tests {
         assert_eq!(r.font_size, px(14.0));
         // Other ems follow the resolved size.
         assert!((r.letter_spacing.0 - 1.4).abs() < 1e-4);
+    }
+}
+
+/// The engine calls a [`TextGeometry`] needs, object-safe.
+pub(crate) trait GeometryEngine {
+    fn geometry_lines(&self, layout: &TextLayout) -> Vec<TextLine>;
+    fn geometry_hit_test(&self, layout: &TextLayout, point: Point<Points>) -> TextPosition;
+    fn geometry_caret_rect(
+        &self,
+        layout: &TextLayout,
+        position: TextPosition,
+    ) -> Option<Bounds<Points>>;
+    fn geometry_range_rects(
+        &self,
+        layout: &TextLayout,
+        range: Range<u32>,
+        out: &mut Vec<Bounds<Points>>,
+    );
+}
+
+impl<M: TextEngine> GeometryEngine for M {
+    fn geometry_lines(&self, layout: &TextLayout) -> Vec<TextLine> {
+        self.lines(layout)
+    }
+    fn geometry_hit_test(&self, layout: &TextLayout, point: Point<Points>) -> TextPosition {
+        self.hit_test(layout, point)
+    }
+    fn geometry_caret_rect(
+        &self,
+        layout: &TextLayout,
+        position: TextPosition,
+    ) -> Option<Bounds<Points>> {
+        self.caret_rect(layout, position)
+    }
+    fn geometry_range_rects(
+        &self,
+        layout: &TextLayout,
+        range: Range<u32>,
+        out: &mut Vec<Bounds<Points>>,
+    ) {
+        self.range_rects(layout, range, out);
+    }
+}
+
+/// A text block's final layout as the platform engine made it
+/// ([`crate::Text::on_text_layout`]), to ask where its characters are:
+/// the engine's own answers, not an estimate from the lines.
+///
+/// Offsets are UTF-16 units in the block's own text: the empty
+/// placeholders the core adds for a span's padding are not counted, so
+/// they match the text the app gave. Boxes are in the content box (y
+/// down, points). Rust-only: it holds the engine and lives on the engine
+/// thread.
+#[derive(Clone)]
+pub struct TextGeometry {
+    engine: std::rc::Rc<dyn GeometryEngine>,
+    layout: TextLayout,
+    text: Arc<AttributedText>,
+    /// The laid-out text's offsets of the padding placeholders, in order.
+    spacers: Arc<[u32]>,
+}
+
+impl TextGeometry {
+    pub(crate) fn new(
+        engine: std::rc::Rc<dyn GeometryEngine>,
+        layout: TextLayout,
+        text: Arc<AttributedText>,
+        spacers: &[u32],
+    ) -> Self {
+        let mut spacers = spacers.to_vec();
+        spacers.sort_unstable();
+        spacers.dedup();
+        Self {
+            engine,
+            layout,
+            text,
+            spacers: spacers.into(),
+        }
+    }
+
+    /// The offset in the app's text of laid-out offset `t`.
+    fn to_source(&self, t: u32) -> u32 {
+        t - self.spacers.partition_point(|&s| s < t) as u32
+    }
+
+    /// The laid-out offset of offset `s` in the app's text: past the
+    /// placeholders before it, and past those at it unless `upstream`
+    /// (the caret stays with the character before).
+    fn to_laid(&self, s: u32, upstream: bool) -> u32 {
+        let mut t = s;
+        for &at in self.spacers.iter() {
+            if at < t || (at == t && !upstream) {
+                t += 1;
+            } else {
+                break;
+            }
+        }
+        t
+    }
+
+    /// Its lines, in order, with their characters.
+    pub fn lines(&self) -> Vec<TextLine> {
+        let units: Vec<u16> = self.text.text.encode_utf16().collect();
+        let mut lines = self.engine.geometry_lines(&self.layout);
+        for line in &mut lines {
+            let (start, end) = (line.start as usize, (line.end as usize).min(units.len()));
+            if start < end {
+                let mut text = String::from_utf16_lossy(&units[start..end]);
+                if self
+                    .spacers
+                    .iter()
+                    .any(|&s| s >= line.start && s < line.end)
+                {
+                    // Placeholders are one unit each: drop those at spacer
+                    // offsets.
+                    let mut k = line.start;
+                    text = text
+                        .chars()
+                        .filter(|c| {
+                            let at = k;
+                            k += c.len_utf16() as u32;
+                            !(*c == ATTACHMENT_CHAR && self.spacers.binary_search(&at).is_ok())
+                        })
+                        .collect();
+                }
+                line.text = text;
+            }
+            line.start = self.to_source(line.start);
+            line.end = self.to_source(line.end);
+        }
+        lines
+    }
+
+    /// The caret position nearest `point` (content box).
+    pub fn hit_test(&self, point: Point<Points>) -> TextPosition {
+        let p = self.engine.geometry_hit_test(&self.layout, point);
+        TextPosition::new(self.to_source(p.offset), p.affinity)
+    }
+
+    /// The caret at `position`: a box of no width as high as its line.
+    pub fn caret_rect(&self, position: TextPosition) -> Option<Bounds<Points>> {
+        let upstream = position.affinity == Affinity::Upstream;
+        let t = self.to_laid(position.offset, upstream);
+        self.engine
+            .geometry_caret_rect(&self.layout, TextPosition::new(t, position.affinity))
+    }
+
+    /// The boxes that cover the characters of `range`, line high.
+    pub fn range_rects(&self, range: Range<u32>) -> Vec<Bounds<Points>> {
+        let mut out = Vec::new();
+        if range.start < range.end {
+            let r = self.to_laid(range.start, false)..self.to_laid(range.end, true);
+            self.engine.geometry_range_rects(&self.layout, r, &mut out);
+        }
+        out
+    }
+}
+
+thread_local! {
+    static GEOMETRY: std::cell::RefCell<Option<TextGeometry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The geometry of the text block whose `TextLayout` event is being
+/// dispatched, for [`crate::Text::on_text_layout`]: the event's payload
+/// crosses threads, the engine does not.
+pub(crate) struct GeometryScope(Option<TextGeometry>);
+
+impl GeometryScope {
+    pub(crate) fn enter(geometry: TextGeometry) -> Self {
+        Self(GEOMETRY.with(|g| g.replace(Some(geometry))))
+    }
+
+    /// The geometry of the event being dispatched, if any.
+    pub(crate) fn current() -> Option<TextGeometry> {
+        GEOMETRY.with(|g| g.borrow().clone())
+    }
+}
+
+impl Drop for GeometryScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        GEOMETRY.with(|g| *g.borrow_mut() = previous);
+    }
+}
+
+impl fmt::Debug for TextGeometry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextGeometry")
+            .field("spacers", &self.spacers)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    /// "a[pad]bc[pad]d": a padded span's placeholders, as the core adds them.
+    fn padded() -> Arc<AttributedText> {
+        let mut text = AttributedText {
+            text: format!("a{ATTACHMENT_CHAR}bc{ATTACHMENT_CHAR}d"),
+            ..AttributedText::default()
+        };
+        for index in [1, 4] {
+            text.attachments.push(TextAttachment {
+                index,
+                width: Points(4.0),
+                height: Points::ZERO,
+            });
+        }
+        Arc::new(text)
+    }
+
+    fn geometry() -> TextGeometry {
+        let engine = ApproxTextEngine;
+        let text = padded();
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, size(Points(1000.0), Points(100.0)));
+        TextGeometry::new(std::rc::Rc::new(ApproxTextEngine), layout, text, &[1, 4])
+    }
+
+    #[test]
+    fn padding_placeholders_are_not_offsets() {
+        let g = geometry();
+        let lines = g.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "abcd");
+        assert_eq!((lines[0].start, lines[0].end), (0, 4));
+        let at = |o| {
+            g.caret_rect(TextPosition::new(o, Affinity::Downstream))
+                .unwrap()
+                .origin
+                .x
+        };
+        let laid = |o: u32| {
+            ApproxTextEngine
+                .caret_rect(&g.layout, TextPosition::new(o, Affinity::Downstream))
+                .unwrap()
+                .origin
+                .x
+        };
+        // "b" is after the first placeholder, "d" after both.
+        assert_eq!(at(1), laid(2));
+        assert_eq!(at(3), laid(5));
+        // And back: a point at "d" is offset 3 of the text.
+        let p = point(laid(5), Points(1.0));
+        assert_eq!(g.hit_test(p).offset, 3);
+        // A range over "bc" covers the laid-out "bc", not the spacers.
+        let r = g.range_rects(1..3);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].origin.x, laid(2));
+    }
+
+    #[test]
+    fn zero_height_user_attachments_stay_in_source_offsets() {
+        let engine = ApproxTextEngine;
+        let mut text = AttributedText {
+            text: format!("a{ATTACHMENT_CHAR}b"),
+            ..AttributedText::default()
+        };
+        text.attachments.push(TextAttachment {
+            index: 1,
+            width: Points(40.0),
+            height: Points::ZERO,
+        });
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let layout = engine.layout(&prepared, size(Points(1000.0), Points(100.0)));
+        // Not a synthetic span-padding spacer, so its offset remains part of the source text.
+        let g = TextGeometry::new(std::rc::Rc::new(ApproxTextEngine), layout, text, &[]);
+        let lines = g.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].start, lines[0].end), (0, 3));
+        assert_eq!(lines[0].text, format!("a{ATTACHMENT_CHAR}b"));
+        let r = g.range_rects(1..2);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].size.width, Points(40.0));
+    }
+
+    #[test]
+    fn approx_engine_hit_test_and_range_rects_respect_attachment_widths() {
+        let engine = ApproxTextEngine;
+        let style = ResolvedTextStyle {
+            font_size: px(10.0 / 0.55),
+            ..ResolvedTextStyle::default()
+        };
+        let mut t = AttributedText::default();
+        t.push("ab", style);
+        t.push_attachment(size(px(80.0), px(16.0)), style);
+        t.push("cd", style);
+        let prepared = engine.prepare(&t);
+        let layout = engine.layout(&prepared, size(px(300.0), px(20.0)));
+
+        let x = |o| {
+            engine
+                .caret_rect(&layout, TextPosition::new(o, Affinity::Downstream))
+                .map(|b| b.origin.x.0.round())
+        };
+        assert_eq!(x(0), Some(0.0));
+        assert_eq!(x(2), Some(20.0));
+        assert_eq!(x(3), Some(100.0));
+        assert_eq!(x(5), Some(120.0));
+
+        let mut rects = Vec::new();
+        engine.range_rects(&layout, 2..3, &mut rects);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].origin.x.0.round(), 20.0);
+        assert_eq!(rects[0].size.width.0.round(), 80.0);
+
+        assert_eq!(engine.hit_test(&layout, point(px(19.0), px(5.0))).offset, 2);
+        assert_eq!(engine.hit_test(&layout, point(px(50.0), px(5.0))).offset, 2);
+        assert_eq!(engine.hit_test(&layout, point(px(70.0), px(5.0))).offset, 3);
+        assert_eq!(
+            engine.hit_test(&layout, point(px(101.0), px(5.0))).offset,
+            3
+        );
+        assert_eq!(
+            engine.hit_test(&layout, point(px(118.0), px(5.0))).offset,
+            5
+        );
     }
 }

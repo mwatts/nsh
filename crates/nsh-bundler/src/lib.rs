@@ -6,6 +6,7 @@
 //! ES module holding only the app's code. The runtime is native, so apps
 //! need no `node_modules` for it.
 
+pub mod app_dir;
 #[cfg(feature = "bundle")]
 mod bundle;
 #[cfg(feature = "bundle")]
@@ -19,6 +20,7 @@ mod link;
 mod minify;
 #[cfg(feature = "bundle")]
 mod natives;
+pub mod nshm;
 #[cfg(feature = "bundle")]
 mod plugin;
 mod props;
@@ -36,7 +38,10 @@ pub use minify::minify_module;
 #[cfg(feature = "bundle")]
 pub use natives::{Imported, NativeUse};
 #[cfg(feature = "bundle")]
-pub use types::{TSCONFIG, TSCONFIG_BASE, tokens_declaration, type_definitions};
+pub use types::{
+    TSCONFIG, TSCONFIG_BASE, tokens_declaration, translation_warnings, translations_declaration,
+    type_definitions,
+};
 
 /// Compiles one module (TSX, JSX, TS or JS, as `name`'s extension says) to
 /// the ES module the runtime runs: TypeScript removed, JSX compiled, imports

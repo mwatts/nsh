@@ -3,7 +3,8 @@
 //! and search find items, Escape, back and presses outside close it and
 //! give the trigger the keyboard back, the highlighted row is revealed once
 //! per move, screen readers hear the combobox, the listbox and its options,
-//! and the value and the open state are the app's when it sets them.
+//! and the value, the open state and the search's query are the app's when
+//! it sets them.
 
 use std::{
     collections::HashMap,
@@ -11,10 +12,9 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{SelectEntry, SelectEvent, SelectItem, select};
+use nsh_base::{OpenChangeReason, SelectEntry, SelectEvent, SelectItem, select};
 use nsh_core::{
     AccessibilityRole, AccessibilityState, Bounds, Command, MountItem, NodeId, Size, ViewProps,
-    element::Root,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -33,6 +33,9 @@ struct HarnessProps {
     controlled_open: bool,
     /// The app follows `onChange` and `onOpenChange` (when it controls).
     follow: bool,
+    /// With `controlled_open`, the app keeps the list open when a press
+    /// outside asks to close it.
+    refuse_press_outside: bool,
     searchable: bool,
     disabled: bool,
     /// Open at first (`defaultOpen`).
@@ -45,6 +48,13 @@ struct HarnessProps {
     invalid: bool,
     /// The app's `cover`, unless left to the platform.
     cover: Option<bool>,
+    /// The app binds Space (`space` in the log), taking it over a control
+    /// a pointer focused when true (`OverFocused::Pointer`).
+    space: Option<bool>,
+    /// The app sets `query`, following `onQueryChange`.
+    controlled_query: bool,
+    /// What each opening's query starts with (`defaultQuery`).
+    default_query: Option<String>,
 }
 
 fn fruits() -> Vec<SelectItem> {
@@ -73,20 +83,26 @@ fn props(items: Vec<SelectItem>) -> HarnessProps {
         controlled: false,
         controlled_open: false,
         follow: true,
+        refuse_press_outside: false,
         searchable: false,
         disabled: false,
         default_open: false,
         cleanable: false,
         invalid: false,
         cover: None,
+        space: None,
+        controlled_query: false,
+        default_query: None,
     }
 }
 
 /// A select of `props`' items under a 160 × 30 trigger, rows drawn as
 /// their titles (`renderItem`) and at half opacity while highlighted
-/// (`focus:`); what the app heard as `Log: …`, its value as `Value: …`; F5
-/// replaces the items with Celery and Kiwi; F6 toggles the `invalid` the
-/// app's trigger says.
+/// (`focus:`); what the app heard as `Log: …`, its value as `Value: …`, the
+/// query `onQueryChange` reported as `Query: …`; F5 replaces the items with
+/// Celery and Kiwi; F6 toggles the `invalid` the app's trigger says; F7
+/// toggles `searchable`; F8 sets the app's query to `ri`; F9 closes the
+/// list as the app (its `open`, when it controls it).
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let value = signal(props.value.clone().map(SharedString::from));
@@ -95,20 +111,51 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let push = move |s: String| log.update(|l| l.push(s));
     let items = signal(props.items.clone());
     let invalid = signal(props.invalid);
+    let searchable = signal(props.searchable);
+    on_key("f7", move |_| searchable.update(|s| *s = !*s));
+    let query = signal(SharedString::default());
+    on_key("f8", move |_| query.set("ri".into()));
+    on_key("f9", move |_| open.set(false));
     // Only the trigger that starts invalid is busy too, so that the other
     // tests' trigger carries no state of the app's.
     let busy = props.invalid;
     on_key("f6", move |_| invalid.update(|i| *i = !*i));
+    if let Some(over) = props.space {
+        let over_focused = if over {
+            nsh_core::keymap::OverFocused::Pointer
+        } else {
+            nsh_core::keymap::OverFocused::Never
+        };
+        let options = KeyOptions {
+            when: nsh_core::keymap::When::NotEditing,
+            over_focused,
+            ..Default::default()
+        };
+        on_key_with("space", options, move |_| push("space".into()));
+    }
     on_key("f5", move |_| {
         items.set(vec![
             SelectItem::new("kiwi", "Kiwi"),
             SelectItem::new("celery", "Celery"),
         ])
     });
+    on_key("f3", move |_| {
+        items.set(vec![
+            SelectItem::new("apple", "Apple"),
+            SelectItem::new("kiwi", "Kiwi").disabled(true),
+        ])
+    });
+    on_key("f4", move |_| {
+        items.set(vec![
+            SelectItem::new("kiwi", "Kiwi"),
+            SelectItem::new("apple", "Apple").disabled(true),
+        ])
+    });
     let follow = props.follow;
+    let refuse_press_outside = props.refuse_press_outside;
     let mut el = select()
         .items(items)
-        .searchable(props.searchable)
+        .searchable(searchable)
         .disabled(props.disabled)
         .default_open(props.default_open)
         .search_placeholder("Search")
@@ -142,10 +189,15 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_open_change(move |e: &SelectEvent| {
             if let SelectEvent::OpenChange(next, reason) = e {
                 push(format!("openChange:{next}:{reason:?}"));
-                if follow {
+                let keep = refuse_press_outside && *reason == OpenChangeReason::PressOutside;
+                if follow && !keep {
                     open.set(*next);
                 }
             }
+        })
+        .on_query_change(move |q: &SharedString| {
+            push(format!("query:{q}"));
+            query.set(q.clone());
         })
         .on_open(move || push("open".into()))
         .on_close(move || push("close".into()))
@@ -162,6 +214,12 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     if let Some(cover) = props.cover {
         el = el.cover(cover);
     }
+    if props.controlled_query {
+        el = el.query(move || Some(query.get()));
+    }
+    if let Some(q) = props.default_query.clone() {
+        el = el.default_query(SharedString::from(q));
+    }
     view()
         .pt(px(100.0))
         .pl(px(40.0))
@@ -176,6 +234,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || {
             format!("Value: {}", value.get().as_deref().unwrap_or("none"))
         }))
+        .child(text(move || format!("Query: {}", query.get())))
         .child(text(move || format!("Log: {}", log.get().join(" "))))
 }
 
@@ -337,7 +396,9 @@ fn reading_active_descendants(props: HarnessProps) -> App {
 fn start_env(props: HarnessProps, set: impl FnOnce(&mut nsh_core::platform::Environment)) -> App {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::new::<Harness>(move || props.clone()))
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            props.clone()
+        }))
     };
     set(&mut config.environment);
     let mut app = Headless::start(config).expect("the engine starts");
@@ -675,7 +736,78 @@ fn escape_cancels_and_gives_the_trigger_the_keyboard_back() {
 
 #[test]
 fn choosing_gives_the_trigger_the_keyboard_back() {
+    // The trigger had the keyboard (Tab) when the list opened.
+    let mut app = focused(props(fruits()));
+    let trigger = app.id("role:combobox");
+    app.open_list();
+    app.press("role:option[Carrot]").unwrap();
+    app.gone("role:listbox");
+    assert!(app.sent(trigger, &Command::Focus));
+}
+
+#[test]
+fn choosing_in_a_list_a_press_opened_leaves_the_trigger_without_the_keyboard() {
+    // A press opened it with nothing focused: the trigger never had the
+    // keyboard, so Space and Return stay the app's shortcuts.
     let mut app = desktop(props(fruits()));
+    let trigger = app.id("role:combobox");
+    app.open_list();
+    app.press("role:option[Carrot]").unwrap();
+    app.gone("role:listbox");
+    assert!(!app.sent(trigger, &Command::Focus));
+}
+
+#[test]
+fn on_windows_an_app_binding_over_a_pointers_focus_takes_space_from_the_trigger() {
+    for over in [false, true] {
+        let mut p = props(fruits());
+        p.space = Some(over);
+        let mut app = start_on(p, Os::Windows, Idiom::Desktop, false);
+        // Chosen with the pointer, the trigger has the focus back.
+        app.open_list();
+        app.press("role:option[Carrot]").unwrap();
+        app.gone("role:listbox");
+        app.key("space");
+        if over {
+            // The pointer's focus: the app's Space takes the key.
+            app.log_ends("space");
+            assert!(!app.shows("role:listbox"), "the list stays closed");
+        } else {
+            // Without the option the trigger's Space opens it again.
+            app.wait_for("role:listbox").unwrap();
+            assert!(!app.log().ends_with("space"), "{}", app.log());
+        }
+        // Opened with the pointer, closed with Escape: still the pointer's.
+        if over {
+            app.open_list();
+            app.key("escape");
+            app.gone("role:listbox");
+            app.key("space");
+            app.log_ends("openChange:false:Cancel close space");
+            assert!(!app.shows("role:listbox"), "the list stays closed");
+        }
+    }
+}
+
+#[test]
+fn an_app_binding_over_a_pointers_focus_leaves_space_to_a_trigger_the_keyboard_focused() {
+    for os in [Os::Windows, Os::MacOs] {
+        let mut p = props(fruits());
+        p.space = Some(true);
+        let mut app = start_on(p, os, Idiom::Desktop, false);
+        // Tab gives the trigger the focus: Space opens the list.
+        app.key("tab");
+        app.key("space");
+        app.wait_for("role:listbox")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        assert!(!app.log().contains("space"), "{os:?}: {}", app.log());
+    }
+}
+
+#[test]
+fn on_windows_choosing_in_a_list_a_press_opened_gives_the_trigger_the_keyboard() {
+    // A press focuses a button there, as native buttons do.
+    let mut app = start_on(props(fruits()), Os::Windows, Idiom::Desktop, false);
     let trigger = app.id("role:combobox");
     app.open_list();
     app.press("role:option[Carrot]").unwrap();
@@ -745,6 +877,33 @@ fn a_press_outside_closes_it_and_leaves_the_focus() {
 }
 
 #[test]
+fn closed_by_the_app_after_it_kept_it_open_the_keyboard_goes_back_to_the_trigger() {
+    let mut app = focused(HarnessProps {
+        controlled_open: true,
+        refuse_press_outside: true,
+        ..props(fruits())
+    });
+    let trigger = app.id("role:combobox");
+    app.key("down");
+    app.see_row(">Apple");
+    // A press outside asks to close it; the app keeps it open (a press on
+    // macOS leaves the keyboard on the row).
+    app.press("id:elsewhere").unwrap();
+    app.log_ends("cancel openChange:false:PressOutside");
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().count("role:listbox").unwrap(), 1, "kept open");
+    // The app closes it itself: the keyboard goes back to the trigger,
+    // where Return opens it again.
+    app.key("f9");
+    app.gone("role:listbox");
+    app.log_ends("close");
+    assert!(app.sent(trigger, &Command::Focus));
+    app.key("enter");
+    app.wait_for("role:listbox").unwrap();
+    app.log_ends("openChange:true:TriggerPress open");
+}
+
+#[test]
 fn on_touch_screens_a_sheet_closes_on_its_backdrop_and_back() {
     let mut app = start_on(props(fruits()), Os::Ios, Idiom::Phone, false);
     let before = app.seen.lock().unwrap().roots.len();
@@ -797,6 +956,38 @@ fn the_pointer_highlights_only_when_it_moves_and_a_press_chooses() {
 // 6. Search.
 
 #[test]
+fn turning_searchable_off_while_open_drops_the_query() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.type_text("Search", "ric").unwrap();
+    app.see_row(">Rice");
+    assert!(!app.shows("Apple"));
+    // The field goes away with the list still open: every item again.
+    app.key("f7");
+    app.gone("id:food-search");
+    app.wait_for("role:listbox").unwrap();
+    app.see("Apple");
+    app.see("Rice");
+    // Searchable again: the field starts empty, and still filters.
+    app.key("f7");
+    app.wait_for("id:food-search").unwrap();
+    app.see("Apple");
+    app.type_text("Search", "cel").unwrap();
+    app.see_row(">Celery");
+    assert!(!app.shows("Apple"));
+    // Off while closed, then reopened: every item.
+    app.key("escape");
+    app.gone("role:listbox");
+    app.key("f7");
+    app.open_list();
+    app.see("Apple");
+    app.see("Celery");
+}
+
+#[test]
 fn search_filters_the_items_and_their_sections() {
     let mut app = desktop(HarnessProps {
         searchable: true,
@@ -830,6 +1021,103 @@ fn search_filters_the_items_and_their_sections() {
     app.key("enter");
     app.gone("role:listbox");
     app.see("Value: rice");
+}
+
+#[test]
+fn typing_in_the_search_field_is_reported_and_a_new_opening_is_not() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.type_text("Search", "ce").unwrap();
+    app.log_ends("query:c query:ce");
+    app.see("Query: ce");
+    app.see_row(">Celery");
+    assert!(!app.shows("Apple"));
+    // The field's own query starts empty again at the next opening, which
+    // is no typing to report (as `Combobox`'s).
+    app.key("escape");
+    app.gone("role:listbox");
+    app.open_list();
+    app.see("Apple");
+    app.log_ends("query:ce cancel openChange:false:Cancel close openChange:true:TriggerPress open");
+}
+
+#[test]
+fn the_query_is_the_apps_when_it_sets_one() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        controlled_query: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.type_text("Search", "ce").unwrap();
+    app.see("Query: ce");
+    app.log_ends("query:c query:ce");
+    // The app's query filters the rows, its first match highlighted.
+    app.see_row(">Celery");
+    assert!(!app.shows("Apple"));
+    // A query the app sets on its own does the same, in the field too.
+    app.key("f8");
+    app.see_row(">Rice");
+    assert!(!app.shows("Celery"));
+    app.wait_for("text:ri").unwrap();
+    // It stays the app's across openings: the app clears it when it wants.
+    app.key("escape");
+    app.gone("role:listbox");
+    app.open_list();
+    app.see("Rice");
+    assert!(!app.shows("Apple"));
+}
+
+#[test]
+fn each_opening_starts_from_the_default_query() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        default_query: Some("ce".into()),
+        ..props(fruits())
+    });
+    app.open_list();
+    // The opening's own query, not a new one: opened by a press with
+    // nothing chosen, no row is highlighted (as without a query).
+    app.see_row("Celery");
+    app.see_row("Rice");
+    assert_eq!(app.highlighted(), None);
+    assert!(!app.shows("Apple"));
+    app.type_text("text:ce", "x").unwrap();
+    app.see("No match");
+    app.key("escape");
+    app.gone("role:listbox");
+    app.open_list();
+    app.see("Celery");
+    assert!(!app.shows("Apple"));
+    // Opened by Down, the first item the query shows.
+    let mut app = focused(HarnessProps {
+        searchable: true,
+        default_query: Some("ce".into()),
+        ..props(fruits())
+    });
+    app.key("down");
+    app.see_row(">Celery");
+    assert!(!app.shows("Apple"));
+}
+
+#[test]
+fn without_a_search_field_the_apps_query_filters_nothing() {
+    let mut app = desktop(HarnessProps {
+        controlled_query: true,
+        ..props(fruits())
+    });
+    app.key("f8");
+    app.open_list();
+    app.see("Apple");
+    app.see("Rice");
+    // With the field, it filters.
+    app.key("f7");
+    app.wait_for("id:food-search").unwrap();
+    app.see("Rice");
+    app.gone("role:option[Apple]");
 }
 
 #[test]
@@ -918,6 +1206,87 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+/// Titles a US key does not type: accented and Cyrillic.
+fn worldly() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("apple", "Apple"),
+        SelectItem::new("eclair", "Éclair"),
+        SelectItem::new("borscht", "Борщ"),
+        SelectItem::new("ice", "Ice"),
+    ]
+}
+
+fn places() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("nl", "Netherlands"),
+        SelectItem::new("ny", "New York"),
+        SelectItem::new("nz", "New Zealand"),
+        SelectItem::new("no", "Norway"),
+    ]
+}
+
+#[test]
+fn typeahead_takes_the_characters_a_key_types() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Shift's capital is typed text, as the lower case letter is.
+    app.key("shift+i");
+    app.see_row(">Ice");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    // A French layout's key types `é`, a Russian one's `б`: no keystroke
+    // names them.
+    app.press_char("é").unwrap();
+    app.see_row(">Éclair");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.press_char("Б").unwrap();
+    app.see_row(">Борщ");
+}
+
+#[test]
+fn a_shortcut_with_command_or_control_is_not_typed() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    app.key("ctrl+i");
+    app.key("cmd+i");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Apple"));
+}
+
+#[test]
+fn typeahead_takes_a_capital_and_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    app.key("down");
+    app.see_row(">Netherlands");
+    // A capital is its letter; the space goes on what is being typed
+    // instead of choosing.
+    for key in ["shift+n", "e", "w", "space", "shift+z"] {
+        app.key(key);
+    }
+    app.see_row(">New Zealand");
+    assert!(app.shows("New York"), "the list stays open");
+    assert!(!app.log().contains("change:"), "the log: {}", app.log());
+    // After a pause Space chooses again.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see("Value: nz");
+}
+
+#[test]
+fn typeahead_on_the_closed_trigger_takes_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    for key in ["n", "e", "w", "space", "z"] {
+        app.key(key);
+    }
+    app.see("Value: nz");
+    assert!(!app.shows("Norway"), "the space opened nothing");
+    // After a pause Space opens the list.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see_row(">New Zealand ✓");
+}
+
 // 8. Revealing the highlighted row.
 
 #[test]
@@ -977,7 +1346,21 @@ fn on_the_desktops_the_popup_is_at_the_trigger_as_wide_and_within_the_window() {
     let trigger = app.role_id(AccessibilityRole::Combobox);
     let seen = app.seen.lock().unwrap();
     let popup = seen.parents[&list];
-    assert!(seen.roots.contains(&popup), "an overlay of the root view");
+    // An overlay is placed at its window's root view, not inside the trigger
+    // it belongs to (the app root is the window here).
+    let mut node = popup;
+    let mut at_root = seen.roots.contains(&popup);
+    while !at_root {
+        let Some(&parent) = seen.parents.get(&node) else {
+            break;
+        };
+        if seen.roots.contains(&parent) {
+            at_root = true;
+            break;
+        }
+        node = parent;
+    }
+    assert!(at_root, "an overlay of its window's root view");
     let frame = seen.frames[&popup];
     // Below the trigger (its 160 × 30 view at 40, 100), at its start.
     assert_eq!(frame.origin.x, px(40.0));
@@ -1201,6 +1584,41 @@ fn the_trigger_names_the_highlighted_row_as_its_active_descendant() {
     );
 }
 
+#[test]
+fn active_descendant_follows_replacement_row_at_same_index() {
+    // Mount Kiwi first (index 0, disabled) and Apple second (index 1, highlighted).
+    let mut app = reading_active_descendants(props(vec![
+        SelectItem::new("kiwi", "Kiwi").disabled(true),
+        SelectItem::new("apple", "Apple"),
+    ]));
+    app.key("tab");
+    app.key("down");
+    app.see_row(">Apple");
+    let apple = app.screen().id("role:option[Apple]").unwrap();
+    app.wait_until("the trigger naming Apple", Duration::from_secs(5), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(apple))
+    })
+    .unwrap();
+    // F3 moves Apple to index 0 (highlighted) and Kiwi to index 1 (disabled).
+    app.key("f3");
+    app.see_row(">Apple");
+    app.wait_until(
+        "the trigger still naming Apple",
+        Duration::from_secs(2),
+        |s| s.active_descendant("role:combobox") == Ok(Some(apple)),
+    )
+    .unwrap();
+    // F4 swaps them back: Kiwi (mounted first!) claims index 0, then Apple
+    // (mounted second!) loses index 0 and must not wipe Kiwi's active_row.
+    app.key("f4");
+    app.see_row(">Kiwi");
+    let kiwi = app.screen().id("role:option[Kiwi]").unwrap();
+    app.wait_until("the trigger naming Kiwi", Duration::from_secs(1), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(kiwi))
+    })
+    .unwrap();
+}
+
 /// The search field, which takes the keyboard focus while it shows, names
 /// the highlighted row too.
 #[test]
@@ -1422,7 +1840,10 @@ fn cost_of(items: usize, steps: &dyn Fn(&mut Headless)) -> Cost {
     let run = new_run();
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(Root::new::<Long>(move || LongProps { items, run }))
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Long>(move || LongProps {
+            items,
+            run,
+        }))
     };
     config.environment.os = Os::MacOs;
     let mut app = Headless::start(config).unwrap();
@@ -1500,4 +1921,116 @@ fn the_pointer_moving_the_highlight_draws_nothing() {
     );
     assert_eq!((few.made, few.deleted, few.renders), (0, 0, 0));
     assert!(few.items <= MOVE_ITEMS, "{} mount items", few.items);
+}
+
+/// A select the app describes by its help line until it presses "Drop
+/// help", and one whose own trigger names its help line itself.
+#[component]
+fn DescribedSelects() -> impl IntoElement {
+    let food_help = element_ref();
+    let drink_help = element_ref();
+    let named = signal(true);
+    let trigger = |words: &'static str| view().w(px(160.0)).h(px(30.0)).child(text(words));
+    view()
+        .child(
+            select()
+                .test_id("food")
+                .items(vec![SelectItem::new("apple", "Apple")])
+                .accessibility_label("Food")
+                .accessibility_described_by(Prop::bind(move || match named.get() {
+                    true => food_help.into(),
+                    false => None,
+                }))
+                .trigger(trigger("Pick food")),
+        )
+        .child(text("Served at noon.").element_ref(&food_help))
+        .child(
+            select()
+                .items(vec![SelectItem::new("tea", "Tea")])
+                .accessibility_label("Drink")
+                .trigger(trigger("Pick a drink").accessibility_described_by(Some(drink_help))),
+        )
+        .child(text("Served hot.").element_ref(&drink_help))
+        .child(
+            view()
+                .on_press(move |_: &()| named.set(false))
+                .child(text("Drop help")),
+        )
+}
+
+#[test]
+fn its_help_line_is_read_on_the_trigger_and_an_app_triggers_own_stays() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedSelects>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Food]"),
+        Ok(Some(screen.id("text:Served at noon.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Food]"),
+        Ok(Some("Served at noon.".to_owned()))
+    );
+    // The trigger takes the focus: the select around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:food"), Ok(None));
+    // A select that names none leaves the app's trigger its own.
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Drink]"),
+        Ok(Some(screen.id("text:Served hot.").unwrap()))
+    );
+    app.press("text:Drop help").unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Food]"),
+        Ok(None)
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Food]"),
+        Ok(None)
+    );
+}
+
+#[test]
+fn the_highlight_the_pointer_gave_leaves_with_it() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Onto a disabled row: the pointer's highlight goes.
+    app.hover("role:option[Banana]").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    // Back onto a row, then off it to another: it follows, never two.
+    app.hover("role:option[Celery]").unwrap();
+    app.see_row(">Celery");
+    app.hover("role:option[Rice]").unwrap();
+    app.see_row(">Rice");
+    // Off the rows: none is highlighted, and Return chooses nothing.
+    app.hover("role:listbox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    app.key("enter");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.log().contains("change:rice"), "the log: {}", app.log());
+}
+
+#[test]
+fn a_keys_highlight_stays_when_the_pointer_leaves_the_row_it_had_highlighted() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Down moves the highlight past disabled Banana: it is the key's now.
+    app.key("down");
+    app.see_row(">Blueberry");
+    // The pointer leaves Apple's row and the list: Blueberry stays.
+    app.hover("id:elsewhere").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Blueberry"));
+    app.key("enter");
+    app.see("Value: blueberry");
 }

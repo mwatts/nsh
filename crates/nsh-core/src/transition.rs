@@ -31,9 +31,9 @@
 use std::sync::Arc;
 
 use crate::{
-    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, KeyframeAnimation, Keyframes,
-    LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform, Transition, TransitionProps,
-    ViewStyle,
+    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
+    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
+    Transition, TransitionProps, ViewStyle,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
 
@@ -379,26 +379,46 @@ pub fn restyle(
     style: &mut Box<ViewStyle>,
     reduce_motion: bool,
 ) -> Option<Restyle> {
+    restyle_supported(
+        old,
+        style,
+        reduce_motion,
+        TransitionProps(TransitionProps::ALL),
+    )
+}
+
+/// Like [`restyle`], but restricts animated properties to `supported` without
+/// altering `style.transition` so final-frame writes keep the declared policy.
+#[doc(hidden)]
+pub fn restyle_supported(
+    old: &ViewStyle,
+    style: &mut Box<ViewStyle>,
+    reduce_motion: bool,
+    supported: TransitionProps,
+) -> Option<Restyle> {
     // Keyframes restart only when the animation itself changes, as in CSS.
     let keyframes_changed = style.animation != old.animation;
-    let transition = style.transition.filter(|t| {
-        !reduce_motion
+    let transition = style.transition.and_then(|t| {
+        let props = TransitionProps(t.properties.0 & supported.0);
+        (!reduce_motion
             && t.run_ms() + t.delay > 0.0
-            && differs(old, style, t.properties)
+            && props.0 != 0
+            && differs(old, style, props)
             // A view's first style does not transition from the defaults.
-            && *old != ViewStyle::default()
+            && *old != ViewStyle::default())
+        .then_some((t, props))
     });
     if transition.is_none() && !keyframes_changed {
         return None;
     }
     let keyframes = keyframes_changed.then(|| style.animation.filter(|_| !reduce_motion));
-    let track = transition.map(|t| {
+    let track = transition.map(|(t, props)| {
         let to = style.clone();
-        lerp_style(style, old, &to, t.properties, 0.0);
+        lerp_style(style, old, &to, props, 0.0);
         StyleTrack {
             from: Box::new(old.clone()),
             to,
-            props: t.properties,
+            props,
             timing: Timing::transition(&t),
         }
     });
@@ -845,7 +865,7 @@ fn lerp_points(a: Points, b: Points, t: f32) -> Points {
 
 /// Interpolates colors in premultiplied RGBA, as CSS does, so that
 /// transparent ends do not pass through black.
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+pub(crate) fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     if a == b {
         return a;
     }
@@ -933,7 +953,36 @@ fn box_shadows(s: &ViewStyle) -> &[BoxShadow] {
     s.effects.as_deref().map_or(&[], |e| &e.box_shadows)
 }
 
-/// True if `a` and `b` differ in what `props` animates.
+/// Only a lone `blur()` (or `none`) has a scalar radius here; other filter
+/// lists apply at once.
+fn blur_radius(style: &ViewStyle) -> Option<Points> {
+    match style
+        .effects
+        .as_deref()
+        .map_or(&[][..], |e| e.filters.as_slice())
+    {
+        [] => Some(Points::ZERO),
+        [Filter::Blur(radius)] => Some(*radius),
+        _ => None,
+    }
+}
+
+fn mask_images(s: &ViewStyle) -> &[Gradient] {
+    s.effects.as_deref().map_or(&[], |e| &e.mask_images)
+}
+
+/// The mask layers `t` of the way from `a` to `b`, layer by layer; `None`
+/// when they do not interpolate (a different number of layers, or one
+/// pair that [`Gradient::lerp`] cannot mix) and `b` applies at once. To or
+/// from `none` (no layers) it changes at once, as in CSS.
+fn lerp_masks(a: &[Gradient], b: &[Gradient], t: f32) -> Option<Vec<Gradient>> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    a.iter().zip(b).map(|(a, b)| a.lerp(b, t)).collect()
+}
+
+/// Whether the selected property groups have an interpolable change.
 fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
     (props.has(TransitionProps::COLORS)
         && (a.background_color != b.background_color
@@ -943,6 +992,17 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
         || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
         || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
         || (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
+        || (props.has(TransitionProps::FILTER)
+            && matches!((blur_radius(a), blur_radius(b)), (Some(a), Some(b)) if a != b))
+        // To or from `none` it changes at once, as in CSS.
+        || (props.has(TransitionProps::CLIP_PATH)
+            && a.clip_path().is_some()
+            && b.clip_path().is_some()
+            && a.clip_path() != b.clip_path())
+        || (props.has(TransitionProps::MASK) && {
+            let (ma, mb) = (mask_images(a), mask_images(b));
+            ma != mb && lerp_masks(ma, mb, 0.0).is_some()
+        })
         || (props.has(TransitionProps::SHAPE)
             && (a.border_radius != b.border_radius
                 || a.corner_radius != b.corner_radius
@@ -986,6 +1046,38 @@ fn lerp_style(
             out.effects = Some(Arc::new(effects));
         }
     }
+    if props.has(TransitionProps::FILTER)
+        && let (Some(a), Some(b)) = (blur_radius(from), blur_radius(to))
+        && a != b
+    {
+        // Preserve other effects already interpolated, including box shadows.
+        let radius = lerp_points(a, b, t).max(Points::ZERO);
+        if radius > Points::ZERO {
+            Arc::make_mut(out.effects.get_or_insert_with(Default::default)).filters =
+                vec![Filter::Blur(radius)];
+        } else if let Some(effects) = out.effects.as_mut() {
+            Arc::make_mut(effects).filters.clear();
+            if **effects == Effects::default() {
+                out.effects = None;
+            }
+        }
+    }
+    if props.has(TransitionProps::CLIP_PATH)
+        && let (Some(a), Some(b)) = (from.clip_path(), to.clip_path())
+        && a != b
+    {
+        let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
+        effects.clip_path = Some(a.lerp(b, t));
+    }
+    if props.has(TransitionProps::MASK) {
+        let (ma, mb) = (mask_images(from), mask_images(to));
+        if ma != mb
+            && let Some(masks) = lerp_masks(ma, mb, t)
+        {
+            let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
+            effects.mask_images = masks;
+        }
+    }
     if props.has(TransitionProps::SHAPE) {
         out.border_radius = lerp_points(from.border_radius, to.border_radius, t).max(Points::ZERO);
         let (ca, cb) = (from.corner_radius.to_array(), to.corner_radius.to_array());
@@ -1024,10 +1116,124 @@ fn lerp_rect(a: Bounds<Points>, b: Bounds<Points>, t: f32) -> Bounds<Points> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LayoutAnimation, TransformKind, element::Spring};
+    use crate::{
+        LayoutAnimation, TransformKind,
+        element::Spring,
+        geometry::{point, size},
+    };
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    fn foreground_style(filter: &str) -> Box<ViewStyle> {
+        let mut style = crate::Style::default();
+        style.set("filter", crate::StyleValue::Str(filter)).unwrap();
+        style
+            .set("transitionProperty", crate::StyleValue::Str("filter"))
+            .unwrap();
+        style
+            .set("transitionDuration", crate::StyleValue::Number(280.0))
+            .unwrap();
+        style
+            .set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+        Box::new(style.view)
+    }
+
+    #[test]
+    fn foreground_blur_reaches_none_in_280ms() {
+        let old = foreground_style("blur(18px)");
+        let mut style = foreground_style("none");
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        assert_eq!(blur_radius(&style), Some(Points(18.0)));
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        assert!(close(blur_radius(&style).unwrap().0, 9.0));
+        assert!(live.step(280.0, &mut frame, &mut style).finished);
+        assert!(style.effects.is_none());
+    }
+
+    #[test]
+    fn foreground_blur_reverses_from_the_displayed_radius() {
+        let old = foreground_style("blur(18px)");
+        let mut style = foreground_style("blur(0px)");
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        let mut reversed = foreground_style("blur(18px)");
+        live.restyle(restyle(&style, &mut reversed, false).unwrap());
+        assert!(close(blur_radius(&reversed).unwrap().0, 9.0));
+        live.step(140.0, &mut frame, &mut reversed);
+        live.step(280.0, &mut frame, &mut reversed);
+        assert!(close(blur_radius(&reversed).unwrap().0, 13.5));
+        assert!(live.step(420.0, &mut frame, &mut reversed).finished);
+        assert_eq!(blur_radius(&reversed), Some(Points(18.0)));
+    }
+
+    #[test]
+    fn foreground_blur_skips_motion_when_reduced_or_unchanged() {
+        let mut initial = foreground_style("blur(18px)");
+        assert!(restyle(&ViewStyle::default(), &mut initial, false).is_none());
+        assert_eq!(blur_radius(&initial), Some(Points(18.0)));
+        let old = foreground_style("blur(18px)");
+        let mut style = foreground_style("none");
+        assert!(restyle(&old, &mut style, true).is_none());
+        assert_eq!(blur_radius(&style), Some(Points::ZERO));
+        let old = foreground_style("none");
+        let mut style = foreground_style("blur(0px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+        let mut style = foreground_style("brightness(0.5) blur(18px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+    }
+
+    #[test]
+    fn foreground_blur_preserves_sibling_effects_and_zero_clears_effects() {
+        let mut from = crate::Style::default();
+        from.set("boxShadow", crate::StyleValue::Str("0 2px 4px #000000"))
+            .unwrap();
+        from.set("filter", crate::StyleValue::Str("blur(16px)"))
+            .unwrap();
+        from.set("transitionProperty", crate::StyleValue::Str("all"))
+            .unwrap();
+        from.set("transitionDuration", crate::StyleValue::Number(200.0))
+            .unwrap();
+        from.set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+
+        let mut to = crate::Style::default();
+        to.set("boxShadow", crate::StyleValue::Str("0 10px 20px #000000"))
+            .unwrap();
+        to.set("filter", crate::StyleValue::Str("none")).unwrap();
+        to.set("transitionProperty", crate::StyleValue::Str("all"))
+            .unwrap();
+        to.set("transitionDuration", crate::StyleValue::Number(200.0))
+            .unwrap();
+        to.set("transitionTimingFunction", crate::StyleValue::Str("linear"))
+            .unwrap();
+
+        let mut style = Box::new(to.view);
+        let mut live = Live::default();
+        live.restyle(restyle(&from.view, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut style);
+        live.step(100.0, &mut frame, &mut style);
+        assert!(close(blur_radius(&style).unwrap().0, 8.0));
+        let shadow = &style.effects.as_ref().unwrap().box_shadows[0];
+        assert!(close(shadow.offset_y.0, 6.0));
+        assert!(close(shadow.blur.0, 12.0));
+
+        // Transitioning from `none` to `blur(18px)` starts with `effects: None`
+        // at t = 0 instead of attaching a zero-radius blur layer during a delay.
+        let mut delayed = foreground_style("blur(18px)");
+        delayed.transition.as_mut().unwrap().delay = 100.0;
+        let old_none = foreground_style("none");
+        let _ = restyle(&old_none, &mut delayed, false).unwrap();
+        assert!(delayed.effects.is_none());
     }
 
     #[test]
@@ -1313,6 +1519,144 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_clip_path_opens_out_of_a_corner() {
+        use crate::{ClipInset, geometry::percentage};
+        let clipped = |clip: Option<ClipInset>, properties: u8| {
+            let mut style = transitioning(properties);
+            style.effects = crate::effects::shared(crate::Effects {
+                clip_path: clip,
+                ..Default::default()
+            });
+            style
+        };
+        let shut = ClipInset::new()
+            .bottom(percentage(1.0))
+            .left(percentage(1.0))
+            .rounded(Points(12.0));
+        let open = ClipInset::new().rounded(Points(12.0));
+        let old = clipped(Some(shut), TransitionProps::CLIP_PATH);
+        let mut style = Box::new(clipped(Some(open), TransitionProps::CLIP_PATH));
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).expect("it transitions"));
+        // The old shape shows until the first frame, then each edge moves
+        // on its own (linear, 150 ms): from the top right corner.
+        assert_eq!(style.clip_path(), Some(&shut));
+        let mut frame = Bounds::default();
+        live.step(1000.0, &mut frame, &mut style);
+        live.step(1075.0, &mut frame, &mut style);
+        let half = style.clip_path().copied().unwrap();
+        assert_eq!(half.fractions.left, percentage(0.5));
+        assert_eq!(half.fractions.bottom, percentage(0.5));
+        assert_eq!(half.fractions.top, percentage(0.0));
+        let (rect, radii) = half.resolve(size(Points(200.0), Points(100.0)));
+        assert_eq!(
+            rect,
+            Bounds::new(
+                point(Points(100.0), Points(0.0)),
+                size(Points(100.0), Points(50.0))
+            )
+        );
+        assert_eq!(radii.top_right, Points(12.0));
+        let step = live.step(1200.0, &mut frame, &mut style);
+        assert!(step.finished);
+        assert_eq!(style.clip_path(), Some(&open));
+
+        // Not named, or to and from `none`, it changes at once, as in CSS.
+        let mut style = Box::new(clipped(Some(open), TransitionProps::SHAPE));
+        assert!(
+            restyle(
+                &clipped(Some(shut), TransitionProps::SHAPE),
+                &mut style,
+                false
+            )
+            .is_none()
+        );
+        let mut style = Box::new(clipped(Some(open), TransitionProps::ALL));
+        let mut old = clipped(None, TransitionProps::ALL);
+        old.opacity = 0.5;
+        let restyled = restyle(&old, &mut style, false).expect("the opacity transitions");
+        assert_eq!(style.clip_path(), Some(&open));
+        drop(restyled);
+    }
+
+    #[test]
+    fn a_mask_fades_in_stop_by_stop() {
+        use crate::geometry::DefiniteLength;
+        let masked = |mask: &str, properties: u8| {
+            let mut style = transitioning(properties);
+            style.effects = crate::effects::shared(crate::Effects {
+                mask_images: crate::css::gradients(mask).unwrap_or_default(),
+                ..Default::default()
+            });
+            style
+        };
+        let masks = |s: &ViewStyle| mask_images(s).to_vec();
+        // #3033: a fade that grows in from the bottom edge.
+        let whole = "linear-gradient(to bottom, black 100%, transparent 100%)";
+        let faded = "linear-gradient(to bottom, black 40%, transparent 100%)";
+        let old = masked(whole, TransitionProps::MASK);
+        let mut style = Box::new(masked(faded, TransitionProps::MASK));
+        let target = masks(&style);
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).expect("it transitions"));
+        // The old mask shows until the first frame, then each stop moves on
+        // its own (linear, 150 ms).
+        assert_eq!(masks(&style), masks(&old));
+        let mut frame = Bounds::default();
+        live.step(1000.0, &mut frame, &mut style);
+        live.step(1075.0, &mut frame, &mut style);
+        let half = &mask_images(&style)[0];
+        let at = |i: usize| match half.stops[i].position {
+            Some(DefiniteLength::Fraction(p)) => p.0,
+            other => panic!("{other:?}"),
+        };
+        assert!(close(at(0), 0.7), "{}", at(0));
+        assert!(close(at(1), 1.0), "{}", at(1));
+        assert_eq!(half.stops[0].color, Color::BLACK);
+        assert_eq!(half.stops[1].color, Color::TRANSPARENT);
+        let step = live.step(1200.0, &mut frame, &mut style);
+        assert!(step.finished);
+        assert_eq!(masks(&style), target);
+
+        // Alpha moves too, in premultiplied RGBA: no grey halfway.
+        let a = crate::css::gradient("linear-gradient(black, black)").unwrap();
+        let b = crate::css::gradient("linear-gradient(black, transparent)").unwrap();
+        let mid = a.lerp(&b, 0.5).unwrap();
+        assert_eq!(mid.stops[1].color, Color::rgba(0, 0, 0, 128));
+        // The angle moves, and lengths with lengths.
+        let a = crate::css::gradient("linear-gradient(0deg, black 10px, transparent)").unwrap();
+        let b = crate::css::gradient("linear-gradient(90deg, black 30px, transparent)").unwrap();
+        let mid = a.lerp(&b, 0.5).unwrap();
+        assert_eq!(mid.kind, crate::GradientKind::Linear { angle: deg(45.0) });
+        assert_eq!(mid.stops[0].position, Some(Points(20.0).into()));
+
+        // Gradients that do not match change at once, as in CSS's discrete
+        // interpolation: another stop count, another kind, a fraction to a
+        // length, or to and from `none`; and so does a mask not named.
+        for (from, to) in [
+            (
+                whole,
+                "linear-gradient(to bottom, black, black 50%, transparent)",
+            ),
+            (whole, "radial-gradient(black 40%, transparent)"),
+            (
+                whole,
+                "linear-gradient(to bottom, black 20px, transparent 100%)",
+            ),
+            ("none", faded),
+            (faded, "none"),
+        ] {
+            let mut style = Box::new(masked(to, TransitionProps::ALL));
+            assert!(
+                restyle(&masked(from, TransitionProps::ALL), &mut style, false).is_none(),
+                "{from} -> {to}"
+            );
+        }
+        let mut style = Box::new(masked(faded, TransitionProps::OPACITY));
+        assert!(restyle(&masked(whole, TransitionProps::OPACITY), &mut style, false).is_none());
     }
 
     #[test]

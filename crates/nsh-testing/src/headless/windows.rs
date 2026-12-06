@@ -18,15 +18,10 @@ use nsh_core::{
     NodeId, ROOT_ID,
     desktop::{
         CloseReason, Display, DisplayId, OpenWindow, WindowAttributes, WindowCloseCause,
-        WindowEvent, WindowMode, WindowPlacement, WindowPosition, WindowRequest, WindowState,
+        WindowEvent, WindowKind, WindowMode, WindowPlacement, WindowPosition, WindowRequest,
+        WindowState,
     },
     geometry::{Bounds, Point, Points, Size, point, size},
-};
-
-/// The size of a window opened without one.
-const DEFAULT_SIZE: Size<Points> = Size {
-    width: Points(400.0),
-    height: Points(300.0),
 };
 
 /// The size of the display headless desktops have (larger when the main
@@ -82,6 +77,12 @@ pub(crate) struct Windows {
     /// The main window's content size a `SetContentSize` asked for, until
     /// the driver resizes its viewport.
     main_resize: Option<Size<Points>>,
+    /// The test gave the viewport's size and no window of kind `Normal`
+    /// opened yet: the next one opens at the viewport.
+    first_at_viewport: bool,
+    /// The app quit (`DesktopCommand::Quit`): the test process goes on, and
+    /// [`super::Headless::quit`] reports it.
+    quit: bool,
 }
 
 impl Windows {
@@ -107,7 +108,18 @@ impl Windows {
             focused: Some(ROOT_ID),
             reports: Vec::new(),
             main_resize: None,
+            first_at_viewport: false,
+            quit: false,
         }
+    }
+
+    /// The test gave the viewport's size (`open`'s `width` and `height`):
+    /// the app's first window of kind `Normal` opens at the viewport, not
+    /// at its `defaultSize` (nor nsh.json's). The host is invisible, so
+    /// that window is the main one the test sized; a splash or palette
+    /// opened before it is not, and keeps its own size.
+    pub(crate) fn open_first_at_viewport(&mut self) {
+        self.first_at_viewport = true;
     }
 
     /// The main window starts hidden (nsh.json `window.defaultVisible:
@@ -138,6 +150,37 @@ impl Windows {
             self.main.placement.bounds = bounds;
         }
         self.reports.push(Report::Main(self.main));
+    }
+
+    /// The focused window of the app's own (else its first open one)
+    /// became `viewport` (`setViewport`, which on a desktop resizes the
+    /// window the app shows, not the hidden host). Whether one did.
+    pub(crate) fn resize_focused_own(&mut self, viewport: Size<Points>) -> bool {
+        let root = self
+            .focused
+            .filter(|&root| root != ROOT_ID)
+            .or_else(|| self.own.iter().find(|w| !w.closed).map(|w| w.root));
+        let Some(root) = root else {
+            return false;
+        };
+        let origin = match self.state(root) {
+            Some(state) => state.bounds.origin,
+            None => return false,
+        };
+        let bounds = Bounds::new(origin, viewport);
+        self.change(root, |state| {
+            state.bounds = bounds;
+            state.content_bounds = bounds;
+            if state.mode == WindowMode::Normal {
+                state.placement.bounds = bounds;
+            }
+        });
+        true
+    }
+
+    /// The app's windows' ids, in the order they opened.
+    pub(crate) fn ids(&self) -> Vec<String> {
+        self.own.iter().map(|w| w.id.clone()).collect()
     }
 
     /// The state of the window whose root is `root` (`ROOT_ID`: the main
@@ -173,8 +216,17 @@ impl Windows {
             DesktopCommand::OpenWindow(open) if root != ROOT_ID => self.open(root, open),
             DesktopCommand::SetAttributes(attributes) => self.set_attributes(root, attributes),
             DesktopCommand::Request(request) => self.request(root, request),
+            // The app quit: the test process goes on, so the model keeps it
+            // for the test to see (the windows stay for it to inspect).
+            DesktopCommand::Quit => self.quit = true,
             _ => {}
         }
+    }
+
+    /// Whether the app quit (`Application.quit()`, or the core quitting on
+    /// the last window's close).
+    pub(crate) fn quit(&self) -> bool {
+        self.quit
     }
 
     /// The node `id` left the tree: when it is a window's root, the window
@@ -206,10 +258,21 @@ impl Windows {
         let options = &open.options;
         let attributes = options.attributes.clone();
         let parent = open.parent;
+        let at_viewport = self.first_at_viewport && options.kind == WindowKind::Normal;
+        if at_viewport {
+            self.first_at_viewport = false;
+        }
         let (mode, bounds) = match open.placement {
             Some(placement) => (placement.mode, placement.bounds),
             None => {
-                let size = options.default_size.unwrap_or(DEFAULT_SIZE);
+                // A window without a size of its own is as large as the
+                // test's surface: `setViewport` before it opens is what a
+                // phone rotation or a resized window gives it. So is the
+                // first window when the test gave that size.
+                let size = match options.default_size {
+                    Some(size) if !at_viewport => size,
+                    _ => self.main.content_bounds.size,
+                };
                 let parent_bounds = parent.and_then(|p| self.state(p)).map(|s| s.bounds);
                 let area = self.display.visible_bounds;
                 let origin = match options.default_position {
@@ -602,12 +665,13 @@ fn centered(area: Bounds<Points>, size: Size<Points>) -> Point<Points> {
 #[cfg(test)]
 mod tests {
     use nsh_core::{
-        desktop::{DesktopCommand, WindowFrame, WindowKind, WindowOptions},
+        desktop::{DesktopCommand, WindowFrame, WindowOptions},
         geometry::px,
     };
 
     use super::*;
 
+    const MAIN: NodeId = 8;
     const NOTES: NodeId = 10;
     const POPUP: NodeId = 12;
 
@@ -682,6 +746,29 @@ mod tests {
         request(&mut w, ROOT_ID, WindowRequest::Focus);
         assert!(w.main().visible && w.main().focused);
         assert_eq!(w.focused(), Some(ROOT_ID));
+    }
+
+    #[test]
+    fn the_first_normal_window_opens_at_the_viewport_the_test_gave() {
+        let default = size(px(220.0), px(140.0));
+        // No size given: the window's own default size.
+        let mut w = windows();
+        open(&mut w, MAIN, "main", WindowKind::Normal);
+        assert_eq!(w.state(MAIN).unwrap().content_bounds.size, default);
+
+        // The test gave the viewport's size: a palette opened first keeps
+        // its own size, the first normal window is the viewport, and a
+        // later one opens at its own size.
+        let mut w = windows();
+        w.open_first_at_viewport();
+        open(&mut w, POPUP, "palette", WindowKind::Popup);
+        assert_eq!(w.state(POPUP).unwrap().content_bounds.size, default);
+        open(&mut w, MAIN, "main", WindowKind::Normal);
+        let viewport = size(px(900.0), px(700.0));
+        assert_eq!(w.state(MAIN).unwrap().content_bounds.size, viewport);
+        assert!(w.take_reports().contains(&Report::RootSize(MAIN, viewport)));
+        open(&mut w, NOTES, "notes", WindowKind::Normal);
+        assert_eq!(w.state(NOTES).unwrap().content_bounds.size, default);
     }
 
     #[test]

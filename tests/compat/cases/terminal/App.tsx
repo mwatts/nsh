@@ -3,18 +3,21 @@
 // `id:case-<case>` (a one-point view over the corner, out of the layout);
 // the steps after it are that case's.
 import { type JSX, View, mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
 import BaseSelectPlaceholder from "./base-select-placeholder";
+import BaseTextViewLanguageLabel from "./base-text-view-language-label";
 import ModDeviceTerminal from "./mod-device-terminal";
 import StyleDeviceVariants from "./style-device-variants";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-select-placeholder": BaseSelectPlaceholder,
+  "base-text-view-language-label": BaseTextViewLanguageLabel,
   "mod-device-terminal": ModDeviceTerminal,
   "style-device-variants": StyleDeviceVariants,
 };
 const shown = signal("");
 
-mount(() => (
+mount(() => <Window id="main">{() => (
   <>
     {() => {
       const Case = cases[shown()];
@@ -26,4 +29,4 @@ mount(() => (
       ))}
     </View>
   </>
-));
+)}</Window>);

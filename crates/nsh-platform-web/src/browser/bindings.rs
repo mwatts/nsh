@@ -52,6 +52,25 @@ pub(super) struct Bindings {
     pub(super) reactive: RefCell<Weak<super::reactive::Runtime>>,
 }
 impl Bindings {
+    /// A JS `File` of `bytes` (`new_file`), for bytes held other than as an
+    /// [`nsh_core::ImageData`] (a pasted file's), which are not copied into
+    /// one first.
+    pub(super) fn file(
+        &self,
+        bytes: &[u8],
+        mime: &str,
+        name: &str,
+        last_modified: Option<std::time::SystemTime>,
+    ) -> Result<JsRaw, PropError> {
+        let bytes = Value::bytes(bytes)?;
+        let name = Value::string(name)?;
+        let mime = Value::string(mime)?;
+        let millis = last_modified
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(f64::NAN, |d| d.as_millis() as f64);
+        Value::checked(invoke(41, bytes.0, name.0, mime.0, millis)).map(owned)
+    }
+
     pub(super) fn new() -> Rc<Self> {
         Rc::new_cyclic(|own| Self {
             own: own.clone(),
@@ -456,13 +475,7 @@ impl JsHost for Bindings {
         name: &str,
         last_modified: Option<std::time::SystemTime>,
     ) -> Result<JsRaw, PropError> {
-        let bytes = Value::bytes(data.bytes())?;
-        let name = Value::string(name)?;
-        let mime = Value::string(mime)?;
-        let millis = last_modified
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(f64::NAN, |d| d.as_millis() as f64);
-        Value::checked(invoke(41, bytes.0, name.0, mime.0, millis)).map(owned)
+        self.file(data.bytes(), mime, name, last_modified)
     }
     fn new_blob(&self, data: &nsh_core::ImageData, mime: &str) -> Result<JsRaw, PropError> {
         let bytes = Value::bytes(data.bytes())?;
@@ -517,6 +530,19 @@ impl JsHost for Bindings {
             self.release_function(id);
         }
         made
+    }
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        let value = Value(id(value));
+        let runtime = self
+            .reactive
+            .borrow()
+            .upgrade()
+            .ok_or_else(|| PropError("the app was disposed".into()))?;
+        let handle = runtime.rust_signal(value)?;
+        // JS makes the accessor and a writer holding only the handle
+        // (`false` once JS let the accessor go), as nsh-js's.
+        let pair = Value::checked(invoke(52, handle.0, 0, 0, 0.0))?;
+        Ok((owned(pair.index(0)?), owned(pair.index(1)?)))
     }
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
         let class = self.class_id(instance.def());

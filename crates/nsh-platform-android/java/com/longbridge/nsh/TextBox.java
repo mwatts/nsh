@@ -16,6 +16,23 @@ import android.view.accessibility.AccessibilityNodeInfo;
 final class TextBox extends android.view.ViewGroup implements Node {
     final Decor decor = new Decor();
 
+    // `clipPath`: what it draws shows, and touches reach it and its
+    // children, only inside it (`Decor.drawClipped`, `Decor.clipsOut`).
+    @Override
+    public void draw(android.graphics.Canvas canvas) {
+        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
+            return false;
+        }
+        return super.dispatchTouchEvent(e);
+    }
+
     /** An outer box shadow draws outside the bounds, and compositing the
      * view at alpha < 1 into the bounds-clipped offscreen buffer would cut
      * it; such a view reports no overlapping rendering, so the alpha
@@ -31,6 +48,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
     A11y a11y;
     private Layout layout;
     private float contentX, contentY, contentWidth, contentHeight;
+    /** How far down the text draws: the content box, or the last line a line limit shows if that is higher. */
+    private float shownHeight;
 
     /** Press handling, once the view has press listeners. */
     Pressable press;
@@ -116,6 +135,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
     }
 
+    /** Where its characters are: {@link TextLayouts#geometry} of its layout. */
+    Layout geometry() {
+        return TextLayouts.geometry(layout);
+    }
+
     Layout layout() {
         return layout;
     }
@@ -148,6 +172,19 @@ final class TextBox extends android.view.ViewGroup implements Node {
         invalidate();
     }
 
+    /**
+     * The taps of selectable text that does not listen to them itself: as on
+     * the Web and iOS, a tap goes on to the nearest box outwards that listens
+     * to taps (a pressable row, a terminal), and a long press that selects
+     * cancels that box's press.
+     */
+    private final Box.LongOnly taps = new Box.LongOnly(this);
+
+    private void forwardTaps(android.view.MotionEvent e, boolean selecting) {
+        if (selecting) taps.longPressed();
+        else taps.forward(e, press != null && mounter.handlesTap(id), mounter);
+    }
+
     /** Hands the touch to the press listeners, or cancels their press once a selection took over. */
     private void forwardPress(android.view.MotionEvent e, boolean selecting) {
         if (press == null) return;
@@ -171,17 +208,20 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
         if (areaGesture != null) {
             forwardPress(e, areaGesture.selecting());
+            forwardTaps(e, areaGesture.selecting());
             return areaGesture.onTextTouch(this, e);
         }
         if (!selectable) return press != null && press.onTouchEvent(e);
         forwardPress(e, extending);
+        forwardTaps(e, extending);
         switch (e.getActionMasked()) {
             case android.view.MotionEvent.ACTION_DOWN:
                 downX = e.getX();
                 downY = e.getY();
                 extending = false;
-                // A tap on the text ends its selection (a long press makes a new one).
-                clearSelection();
+                // A long press makes a new selection; a tap ends this one
+                // (`Mounter.touchUp`), a scroll keeps it.
+                removeCallbacks(longPress);
                 postDelayed(longPress, android.view.ViewConfiguration.getLongPressTimeout());
                 break;
             case android.view.MotionEvent.ACTION_MOVE: {
@@ -284,6 +324,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
             // One selection per surface.
             if (mounter.selectedArea != null) mounter.selectedArea.clear();
             mounter.selectedText = this;
+            mounter.keepSelection();
+            mounter.updateBack();
         }
         placeHandles();
         if (toolbar) showToolbar();
@@ -300,7 +342,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
         startHandle.dismiss();
         endHandle.dismiss();
         getViewTreeObserver().removeOnPreDrawListener(follow);
-        if (mounter.selectedText == this) mounter.selectedText = null;
+        if (mounter.selectedText == this) {
+            mounter.selectedText = null;
+            mounter.updateBack();
+        }
         android.view.ActionMode m = mode;
         mode = null;
         if (m != null) m.finish();
@@ -322,9 +367,19 @@ final class TextBox extends android.view.ViewGroup implements Node {
         super.onDetachedFromWindow();
     }
 
-    /** The selected text, without the placeholders of attachments and hidden runs. */
+    /** The selected text as a copy gives it ({@link #copied}). */
     private String selectedText() {
-        return TextLayouts.shown(layout.getText(), selStart, selEnd);
+        return copied(selStart, selEnd);
+    }
+
+    /**
+     * The UTF-16 range {@code start..end} as a copy gives it, as
+     * {@code AttributedText::copied_text} in nsh-core: attachments as their
+     * copy texts (none without one), hidden runs left out.
+     */
+    String copied(int start, int end) {
+        if (layout == null) return "";
+        return TextLayouts.copied(layout.getText(), start, end, copyAt, copyTexts);
     }
 
     private void showToolbar() {
@@ -378,7 +433,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                             .setType("text/plain")
                             .putExtra(android.content.Intent.EXTRA_TEXT, selectedText());
                     android.content.Intent chooser = android.content.Intent.createChooser(send, null);
-                    if (!(getContext() instanceof android.app.Activity)) {
+                    if (SystemUi.activity(getContext()) == null) {
                         chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
                     }
                     try {
@@ -408,7 +463,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     return;
                 }
                 android.graphics.RectF bounds = new android.graphics.RectF();
-                layout.getSelectionPath(selStart, selEnd, selectionPath);
+                geometry().getSelectionPath(selStart, selEnd, selectionPath);
                 selectionPath.computeBounds(bounds, true);
                 out.set(Math.round(contentX + bounds.left), Math.round(contentY + bounds.top),
                         Math.round(contentX + bounds.right), Math.round(contentY + bounds.bottom));
@@ -426,6 +481,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
         int[] at = new int[2];
         getLocationInWindow(at);
+        Layout layout = geometry();
         int startLine = layout.getLineForOffset(selStart);
         startHandle.place(at[0] + contentX + layout.getPrimaryHorizontal(selStart),
                 at[1] + contentY + layout.getLineBottom(startLine));
@@ -471,6 +527,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (info.getClassName() == null || info.getClassName().equals(View.class.getName())) {
             info.setClassName("android.widget.TextView");
         }
+    }
+
+    /** What attachments copy as: their offsets (ascending) and texts. */
+    private int[] copyAt = TextLayouts.NO_COPIES;
+    private String[] copyTexts = TextLayouts.NO_COPY_TEXTS;
+
+    void setCopyTexts(int[] at, String[] texts) {
+        copyAt = at;
+        copyTexts = texts;
     }
 
     /** Pressable spans: (start, end, node) triples in UTF-16 offsets, and their events. */
@@ -533,7 +598,20 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.contentY = y;
         this.contentWidth = width;
         this.contentHeight = height;
+        int shown = TextLayouts.shownLines(layout);
+        this.shownHeight = shown < layout.getLineCount()
+                ? Math.min(height, shown > 0 ? layout.getLineBottom(shown - 1) : 0)
+                : height;
         invalidate();
+    }
+
+    /** Whether {@link #onDraw}'s text clip rect intersects {@code [rx0, ry0, rx1, ry1]} in local coords. */
+    boolean textIntersects(float rx0, float ry0, float rx1, float ry1) {
+        if (layout == null) return false;
+        float x0 = contentX, y0 = contentY;
+        float x1 = x0 + Math.max(contentWidth, layout.getWidth());
+        float y1 = y0 + shownHeight;
+        return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
 
     @Override
@@ -541,8 +619,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (layout == null) return;
         canvas.save();
         canvas.translate(contentX, contentY);
-        // Lines past `numberOfLines` (clip mode) stay outside the box.
-        canvas.clipRect(0, 0, Math.max(contentWidth, layout.getWidth()), contentHeight);
+        // Lines past the box, and past `numberOfLines` (`text-clip`, which
+        // StaticLayout lays out), do not draw.
+        canvas.clipRect(0, 0, Math.max(contentWidth, layout.getWidth()), shownHeight);
         drawBackgrounds(canvas);
         if (selStart >= 0) highlight(canvas, selStart, selEnd);
         else if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
@@ -579,7 +658,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             }
             highlightPaint.setColor(color);
         }
-        layout.getSelectionPath(start, end, selectionPath);
+        geometry().getSelectionPath(start, end, selectionPath);
         canvas.drawPath(selectionPath, highlightPaint);
     }
 

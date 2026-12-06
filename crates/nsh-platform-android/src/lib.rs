@@ -17,10 +17,12 @@
 
 #![cfg(target_os = "android")]
 
+pub mod activity;
 #[cfg(feature = "dev")]
 mod agent;
 mod animation;
 mod component;
+mod context;
 #[cfg(feature = "dev")]
 mod dev;
 mod encode;
@@ -29,9 +31,14 @@ mod java;
 mod keymap;
 mod logger;
 mod net;
+pub mod notifications;
 #[cfg(feature = "js")]
 mod package;
 pub mod permissions;
+pub mod picker;
+mod presenting;
+pub mod proxy;
+pub mod receiver;
 mod selectable_view;
 mod shader;
 mod svg;
@@ -41,12 +48,13 @@ use std::ffi::c_void;
 
 pub use component::{ComponentContext, ComponentFactory, Components, NativeComponent};
 pub use host::{load, run_root, set_context, set_runtime};
-/// What [`load`] runs and what [`set_context`] gives.
-pub use nsh_engine::{App, Bundle, EngineContext};
 /// What [`ui_sets!`] gives.
 pub use nsh_core::element::Registry;
 /// What [`root!`] gives.
 pub use nsh_engine::Root;
+/// What [`load`] runs and what [`set_context`] gives.
+pub use nsh_engine::{App, Bundle, EngineContext};
+pub use presenting::{native_view, presenting_activity};
 
 /// The UI sets apps import ([`set_ui_sets`]; by default `nsh/base`).
 static UI_SETS: std::sync::RwLock<Option<Vec<nsh_core::element::Registry>>> =
@@ -60,7 +68,7 @@ pub fn set_ui_sets(sets: Vec<nsh_core::element::Registry>) {
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else those of an app
-/// library built with [`ui_sets!`], else `nsh/base`.
+/// library built with [`ui_sets!`], else [`fallback_sets`].
 fn ui_sets() -> Vec<nsh_core::element::Registry> {
     if let Some(sets) = UI_SETS.read().unwrap_or_else(|e| e.into_inner()).clone() {
         return sets;
@@ -73,7 +81,23 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
         let sets: fn() -> Vec<nsh_core::element::Registry> = unsafe { std::mem::transmute(app) };
         return sets();
     }
+    fallback_sets()
+}
+
+/// `nsh/base` for a library that exports no sets: every part for JS apps,
+/// which make components by name. A Rust app always exports its sets
+/// ([`ui_sets!`]), so without `js` only the core part is registered and the
+/// linker can drop the components the app never makes.
+#[cfg(feature = "js")]
+fn fallback_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry()]
+}
+
+#[cfg(not(feature = "js"))]
+fn fallback_sets() -> Vec<nsh_core::element::Registry> {
+    vec![nsh_base::registry_of([
+        nsh_base::parts::core as nsh_base::parts::Part
+    ])]
 }
 
 /// Returns the crate component registration callback exported via [`components!`].
@@ -143,6 +167,17 @@ fn app_root() -> Option<Root> {
 
 /// The JNI bindings [`main`] expands to.
 pub use jni;
+
+/// Runs `f` with the current thread's JNI env (attaching the thread to the
+/// VM for good), inside a local frame, for Rust code that calls into Java
+/// ([`activity`], an nshm's own calls): what `f` returns, or why it failed
+/// (a Java exception is described to the log and cleared, so later calls
+/// work). Any thread, once the library is loaded.
+pub fn with_env<R>(
+    f: impl FnOnce(&mut jni::JNIEnv<'_>) -> jni::errors::Result<R>,
+) -> jni::errors::Result<R> {
+    java::try_with_env(f)
+}
 use jni::{JavaVM, sys::jint};
 
 /// Called by the VM when `System.loadLibrary("nsh")` runs.

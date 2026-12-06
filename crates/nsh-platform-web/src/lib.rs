@@ -32,6 +32,7 @@
 mod browser;
 
 mod animation;
+mod app_sets;
 mod canvas;
 mod encode;
 mod event;
@@ -99,9 +100,10 @@ thread_local! {
     static KEYMAP: RefCell<Option<std::sync::Arc<Keymap>>> = const { RefCell::new(None) };
     /// The UI sets apps import ([`set_ui_sets`]; by default `nsh/base`).
     static UI_SETS: RefCell<Option<Vec<nsh_core::element::Registry>>> = const { RefCell::new(None) };
-    /// The app's own UI sets their gates added ([`add_ui_set`], [`ui_set!`]),
-    /// served after `nsh/base`'s parts.
-    static APP_SETS: RefCell<Vec<nsh_core::element::Registry>> = const { RefCell::new(Vec::new()) };
+    /// The app's own UI sets their gates added ([`add_ui_set`], [`ui_set!`],
+    /// [`add_ui_set_part`], [`ui_set_part!`]), served after `nsh/base`'s
+    /// parts.
+    static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
@@ -123,22 +125,77 @@ pub fn set_ui_sets(sets: Vec<Registry>) {
 /// after `nsh/base`'s parts ([`ui_set!`]'s gate calls it). A set added
 /// again replaces nothing: the first stays.
 pub fn add_ui_set(set: Registry) {
+    APP_SETS.with(|s| s.borrow_mut().add(set));
+}
+
+/// Adds part `part` of the app's UI set imported as `specifier` (one
+/// registered in parts, `#[native_module]`), the set's
+/// `index`th, to the apps started from now on ([`ui_set_part!`]'s gate
+/// calls it): `register` registers it into the set of that specifier.
+/// Before the app starts, parts register in `index`
+/// order, whichever order their gates run in; a part added after joins the
+/// running set last, whatever its `index`. A part added again adds
+/// nothing.
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
+pub fn add_ui_set_part(
+    specifier: &'static str,
+    part: &'static str,
+    index: u32,
+    register: fn(&mut Registry),
+) {
     APP_SETS.with(|s| {
-        let mut sets = s.borrow_mut();
-        if !sets.iter().any(|t| t.specifier() == set.specifier()) {
-            sets.push(set);
-        }
+        s.borrow_mut().add_part(specifier, part, index, register);
     });
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
-/// and the app's sets their gates added ([`add_ui_set`]).
+/// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
+/// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
+/// sets its sets before the page can start it, and a default would keep
+/// parts of `nsh/base` the app never uses in its module.
 fn ui_sets() -> Vec<Registry> {
-    UI_SETS.with(|s| s.borrow().clone()).unwrap_or_else(|| {
-        let mut sets = vec![base_set()];
-        APP_SETS.with(|a| sets.extend(a.borrow().iter().cloned()));
+    UI_SETS
+        .with(|s| s.borrow().clone())
+        .map(with_gated_parts)
+        .unwrap_or_else(|| {
+            #[cfg(feature = "rust-parts")]
+            let mut sets = Vec::new();
+            #[cfg(not(feature = "rust-parts"))]
+            let mut sets = vec![base_set()];
+            APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
+            sets
+        })
+}
+
+/// A Rust app's sets with the parts of `nsh/base` whose gates ran since
+/// (feature `rust-parts`): the side modules of the components it makes by
+/// name (`ComponentElement::by_name`).
+fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
+    #[cfg(feature = "rust-parts")]
+    {
+        let mut sets = sets;
+        for part in nsh_base::gated_parts() {
+            let mut set = Registry::ui_set(nsh_base::SPECIFIER);
+            part(&mut set);
+            sets.push(set);
+        }
         sets
-    })
+    }
+    #[cfg(not(feature = "rust-parts"))]
+    sets
+}
+
+/// Asks the page for the part of `nsh/base` that registers component
+/// `name`, made by name and not registered yet: it loads the part's side
+/// module and runs its gate, then [`nsh_after_gate`].
+#[cfg(feature = "rust-parts")]
+fn request_part(name: &str) {
+    match nsh_base::part_of_component(name) {
+        Some(part) => ffi::load_data(&format!("part:{part}")),
+        None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
+    }
 }
 
 /// `nsh/base`: the parts the page asked for (`nsh_part_*`, which it calls
@@ -257,8 +314,8 @@ pub extern "C" fn nsh_feature_math() {
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
 /// (the core and the parts split from it), so the larger parts' code stays
-/// out of the module.
-#[cfg(not(feature = "base-full"))]
+/// out of the module. A Rust app's runtime (`rust-parts`) has none.
+#[cfg(not(any(feature = "base-full", feature = "rust-parts")))]
 fn base_set() -> Registry {
     use nsh_base::parts::{self, Part};
     nsh_base::registry_of([
@@ -305,6 +362,30 @@ macro_rules! ui_set {
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
             $crate::add_ui_set($set);
+        }
+    };
+}
+
+/// Exports `$export`, the gate of part `$part` of the app's UI set
+/// imported as `$specifier` (`#[native_module]`), the set's
+/// `$index`th: `$register` is the part's function, named on its own so
+/// that the runtime links, and `nsh package` splits off, only its part's
+/// code. `nsh.js` calls it as it calls [`ui_set!`]'s gates; the parts of
+/// one set make up one set ([`add_ui_set_part`]): before the app starts,
+/// parts register in `$index` order; a part added after joins the running
+/// set last, whatever its `$index`. `nsh` names it
+/// `nsh_ui_set_<specifier>__<part>`.
+///
+/// Only the code `nsh` generates uses it; it may change.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! ui_set_part {
+    ($export:ident, $specifier:literal, $part:literal, $index:literal, $register:path) => {
+        /// Adds this part of one of the app's UI sets to the apps started
+        /// from now on.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            $crate::add_ui_set_part($specifier, $part, $index, $register);
         }
     };
 }
@@ -409,13 +490,23 @@ impl log::Log for Logger {
 
 static LOGGER: Logger = Logger;
 
-/// Memory for JS to write strings and bytes into.
+/// Memory for JS to write strings and bytes into: freed by
+/// [`nsh_dealloc`], or taken over as a `Vec<u8>` ([`owned`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
+    let layout = alloc_layout(len);
+    // SAFETY: the layout is at least one byte.
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
     ptr
+}
+
+/// The layout of [`nsh_alloc`]'s `len` bytes: a `Vec<u8>` of capacity
+/// `len.max(1)`, which [`owned`] rebuilds.
+fn alloc_layout(len: usize) -> std::alloc::Layout {
+    std::alloc::Layout::array::<u8>(len.max(1)).expect("an allocation within the address space")
 }
 
 /// Frees what [`nsh_alloc`] returned.
@@ -426,7 +517,47 @@ pub extern "C" fn nsh_alloc(len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_dealloc(ptr: *mut u8, len: usize) {
     // SAFETY: the caller passes what `nsh_alloc` returned for `len`.
-    drop(unsafe { Vec::from_raw_parts(ptr, 0, len.max(1)) });
+    unsafe { std::alloc::dealloc(ptr, alloc_layout(len)) };
+}
+
+/// The `len` bytes JS wrote into one [`nsh_alloc`]`(len)`, taken over
+/// without a copy: a file's bytes are as large as the files a pick or a
+/// drop reads, so they stay where JS put them.
+///
+/// # Safety
+///
+/// `ptr` comes from one [`nsh_alloc`]`(len)` call, all `len` bytes written,
+/// and is neither freed nor taken over again.
+unsafe fn owned(ptr: *mut u8, len: usize) -> Vec<u8> {
+    // SAFETY: `nsh_alloc` allocated `ptr` with the global allocator as an
+    // array of `len.max(1)` bytes (`alloc_layout`), the layout of a
+    // `Vec<u8>` of that capacity; the caller wrote `len` of them and hands
+    // the allocation over.
+    unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) }
+}
+
+/// The files `nsh.js` hands over in memory of their own (`withFiles`):
+/// `table..table + count * 8` holds each one's pointer and length as
+/// little-endian `u32`s, in order. Each is taken over ([`owned`]); the
+/// table stays the caller's.
+///
+/// # Safety
+///
+/// `table` is memory from [`nsh_alloc`] holding `count` pairs, each one
+/// an allocation [`owned`] may take over.
+unsafe fn owned_files(table: *const u8, count: usize) -> Vec<Vec<u8>> {
+    // SAFETY: guaranteed by the caller.
+    let table = unsafe { bytes(table, count * 8) };
+    let (pairs, _) = table.as_chunks::<8>();
+    pairs
+        .iter()
+        .map(|&[p0, p1, p2, p3, l0, l1, l2, l3]| {
+            let ptr = u32::from_le_bytes([p0, p1, p2, p3]) as usize as *mut u8;
+            let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+            // SAFETY: guaranteed by the caller.
+            unsafe { owned(ptr, len) }
+        })
+        .collect()
 }
 
 /// # Safety
@@ -460,6 +591,21 @@ pub unsafe extern "C" fn nsh_asset_bytes(ptr: *const u8, len: usize) {
     ASSET.with(|a| *a.borrow_mut() = Some(data));
 }
 
+/// How the page reaches the network (`network()`): the page's
+/// `{ kind, expensive, constrained }`, a kind it does not name unknown. A
+/// browser does not say whether the user lets the app use cellular data.
+fn web_network(value: &serde_json::Value) -> nsh_core::platform::Network {
+    let kind = value
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .and_then(nsh_core::platform::NetworkKind::parse)
+        .unwrap_or_default();
+    let flag = |k: &str| value.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    nsh_core::platform::Network::new(kind)
+        .expensive(flag("expensive"))
+        .constrained(flag("constrained"))
+}
+
 fn environment(width: f32, height: f32, dark: bool, pixel_ratio: f32) -> Environment {
     Environment {
         window: nsh_core::Size::new(nsh_core::Points(width), nsh_core::Points(height)),
@@ -490,9 +636,11 @@ fn page() -> Environment {
 /// `reduceMotion`, `fontScale`, `pixelRatio`, `safeArea` (`[top, right,
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
-/// shortcuts are Apple's), `host` (the page answers `nsh/host` calls:
+/// shortcuts are Apple's), `network` (`{ kind, expensive, constrained }`:
+/// `network()`, from `navigator.onLine` and `navigator.connection`),
+/// `host` (the page answers `nsh/host` calls:
 /// `createPlayer`'s `host`), `screenColor` (the browser has an
-/// `EyeDropper`), `share` (the browser has `navigator.share`) and `shaders` (`false` once a shader view found no
+/// `EyeDropper`) and `shaders` (`false` once a shader view found no
 /// WebGL 2); missing keys keep their value. Called before the app starts
 /// and on every change; the idiom and `host` are the ones at start, as on every
 /// platform. Returns the pump delay.
@@ -598,8 +746,11 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         Some(_) => Lifecycle::Active,
         None => env.lifecycle,
     };
+    if let Some(network) = value.get("network") {
+        env.network = web_network(network);
+    }
     env.screen_color = flag("screenColor").unwrap_or(env.screen_color);
-    env.share = flag("share").unwrap_or(env.share);
+    env.clipboard_write_result = flag("clipboardWriteResult").unwrap_or(env.clipboard_write_result);
     env.notifications = flag("notifications").unwrap_or(env.notifications);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
@@ -617,14 +768,17 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.safe_area = env.safe_area;
         e.keyboard_height = env.keyboard_height;
         e.lifecycle = env.lifecycle;
+        e.network = env.network;
         e.screen_color = env.screen_color;
-        e.share = env.share;
+        e.clipboard_write_result = env.clipboard_write_result;
         e.notifications = env.notifications;
         e.audio = env.audio;
         e.shaders = env.shaders;
         app.control.set_environment(app.environment);
-        // The DOM draws emoji as wide as the pixel ratio makes them.
-        if rescaled && app.text.emoji_measured() {
+        // Text is measured as the DOM draws it (`measureWidth` in
+        // `nsh.js`): a hinted font's widths and emoji change with the
+        // pixel ratio.
+        if rescaled {
             app.text.clear_caches();
             app.control.fonts_changed();
         }
@@ -663,6 +817,9 @@ fn init() {
         }));
         // What this module leaves out (the syntaxes) comes from the page.
         nsh_core::runtime_data::set_loader(ffi::load_data);
+        // The parts of `nsh/base` a Rust app makes components of by name.
+        #[cfg(feature = "rust-parts")]
+        nsh_core::set_part_requester(request_part);
     });
 }
 
@@ -732,7 +889,6 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
             host
         },
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,
@@ -804,6 +960,19 @@ fn run(app: App, width: f32, height: f32, environment: Environment, limits: Limi
 pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
     // SAFETY: guaranteed by the caller.
     let gate = unsafe { string(ptr, len) };
+    // A Rust app's shaders that waited for their gate (`shader::note`).
+    #[cfg(feature = "rust-parts")]
+    if gate == "nsh_feature_shader" {
+        let waiting = shader::gate_ran();
+        if !waiting.is_empty() {
+            let mut out = encode::Out::new();
+            for item in &waiting {
+                encode::encode(&mut out, item);
+            }
+            ffi::submit(&out.finish());
+        }
+        return pump();
+    }
     let running = APP.with(|a| a.borrow().is_some());
     if !running {
         return pump();
@@ -1058,7 +1227,10 @@ fn flush() {
             for item in &batch.items {
                 app.animation.apply(item);
                 if let MountItem::Keymap(keymap) = item {
-                    let keymap = (!keymap.is_empty()).then(|| keymap.clone());
+                    // A table of typed characters alone (a list's typeahead)
+                    // is matched too.
+                    let used = !keymap.is_empty() || keymap.takes_typed();
+                    let keymap = used.then(|| keymap.clone());
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
                     continue;
                 }
@@ -1222,29 +1394,28 @@ pub unsafe extern "C" fn nsh_event(
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:
-/// [{ name, type, size }], uris }` and the files' bytes one after the other
-/// (they never cross as JS strings).
+/// [{ name, type, size, read }], uris }`, and the bytes of the files read,
+/// in order, each in memory of its own taken over ([`owned_files`]: they
+/// never cross as JS strings, nor joined); a file with `read: false` is
+/// larger than the input's `pasteMaxSize`.
 ///
 /// # Safety
 ///
-/// `ptr..ptr + len` and `data..data + data_len` are memory from
-/// [`nsh_alloc`].
+/// `ptr..ptr + len` is memory from [`nsh_alloc`]; `files` and `count` are
+/// as [`owned_files`] takes them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_paste(
     id: u32,
     ptr: *const u8,
     len: usize,
-    data: *const u8,
-    data_len: usize,
+    files: *const u8,
+    count: usize,
 ) -> f64 {
+    // Taken over first: whatever the JSON says, every file is freed.
+    // SAFETY: guaranteed by the caller.
+    let mut read = unsafe { owned_files(files, count) }.into_iter();
     // SAFETY: guaranteed by the caller.
     let json = unsafe { string(ptr, len) };
-    // SAFETY: guaranteed by the caller.
-    let bytes: &[u8] = if data_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, data_len) }
-    };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     let text = |v: &serde_json::Value, k: &str| {
         v.get(k)
@@ -1254,22 +1425,29 @@ pub unsafe extern "C" fn nsh_paste(
     };
     let mut paste = nsh_core::PasteEvent::new(text(&value, "text"));
     paste.html = text(&value, "html");
-    let mut at = 0usize;
     for file in value
         .get("files")
         .and_then(|f| f.as_array())
         .into_iter()
         .flatten()
     {
-        let size = file.get("size").and_then(|s| s.as_u64()).unwrap_or(0) as usize;
-        let Some(part) = bytes.get(at..at + size) else {
+        let size = file.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+        // Not read: larger than the input's `pasteMaxSize`.
+        if file.get("read").and_then(|r| r.as_bool()) == Some(false) {
+            paste.too_large.push(nsh_core::PastedFile::too_large(
+                text(file, "name"),
+                text(file, "type"),
+                size,
+            ));
+            continue;
+        }
+        let Some(data) = read.next() else {
             break;
         };
-        at += size;
         paste.files.push(nsh_core::PastedFile::new(
             text(file, "name"),
             text(file, "type"),
-            part.to_vec(),
+            data,
         ));
     }
     paste.uris = value
@@ -1285,18 +1463,117 @@ pub unsafe extern "C" fn nsh_paste(
     })
 }
 
+/// A file drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
+/// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
+/// read, lastModified }] }`, and the read files' bytes, in order, each in
+/// memory of its own taken over ([`owned_files`]).
+/// The Web hands over contents, never paths: `uris` stays empty.
+///
+/// # Safety
+///
+/// `ptr..ptr + len` is memory from [`nsh_alloc`]; `files` and `count` are
+/// as [`owned_files`] takes them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_file_drop(
+    id: u32,
+    kind: u32,
+    ptr: *const u8,
+    len: usize,
+    files: *const u8,
+    count: usize,
+) -> f64 {
+    // Taken over first: whatever the JSON says, every file is freed.
+    // SAFETY: guaranteed by the caller.
+    let read = unsafe { owned_files(files, count) };
+    // SAFETY: guaranteed by the caller.
+    let json = unsafe { string(ptr, len) };
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    let (files, mime_types, page_position) = file_contents(&value, read);
+    let (kind, page_position) = match kind {
+        0 => (EventKind::FileDragEnter, None),
+        _ => (EventKind::FileDrop, Some(page_position)),
+    };
+    let contents = nsh_core::FileContents::new(files, mime_types, page_position);
+    send(|app| {
+        app.control
+            .dispatch_event(id, kind, EventPayload::FileContents(Box::new(contents)))
+    })
+}
+
+/// The files, types and drop point of [`nsh_file_drop`]'s JSON, the files
+/// read holding `read` in order.
+fn file_contents(
+    value: &serde_json::Value,
+    read: Vec<Vec<u8>>,
+) -> (
+    Vec<nsh_core::picker::PickedFile>,
+    Vec<String>,
+    nsh_core::geometry::Point<Points>,
+) {
+    let text = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let num = |v: &serde_json::Value, k: &str| v.get(k).and_then(|n| n.as_f64()).unwrap_or(0.0);
+    let mut files = Vec::new();
+    let mut read = read.into_iter();
+    for file in value
+        .get("files")
+        .and_then(|f| f.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let size = num(file, "size").max(0.0) as u64;
+        let is_read = file.get("read").and_then(|r| r.as_bool()).unwrap_or(false);
+        let mut picked = if is_read {
+            let Some(data) = read.next() else {
+                break;
+            };
+            nsh_core::picker::PickedFile::new(
+                text(file, "name"),
+                text(file, "type"),
+                nsh_core::ImageData::new(data),
+            )
+        } else {
+            nsh_core::picker::PickedFile::too_large(text(file, "name"), text(file, "type"), size)
+        };
+        let modified = num(file, "lastModified");
+        if modified.is_finite() && modified > 0.0 {
+            picked.last_modified =
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(modified as u64));
+        }
+        files.push(picked);
+    }
+    let mime_types = value
+        .get("mimeTypes")
+        .and_then(|m| m.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str().map(str::to_owned))
+        .collect();
+    let at = nsh_core::geometry::point(
+        Points(num(value, "x") as f32),
+        Points(num(value, "y") as f32),
+    );
+    (files, mime_types, at)
+}
+
 thread_local! {
     /// The files of the pick `nsh.js` is answering ([`nsh_picked_file`]).
     static PICKED: RefCell<Vec<nsh_core::picker::PickedFile>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A file picked for the pick `nsh.js` is answering (`Picker.pickImages`):
-/// its name, its type, its bytes, its size in pixels (0: unknown) and when
-/// it was last changed (ms since the Unix epoch). [`nsh_picked`] sends them.
+/// A file picked for the pick `nsh.js` is answering (`Picker.pickImages`,
+/// `Picker.pickFiles`): its name, its type, its bytes (taken over,
+/// [`owned`]), its size in pixels (0: unknown) and when it was last changed
+/// (ms since the Unix epoch). [`nsh_picked`] sends them.
 ///
 /// # Safety
 ///
-/// The three ranges are memory from [`nsh_alloc`].
+/// The name and type are memory from [`nsh_alloc`]; `ptr` and `len` are
+/// as [`owned`] takes them.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn nsh_picked_file(
@@ -1304,7 +1581,7 @@ pub unsafe extern "C" fn nsh_picked_file(
     name_len: usize,
     mime: *const u8,
     mime_len: usize,
-    ptr: *const u8,
+    ptr: *mut u8,
     len: usize,
     width: u32,
     height: u32,
@@ -1315,7 +1592,7 @@ pub unsafe extern "C" fn nsh_picked_file(
         (
             string(name, name_len),
             string(mime, mime_len),
-            bytes(ptr, len).to_vec(),
+            owned(ptr, len),
         )
     };
     let mut file = nsh_core::picker::PickedFile::new(name, mime, nsh_core::ImageData::new(data));
@@ -1431,7 +1708,8 @@ pub unsafe extern "C" fn nsh_canvas_image(
 }
 
 /// Touches, as JSON `{ phase, time, points: [{ id, target, path, pageX,
-/// pageY, x, y, changed, pointerType, pressure, tiltX, tiltY }] }` (`phase`: 0 start, 1 move, 2 end, 3
+/// pageY, x, y, changed, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced: [{
+/// pageX, pageY, pressure, tiltX, tiltY, time }] }] }` (`phase`: 0 start, 1 move, 2 end, 3
 /// cancel).
 ///
 /// # Safety
@@ -1457,38 +1735,60 @@ pub unsafe extern "C" fn nsh_touch(ptr: *const u8, len: usize) -> f64 {
         .map(|points| {
             points
                 .iter()
-                .map(|p| nsh_core::TouchPoint {
-                    id: f(p, "id") as u32,
-                    target: f(p, "target") as u32,
-                    path: p
-                        .get("path")
-                        .and_then(|p| p.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_u64())
-                                .map(|v| v as u32)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    page: point(Points(f(p, "pageX") as f32), Points(f(p, "pageY") as f32)),
-                    location: point(Points(f(p, "x") as f32), Points(f(p, "y") as f32)),
-                    changed: p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
-                    pointer_type: p
-                        .get("pointerType")
-                        .and_then(|v| v.as_str())
-                        .and_then(nsh_core::PointerType::from_name)
-                        .unwrap_or(nsh_core::PointerType::Touch),
-                    pressure: p.get("pressure").and_then(|v| v.as_f64()).map_or_else(
-                        || {
-                            nsh_core::TouchPoint::default_pressure(
-                                phase,
-                                p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
-                            )
-                        },
-                        |v| v.clamp(0.0, 1.0) as f32,
-                    ),
-                    tilt_x: f(p, "tiltX") as f32,
-                    tilt_y: f(p, "tiltY") as f32,
+                .map(|p| {
+                    let mut touch = nsh_core::TouchPoint {
+                        id: f(p, "id") as u32,
+                        target: f(p, "target") as u32,
+                        path: p
+                            .get("path")
+                            .and_then(|p| p.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_u64())
+                                    .map(|v| v as u32)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        page: point(Points(f(p, "pageX") as f32), Points(f(p, "pageY") as f32)),
+                        location: point(Points(f(p, "x") as f32), Points(f(p, "y") as f32)),
+                        changed: p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
+                        pointer_type: p
+                            .get("pointerType")
+                            .and_then(|v| v.as_str())
+                            .and_then(nsh_core::PointerType::from_name)
+                            .unwrap_or(nsh_core::PointerType::Touch),
+                        pressure: p.get("pressure").and_then(|v| v.as_f64()).map_or_else(
+                            || {
+                                nsh_core::TouchPoint::default_pressure(
+                                    phase,
+                                    p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
+                                )
+                            },
+                            |v| v.clamp(0.0, 1.0) as f32,
+                        ),
+                        tilt_x: f(p, "tiltX") as f32,
+                        tilt_y: f(p, "tiltY") as f32,
+                        coalesced: Vec::new(),
+                        eraser: p.get("eraser").and_then(|v| v.as_bool()).unwrap_or(false),
+                        barrel: p.get("barrel").and_then(|v| v.as_bool()).unwrap_or(false),
+                    };
+                    for c in p
+                        .get("coalesced")
+                        .and_then(|c| c.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        touch.push_coalesced(
+                            point(Points(f(c, "pageX") as f32), Points(f(c, "pageY") as f32)),
+                            c.get("pressure")
+                                .and_then(|v| v.as_f64())
+                                .map_or(touch.pressure, |v| v.clamp(0.0, 1.0) as f32),
+                            f(c, "tiltX") as f32,
+                            f(c, "tiltY") as f32,
+                            f(c, "time"),
+                        );
+                    }
+                    touch
                 })
                 .collect()
         })
@@ -1509,6 +1809,7 @@ pub unsafe extern "C" fn nsh_touch(ptr: *const u8, len: usize) -> f64 {
                 alt: on("alt"),
                 shift: on("shift"),
                 cmd: on("platform"),
+                alt_graph: false,
             }
         },
         activated: value
@@ -1573,6 +1874,7 @@ pub extern "C" fn nsh_key(key: u32, modifiers: u32, focus: u32, repeat: u32) -> 
             alt: modifiers & 2 != 0,
             shift: modifiers & 4 != 0,
             cmd: modifiers & 8 != 0,
+            alt_graph: false,
         },
         key,
     };
@@ -1608,14 +1910,113 @@ pub extern "C" fn nsh_key_command(id: u32) -> f64 {
     })
 }
 
+/// The keymap's modifiers of `nsh_key`'s and [`nsh_key_typed`]'s bits: 1
+/// Ctrl, 2 Alt, 4 Shift, 8 Meta, 16 AltGraph (`getModifierState`).
+fn key_modifiers(bits: u32) -> Modifiers {
+    Modifiers {
+        ctrl: bits & 1 != 0,
+        alt: bits & 2 != 0,
+        shift: bits & 4 != 0,
+        cmd: bits & 8 != 0,
+        alt_graph: bits & 16 != 0,
+    }
+}
+
+/// [`nsh_key_typed`]'s answer from `keymap`: the binding of typed
+/// characters `text` fires, -1 for none, -2 for a held key's repeat.
+fn typed_match(
+    keymap: &Keymap,
+    text: &str,
+    modifiers: u32,
+    focus: u32,
+    repeat: bool,
+    apple: bool,
+) -> f64 {
+    let mut key_focus = nsh_core::keymap::KeyFocus::default();
+    key_focus.editing = focus & 1 != 0;
+    key_focus.control = focus & 2 != 0;
+    let found = keymap.find_typed(
+        nsh_core::ROOT_ID,
+        text,
+        key_modifiers(modifiers),
+        key_focus,
+        repeat,
+        apple,
+    );
+    match found {
+        KeyMatch::Fire(id) => id as f64,
+        KeyMatch::Held => -2.0,
+        KeyMatch::None | KeyMatch::Notify(_) => -1.0,
+    }
+}
+
+/// Whether the app's shortcuts take typed characters (a list's typeahead,
+/// [`Keymap::takes_typed`]): 1 when they do, so JS asks [`nsh_key_typed`]
+/// about a printable key no binding took.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_key_takes_typed() -> u32 {
+    KEYMAP.with(|k| k.borrow().as_ref().is_some_and(|k| k.takes_typed())) as u32
+}
+
+/// Matches the text a key no binding took types (`KeyboardEvent.key` of a
+/// printable key, in its case and layout; never while an input method
+/// composes) against the app's bindings of typed characters
+/// ([`Keymap::find_typed`]): `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8
+/// Meta, 16 AltGraph, `focus` as [`nsh_key`]'s, `apple` for an Apple
+/// keyboard (Option types characters). Returns the binding that fires, -1
+/// for none (the key goes on) or -2 for a held key's repeat (consumed).
+/// JS reports a firing one with [`nsh_key_typed_command`].
+///
+/// # Safety
+///
+/// `text..text + text_len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_key_typed(
+    text: *const u8,
+    text_len: usize,
+    modifiers: u32,
+    focus: u32,
+    repeat: u32,
+    apple: u32,
+) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let text = unsafe { string(text, text_len) };
+    KEYMAP.with(|k| {
+        k.borrow().as_ref().map_or(-1.0, |k| {
+            typed_match(k, &text, modifiers, focus, repeat != 0, apple != 0)
+        })
+    })
+}
+
+/// Binding `id` of typed characters took `text` ([`nsh_key_typed`]): the
+/// root's `onKeyCommand`, with the id and the text
+/// ([`nsh_core::keymap::typed_payload`]).
+///
+/// # Safety
+///
+/// `text..text + text_len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_len: usize) -> f64 {
+    // SAFETY: guaranteed by the caller.
+    let text = unsafe { string(text, text_len) };
+    send(|app| {
+        app.control.dispatch_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            nsh_core::keymap::typed_payload(id, &text),
+        )
+    })
+}
+
 /// A key transition the browser reported on view `id` (`down`: a press, not
 /// a release): its canonical shortcut key [`key_of`] takes from
 /// `stroke` (the page's `keyCode`; all ones for none) for matching
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta and `repeat` for an
-/// auto-repeat.
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
+/// page's time origin, the clock of the touches' time).
 ///
 /// The core builds the event, decides from the mounted `captureKeys` rules
 /// of `id` and its enabled ancestors whether the policy took this
@@ -1644,6 +2045,7 @@ pub unsafe extern "C" fn nsh_key_event(
     code_len: usize,
     modifiers: u32,
     repeat: u32,
+    time: f64,
 ) -> f64 {
     // SAFETY: guaranteed by the caller.
     let key = unsafe { string(key, key_len) };
@@ -1654,6 +2056,7 @@ pub unsafe extern "C" fn nsh_key_event(
         alt: modifiers & 2 != 0,
         shift: modifiers & 4 != 0,
         cmd: modifiers & 8 != 0,
+        alt_graph: false,
     };
     let stroke = key_of(stroke).map(|key| Keystroke { key, modifiers });
     let mut event = nsh_core::keyboard::KeyEvent::default();
@@ -1661,6 +2064,7 @@ pub unsafe extern "C" fn nsh_key_event(
     event.code = nsh_core::element::SharedString::from(code);
     event.modifiers = modifiers;
     event.repeat = repeat != 0;
+    event.timestamp = time;
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {
@@ -1783,6 +2187,16 @@ pub extern "C" fn nsh_scroll_ended(id: u32) -> f64 {
     send(|app| app.animation.scroll_ended(id))
 }
 
+/// Registered native component `id` sized itself (`ctx.setSize` in
+/// `nsh.js`): the size its style leaves open.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_component_size(id: u32, width: f32, height: f32) -> f64 {
+    send(|app| {
+        app.control
+            .set_component_size(id, Size::new(Points(width), Points(height)))
+    })
+}
+
 /// The user zoomed zoomable scroll view `id` to `scale` (reported before
 /// the offset it scrolled to).
 #[unsafe(no_mangle)]
@@ -1791,10 +2205,20 @@ pub extern "C" fn nsh_zoom(id: u32, scale: f32) -> f64 {
 }
 
 /// A drag on a view with native pan values (`phase`: 0 start, 1 move, 2
-/// end), translated `(tx, ty)` since it began, at velocity `(vx, vy)`
-/// points per second.
+/// end, 3 cancelled), translated `(tx, ty)` since it began at `(ox, oy)`
+/// in the root, at velocity `(vx, vy)` points per second.
 #[unsafe(no_mangle)]
-pub extern "C" fn nsh_pan(id: u32, phase: u32, tx: f32, ty: f32, vx: f32, vy: f32) -> f64 {
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nsh_pan(
+    id: u32,
+    phase: u32,
+    tx: f32,
+    ty: f32,
+    vx: f32,
+    vy: f32,
+    ox: f32,
+    oy: f32,
+) -> f64 {
     send(|app| {
         match phase {
             0 => app.animation.pan_began(id),
@@ -1806,8 +2230,10 @@ pub extern "C" fn nsh_pan(id: u32, phase: u32, tx: f32, ty: f32, vx: f32, vy: f3
             ffi::submit(&out.finish());
         }
         let (value_x, value_y) = app.animation.pan_values(id);
+        let origin = point(Points(ox), Points(oy));
         let payload = if phase == 3 {
             EventPayload::PanCancelled {
+                origin,
                 translation: point(Points(tx), Points(ty)),
                 velocity_x: vx,
                 velocity_y: vy,
@@ -1816,6 +2242,7 @@ pub extern "C" fn nsh_pan(id: u32, phase: u32, tx: f32, ty: f32, vx: f32, vy: f3
             }
         } else {
             EventPayload::Pan {
+                origin,
                 translation: point(Points(tx), Points(ty)),
                 velocity_x: vx,
                 velocity_y: vy,
@@ -2014,4 +2441,34 @@ pub extern "C" fn nsh_set_dark(dark: u32) -> f64 {
         };
         app.control.set_environment(app.environment);
     })
+}
+
+// The TSX runtime exports its own `nsh_part_*` gates (`base_parts!`).
+#[cfg(all(feature = "rust-parts", feature = "base-full"))]
+compile_error!("`rust-parts` is for a Rust app's runtime, without `base-full`");
+
+#[cfg(test)]
+mod typed_key_tests {
+    use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
+
+    use super::typed_match;
+
+    #[test]
+    fn a_printable_key_goes_to_the_bindings_of_typed_characters() {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        let table =
+            Keymap::new(vec![]).with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
+        // Shift's capital and another layout's letters, in their case.
+        assert_eq!(typed_match(&table, "A", 4, 0, false, false), 9.0);
+        assert_eq!(typed_match(&table, "é", 0, 0, false, false), 9.0);
+        assert_eq!(typed_match(&table, "ж", 0, 0, false, false), 9.0);
+        // AltGr's Ctrl+Alt types; Ctrl+Alt alone does not.
+        assert_eq!(typed_match(&table, "@", 1 | 2 | 16, 0, false, false), 9.0);
+        assert_eq!(typed_match(&table, "@", 1 | 2, 0, false, false), -1.0);
+        // Option types on an Apple keyboard.
+        assert_eq!(typed_match(&table, "ø", 2, 0, false, true), 9.0);
+        // Not while a field edits, nor a held key's repeat.
+        assert_eq!(typed_match(&table, "a", 0, 1, false, false), -1.0);
+        assert_eq!(typed_match(&table, "a", 0, 0, true, false), -2.0);
+    }
 }

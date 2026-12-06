@@ -38,10 +38,13 @@
 //! (`role="alert"`) is an assertive live region read whole, as a browser
 //! reads ARIA's: as it appears and when its content changes, once the
 //! batch is in ([`batch_applied`]), unless the app announced the same text
-//! in that batch;
-//! `AXPress` presses a view that takes presses, as Return does when it
-//! has the keyboard focus (`crate::input::accessibility_press`);
-//! `accessibilityActions` are not exposed.
+//! in that batch, or the batch deleted an alert that read it (the app
+//! rebuilt that alert under another parent: it moved);
+//! `AXPress` presses a view that takes presses, or performs its
+//! `activate` action, as Return does when it has the keyboard focus
+//! (`crate::input::accessibility_press`); `increment` and `decrement` are
+//! the element's `AXIncrement` and `AXDecrement`, and its other
+//! `accessibilityActions` are its custom actions ([`custom_actions`]).
 //!
 //! Every update is diffed against what was last given to AppKit
 //! ([`Applied`]): `ViewProps` also carries touch properties, and `Text`
@@ -58,15 +61,19 @@ use std::{
 
 use nsh_core::{
     Accessibility, AccessibilityRole as Role, AttributedText, Checked, EventKind, EventMask,
-    LiveRegion, MountBatch, Point, Points, ViewKind, ViewStyle, geometry::Axis,
-    scroll::reading_order,
+    EventPayload, LiveRegion, MountBatch, NodeId, PayloadValue, Point, Points, ViewKind, ViewStyle,
+    geometry::Axis, scroll::reading_order,
 };
-use objc2::{MainThreadOnly, Message, rc::Retained, runtime::AnyObject};
+use objc2::{
+    AnyThread, MainThreadOnly, Message, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, Bool},
+};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
-    NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityLayoutChangedNotification,
-    NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
-    NSAccessibilityPriorityLevel, NSAccessibilityUIElementsKey, NSView,
+    NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityCustomAction,
+    NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotificationWithUserInfo,
+    NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAccessibilityUIElementsKey, NSView,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSRect, NSString};
 
@@ -77,7 +84,7 @@ fn spoken(text: &AttributedText) -> std::borrow::Cow<'_, str> {
     if text.attachments.is_empty() {
         text.visible_text()
     } else {
-        std::borrow::Cow::Owned(text.copied_text(0..text.len_utf16()))
+        std::borrow::Cow::Owned(text.text_without_attachments(0..text.len_utf16()))
     }
 }
 
@@ -86,15 +93,106 @@ fn spoken(text: &AttributedText) -> std::borrow::Cow<'_, str> {
 /// outermost layer-backed view bridges back to window coordinates, also
 /// when the surface is embedded in another view.
 pub(crate) fn frame(view: &NSView) -> Option<NSRect> {
+    if let Some(layer) = leaf_layer(view) {
+        let size = view.frame().size;
+        let rect = NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), size);
+        return frame_in(view, &layer, rect);
+    }
     frame_of(view, view.layer()?.bounds())
+}
+
+/// The layer that shows `view` when it is a leaf (#2066): its layer in its
+/// parent's (a cell leaf's box, a text's content layer), with its origin at
+/// the view's. Its view's own layer is in no layer tree, so converting from
+/// it drops every ancestor's offset (#4314).
+fn leaf_layer(view: &NSView) -> Option<Retained<objc2_quartz_core::CALayer>> {
+    NshView::from_ns(view)
+        .filter(NshView::is_leaf_layer)
+        .and_then(|v| v.shown_layer())
+}
+
+/// `children` (AppKit's accessibility children of `view`) with `view`'s
+/// leaves (#2066), which are in no view hierarchy for AppKit to list.
+pub(crate) fn with_leaves(
+    view: &NshView,
+    children: Option<Retained<NSArray>>,
+) -> Option<Retained<NSArray>> {
+    if let Some(all) = view.mixed_children() {
+        // In their order: the AppKit children that are views of its
+        // children go where those are.
+        let kids: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
+        let mut out: Vec<Retained<AnyObject>> = Vec::with_capacity(kids.len() + all.len());
+        let mut used = vec![false; kids.len()];
+        for child in &all {
+            let ns: &NSView = child.ns();
+            if child.is_leaf_layer() {
+                out.push(AsRef::<AnyObject>::as_ref(child.ns()).retain());
+                continue;
+            }
+            for (i, k) in kids.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let inside = k
+                    .downcast_ref::<NSView>()
+                    .map(Message::retain)
+                    .or_else(|| text_spans::owner(k))
+                    .is_some_and(|v| v.isDescendantOf(ns));
+                if inside {
+                    used[i] = true;
+                    out.push(k.clone());
+                }
+            }
+        }
+        out.extend(
+            kids.iter()
+                .zip(used)
+                .filter(|(_, u)| !u)
+                .map(|(k, _)| k.clone()),
+        );
+        return Some(NSArray::from_retained_slice(&out));
+    }
+    let leaves = view.leaf_children();
+    if leaves.is_empty() {
+        return children;
+    }
+    let mut out: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
+    out.extend(
+        leaves
+            .iter()
+            .map(|l| AsRef::<AnyObject>::as_ref(l.ns()).retain()),
+    );
+    Some(NSArray::from_retained_slice(&out))
+}
+
+/// The view in the window hierarchy that `view` is drawn in: itself, or
+/// for a leaf (#2066), the parent whose layer its layer is in.
+fn hosting(view: &NSView) -> Retained<NSView> {
+    // A leaf's parent may be a leaf too (a cell's text, #2066).
+    let mut at = view.retain();
+    while let Some(parent) = NshView::from_ns(&at)
+        .filter(NshView::is_leaf_layer)
+        .and_then(|v| v.parent_view())
+    {
+        at = AsRef::<NSView>::as_ref(parent.ns()).retain();
+    }
+    at
 }
 
 /// A rectangle of a view in AppKit screen coordinates, including layer transforms.
 pub(crate) fn frame_of(view: &NSView, rect: NSRect) -> Option<NSRect> {
-    let window = view.window()?;
-    let layer = view.layer()?;
-    let mut outer = view.retain();
-    let mut parent = superview(view);
+    match leaf_layer(view) {
+        Some(layer) => frame_in(view, &layer, rect),
+        None => frame_in(view, &*view.layer()?, rect),
+    }
+}
+
+/// [`frame_of`] for a rectangle of `layer`, which shows `view`.
+fn frame_in(view: &NSView, layer: &objc2_quartz_core::CALayer, rect: NSRect) -> Option<NSRect> {
+    let host = hosting(view);
+    let window = host.window()?;
+    let mut outer = host.clone();
+    let mut parent = superview(&host);
     while let Some(view) = parent {
         parent = superview(&view);
         if view.layer().is_some() {
@@ -297,7 +395,13 @@ const MAX_NAME: usize = 1000;
 
 /// Appends the texts and labels of `view`'s content to `out`.
 fn gather_name(view: &NSView, out: &mut String) {
-    for child in view.subviews().iter() {
+    let leaves = NshView::from_ns(view)
+        .map(|v| v.leaf_children())
+        .unwrap_or_default();
+    let leaves = leaves
+        .iter()
+        .map(|l| AsRef::<NSView>::as_ref(l.ns()).retain());
+    for child in view.subviews().iter().chain(leaves) {
         if out.len() >= MAX_NAME {
             return;
         }
@@ -375,6 +479,8 @@ enum Ax {
     Toggle,
     Link,
     Text,
+    /// A text field.
+    TextField,
     Image,
     Group,
     Heading,
@@ -415,6 +521,8 @@ enum Ax {
     Dialog,
     /// An alert dialog (ARIA's `alertdialog`).
     AlertDialog,
+    /// The content of a tab (ARIA's `tabpanel`).
+    TabPanel,
     /// A view standing for the window's close button (`windowControl`).
     CloseButton,
     /// ... its minimize button.
@@ -499,12 +607,13 @@ struct Spec {
     grouped: bool,
 }
 
-/// The alerts to read once the batch being applied is in, and what was
-/// announced while it was applied.
+/// The alerts to read once the batch being applied is in, what was
+/// announced while it was applied, and what the alerts it deleted read.
 #[derive(Default)]
 struct Pending {
     alerts: Vec<NshView>,
     said: Vec<String>,
+    gone: Vec<String>,
 }
 
 thread_local! {
@@ -523,9 +632,11 @@ pub(crate) fn prepare(_batch: &MountBatch) {
 /// The batch is in: reads the alerts that appeared or changed in it,
 /// whole, now that their content is there too. An alert the app announced
 /// itself in the batch (its text, `announceForAccessibility`) is not read
-/// again.
+/// again, nor one that takes the place of an alert the batch deleted with
+/// the same text: the app moved it, rebuilding it under another parent in
+/// one update (a toast stack drawn in the topmost modal as one opens).
 pub(crate) fn batch_applied() {
-    let Pending { alerts, said } = PENDING.with_borrow_mut(std::mem::take);
+    let Pending { alerts, said, gone } = PENDING.with_borrow_mut(std::mem::take);
     let mut read: Vec<&NshView> = Vec::new();
     for alert in &alerts {
         if read.iter().any(|r| r.ns() == alert.ns()) || !is_shown(alert) {
@@ -535,9 +646,24 @@ pub(crate) fn batch_applied() {
         let Some((text, live)) = alert_text(alert) else {
             continue;
         };
-        if worth_reading(&text, &said) {
+        if worth_reading(&text, &said, &gone) {
             announce(alert.ns(), &text, priority(live));
         }
+    }
+}
+
+/// `MountItem::Delete`: an alert the batch deletes keeps what it read, for
+/// an alert it moved to ([`batch_applied`]).
+pub(crate) fn deleted(view: &NshView) {
+    if !ANY_ALERT.get()
+        || !view
+            .try_state()
+            .is_some_and(|s| s.props.accessibility.role == Role::Alert)
+    {
+        return;
+    }
+    if let Some((text, _)) = alert_text(view) {
+        PENDING.with_borrow_mut(|p| p.gone.push(text));
     }
 }
 
@@ -558,10 +684,10 @@ fn alert_text(alert: &NshView) -> Option<(String, LiveRegion)> {
 }
 
 /// Whether `text` is worth reading: not empty, nor what was already said
-/// in the batch.
-fn worth_reading(text: &str, said: &[String]) -> bool {
+/// in the batch, nor what an alert the batch deleted read (the alert moved).
+fn worth_reading(text: &str, said: &[String], gone: &[String]) -> bool {
     let text = text.trim();
-    !text.is_empty() && !said.iter().any(|s| s.trim() == text)
+    !text.is_empty() && !said.iter().chain(gone).any(|s| s.trim() == text)
 }
 
 /// Whether `view` is in a window with nothing around it hidden from
@@ -664,10 +790,45 @@ pub(crate) fn controlled(view: &NshView) -> Option<Retained<AnyObject>> {
         .map(|v| Retained::into_super(Retained::into_super(Retained::into_super(v.ns().retain()))))
 }
 
-/// What a combo box's field answers ([`combobox_field`]).
-pub(crate) struct ComboboxField {
+/// What an input's editor answers as the element of the input
+/// ([`editor_field`]).
+pub(crate) struct EditorField {
     /// The input's label.
     pub(crate) label: Option<Arc<str>>,
+    /// The input's hint.
+    pub(crate) help: Option<String>,
+    /// The input is disabled.
+    pub(crate) disabled: bool,
+    /// The input's content is invalid.
+    pub(crate) invalid: bool,
+}
+
+/// An input with no role, or a text box or combo box role: its editor
+/// (the field or text view that keeps the keyboard focus) is the element
+/// VoiceOver is on, with the input's name and state, as a web page's
+/// `<input>` is; the input view is no element of its own ([`base_role`]).
+pub(crate) fn editor_field(view: &NshView) -> Option<EditorField> {
+    let s = view.try_state()?;
+    let a = &s.props.accessibility;
+    if s.kind != ViewKind::Input || !editor_is_element(a.role) {
+        return None;
+    }
+    Some(EditorField {
+        label: a.label.clone(),
+        help: a.help_text(None),
+        disabled: a.state.disabled,
+        invalid: a.state.invalid,
+    })
+}
+
+/// Whether an input with `role` is exposed through its editor
+/// ([`editor_field`]) rather than through the input view.
+fn editor_is_element(role: Role) -> bool {
+    matches!(role, Role::None | Role::Textbox | Role::Combobox)
+}
+
+/// What a combo box's field answers ([`combobox_field`]).
+pub(crate) struct ComboboxField {
     /// Its list is open.
     pub(crate) expanded: bool,
     /// Its active descendant.
@@ -678,19 +839,17 @@ pub(crate) struct ComboboxField {
 
 /// An input that is a combo box (`role="combobox"`): its field, which
 /// keeps the keyboard focus, is the combo box VoiceOver is on, as WebKit's
-/// editable combo box is, and the input view is no element of its own
-/// ([`base_role`]).
+/// editable combo box is ([`editor_field`]).
 pub(crate) fn combobox_field(view: &NshView) -> Option<ComboboxField> {
-    let (label, expanded) = {
+    let expanded = {
         let s = view.try_state()?;
         let a = &s.props.accessibility;
         if s.kind != ViewKind::Input || a.role != Role::Combobox {
             return None;
         }
-        (a.label.clone(), a.state.expanded == Some(true))
+        a.state.expanded == Some(true)
     };
     Some(ComboboxField {
-        label,
         expanded,
         active: active_descendant(view),
         controls: controlled(view),
@@ -800,11 +959,13 @@ pub(crate) fn focus(view: &NshView) {
     if view.kind() == ViewKind::Input {
         crate::text_input::focus(view);
     } else if crate::input::is_key_stop(view)
-        && let Some(window) = view.ns().window()
+        && let Some(window) = view.key_window()
     {
-        window.makeFirstResponder(Some(view.ns()));
+        crate::popup::make_first_responder(&window, Some(view.ns()));
     }
-    let elements = NSArray::from_slice(&[AsRef::<AnyObject>::as_ref(view.ns())]);
+    // An input's element is its editor (`editor_field`).
+    let element = crate::text_input::accessibility_element(view);
+    let elements = NSArray::from_slice(&[AsRef::<AnyObject>::as_ref(&*element)]);
     // SAFETY: immutable AppKit constants; the user info holds the elements
     // VoiceOver moves to, as the notification documents.
     unsafe {
@@ -1031,6 +1192,152 @@ pub(crate) fn invalid(s: &ViewState) -> bool {
     s.access.ax.invalid
 }
 
+/// Whether `name` is one of the standard actions this backend performs
+/// itself: `activate` is `AXPress`, and `increment` / `decrement` are
+/// `AXIncrement` / `AXDecrement`. Other names are custom actions.
+fn is_standard_action(name: &str) -> bool {
+    matches!(name, "activate" | "increment" | "decrement")
+}
+
+/// Whether the view offers `name` to assistive technologies: it declares
+/// it and is not disabled.
+pub(crate) fn offers(view: &NshView, name: &str) -> bool {
+    view.try_state().is_some_and(|s| {
+        !s.props.accessibility.state.disabled
+            && s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == name)
+    })
+}
+
+/// Performs the action `name` the view declares, if it is enabled: reports
+/// it to the app with `onAccessibilityAction`. True when the view declares
+/// it, whether or not it is enabled, so that a disabled element does not
+/// fall through to AppKit's own handling of the event.
+pub(crate) fn perform_named(view: &NshView, name: &str) -> bool {
+    let (declared, disabled) = match view.try_state() {
+        Some(s) => (
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == name),
+            s.props.accessibility.state.disabled,
+        ),
+        None => return false,
+    };
+    if !declared {
+        return false;
+    }
+    if !disabled && let Some(surface) = view.surface() {
+        send_action(&surface, view.id(), name);
+    }
+    true
+}
+
+/// Sends `onAccessibilityAction` with `name` for `id`.
+pub(crate) fn send_action(surface: &crate::surface::Surface, id: NodeId, name: &str) {
+    surface.event(
+        id,
+        EventKind::AccessibilityAction,
+        EventPayload::Map(vec![("actionName", PayloadValue::Str(name.to_owned()))]),
+    );
+}
+
+/// The view's custom actions: its `accessibilityActions` other than the
+/// standard ones ([`is_standard_action`]), each named by its `label` (or
+/// its name) in VoiceOver's actions rotor.
+///
+/// The handler reports the action's declared name, not the label, so a
+/// label that follows the app's language changes while the name its
+/// `onAccessibilityAction` hears stays. It holds the surface weakly, so the
+/// view and its actions do not keep the surface alive.
+pub(crate) fn custom_actions(
+    view: &NshView,
+) -> Option<Retained<NSArray<NSAccessibilityCustomAction>>> {
+    let state = view.try_state()?;
+    let surface = view.surface().map(|s| std::rc::Rc::downgrade(&s));
+    let id = state.id;
+    let actions: Vec<Retained<NSAccessibilityCustomAction>> = state
+        .props
+        .accessibility
+        .actions
+        .iter()
+        .filter(|action| !is_standard_action(&action.name))
+        .map(|action| {
+            let name = action.name.clone();
+            let label = NSString::from_str(action.label.as_deref().unwrap_or(&action.name));
+            let surface = surface.clone();
+            let handler: block2::RcBlock<dyn Fn() -> Bool> = block2::RcBlock::new(move || {
+                let sent = surface
+                    .as_ref()
+                    .and_then(std::rc::Weak::upgrade)
+                    .is_some_and(|surface| {
+                        send_action(&surface, id, &name);
+                        true
+                    });
+                Bool::from(sent)
+            });
+            let handler: &block2::DynBlock<dyn Fn() -> Bool> = &handler;
+            // AppKit copies the block; the label is an NSString and the
+            // handler matches the block's documented signature.
+            NSAccessibilityCustomAction::initWithName_handler(
+                NSAccessibilityCustomAction::alloc(),
+                &label,
+                Some(handler),
+            )
+        })
+        .collect();
+    (!actions.is_empty()).then(|| NSArray::from_retained_slice(&actions))
+}
+
+/// AppKit's action names for a view, with `AXPress`, `AXIncrement` and
+/// `AXDecrement` added while it offers those actions (its role may not
+/// suggest them: an image that steps through its points).
+pub(crate) fn action_names(
+    view: &NshView,
+    names: Retained<NSArray<NSString>>,
+) -> Retained<NSArray<NSString>> {
+    let mut names = names;
+    let (increment, decrement, activate) = match view.try_state() {
+        Some(s) if !s.props.accessibility.state.disabled => (
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == "increment"),
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == "decrement"),
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == "activate"),
+        ),
+        _ => return names,
+    };
+    // SAFETY: immutable AppKit action names.
+    let standard = unsafe {
+        [
+            (increment, objc2_app_kit::NSAccessibilityIncrementAction),
+            (decrement, objc2_app_kit::NSAccessibilityDecrementAction),
+            (activate, objc2_app_kit::NSAccessibilityPressAction),
+        ]
+    };
+    for (add, name) in standard {
+        if add && !names.iter().any(|existing| existing.isEqualToString(name)) {
+            // SAFETY: an array of action names, which are strings.
+            names = unsafe { msg_send![&*names, arrayByAddingObject: name] };
+        }
+    }
+    names
+}
+
 /// The value as it compares: which kind of value AppKit was given, and its
 /// contents — without the description (`apply` compares that next to it).
 ///
@@ -1076,6 +1383,7 @@ fn ax_role(role: Ax) -> (Option<Retained<NSString>>, Option<Retained<NSString>>)
             ),
             Ax::Link => (constant(NSAccessibilityLinkRole), None),
             Ax::Text => (constant(NSAccessibilityStaticTextRole), None),
+            Ax::TextField => (constant(NSAccessibilityTextFieldRole), None),
             Ax::Image => (constant(NSAccessibilityImageRole), None),
             Ax::Group => (constant(NSAccessibilityGroupRole), None),
             // WebKit's role for headings, which VoiceOver's rotor lists.
@@ -1149,6 +1457,8 @@ fn ax_role(role: Ax) -> (Option<Retained<NSString>>, Option<Retained<NSString>>)
                 constant(NSAccessibilityGroupRole),
                 named("AXApplicationAlertDialog"),
             ),
+            // As AccessKit (and WebKit) map ARIA's `tabpanel`.
+            Ax::TabPanel => (constant(NSAccessibilityGroupRole), named("AXTabPanel")),
             // As an option: AppKit's outline rows need the outline's rows
             // and columns; an item of a tree is static text that reports
             // its expanded state and its disclosure level.
@@ -1266,8 +1576,13 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::None => match kind {
             ViewKind::Text => Ax::Text,
             ViewKind::Image if a.label.is_some() => Ax::Image,
+            // The input's editor is its element (`editor_field`).
+            ViewKind::Input => Ax::Generic,
             _ if a.accessible == Some(false) => Ax::Generic,
-            _ if pressable => Ax::Button,
+            // An input that hears presses (a combobox's) is still its
+            // field, which is the text field VoiceOver reads, not a
+            // button around it.
+            _ if pressable && kind != ViewKind::Input => Ax::Button,
             ViewKind::Scroll => Ax::ScrollArea,
             _ if a.label.is_some() || a.accessible == Some(true) => Ax::Group,
             _ => Ax::Generic,
@@ -1275,6 +1590,9 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::Button | Role::ImageButton | Role::KeyboardKey => Ax::Button,
         Role::Link => Ax::Link,
         Role::Search => Ax::Search,
+        // The input's editor is the text field (`editor_field`).
+        Role::Textbox if kind == ViewKind::Input => Ax::Generic,
+        Role::Textbox => Ax::TextField,
         Role::Image => Ax::Image,
         Role::Text => Ax::Text,
         Role::Adjustable => Ax::Slider,
@@ -1282,7 +1600,7 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::Summary => Ax::Status,
         Role::Alert => Ax::Alert,
         Role::Checkbox => Ax::CheckBox,
-        // An input's field is the combo box (`combobox_field`).
+        // An input's field is the combo box (`editor_field`).
         Role::Combobox if kind == ViewKind::Input => Ax::Generic,
         Role::Combobox => Ax::ComboBox,
         Role::Menu => Ax::Menu,
@@ -1314,6 +1632,7 @@ fn base_role(a: &Accessibility, kind: ViewKind, pressable: bool) -> Ax {
         Role::TreeItem => Ax::TreeItem,
         Role::Dialog => Ax::Dialog,
         Role::AlertDialog => Ax::AlertDialog,
+        Role::TabPanel => Ax::TabPanel,
     }
 }
 
@@ -1393,10 +1712,20 @@ mod tests {
     #[test]
     fn an_alert_the_app_announced_in_the_same_batch_is_not_read_twice() {
         let said = ["Saved".to_owned()];
-        assert!(!worth_reading("Saved", &said));
-        assert!(!worth_reading(" Saved\n", &said));
-        assert!(worth_reading("Could not save", &said));
-        assert!(!worth_reading("  ", &[]));
+        assert!(!worth_reading("Saved", &said, &[]));
+        assert!(!worth_reading(" Saved\n", &said, &[]));
+        assert!(worth_reading("Could not save", &said, &[]));
+        assert!(!worth_reading("  ", &[], &[]));
+    }
+
+    #[test]
+    fn an_alert_moved_to_another_parent_is_not_read_again() {
+        // The batch deleted an alert that read "Saved" and made one that
+        // reads it under another parent: the app rebuilt it there.
+        let gone = ["Saved ".to_owned()];
+        assert!(!worth_reading("Saved", &[], &gone));
+        // Another alert in its place is read.
+        assert!(worth_reading("Could not save", &[], &gone));
     }
 
     #[test]
@@ -1419,6 +1748,12 @@ mod tests {
         assert_eq!(role_for(&labelled, ViewKind::Image, false), Ax::Image);
         assert_eq!(role_for(&labelled, ViewKind::View, false), Ax::Group);
         assert_eq!(role_for(&labelled, ViewKind::View, true), Ax::Button);
+        // An input that hears presses is no button around its field.
+        assert_eq!(role_for(&none, ViewKind::Input, true), Ax::Generic);
+        assert_eq!(
+            role_for(&labelled, ViewKind::Input, true),
+            role_for(&labelled, ViewKind::Input, false)
+        );
         assert_eq!(
             role_for(&with_role(Role::Header), ViewKind::Text, false),
             Ax::Heading
@@ -1434,6 +1769,10 @@ mod tests {
         assert_eq!(
             role_for(&with_role(Role::Option), ViewKind::View, true),
             Ax::Option
+        );
+        assert_eq!(
+            role_for(&with_role(Role::Textbox), ViewKind::View, false),
+            Ax::TextField
         );
     }
 
@@ -1484,6 +1823,27 @@ mod tests {
             ..Default::default()
         };
         assert!(spec_for(&invalid, ViewKind::View, false, None, false).invalid);
+        // A labelled input is its editor's element, not one of its own
+        // (`editor_field`), with no role or a text box's.
+        for role in [Role::None, Role::Textbox, Role::Combobox] {
+            let input = Accessibility {
+                role,
+                ..invalid.clone()
+            };
+            assert_eq!(
+                spec_for(&input, ViewKind::Input, false, None, false).role,
+                Ax::Generic,
+                "{role:?}"
+            );
+        }
+        let textbox = Accessibility {
+            role: Role::Textbox,
+            ..invalid.clone()
+        };
+        assert_eq!(
+            spec_for(&textbox, ViewKind::View, false, None, false).role,
+            Ax::TextField
+        );
 
         let value = AccessibilityValue {
             min: Some(0.0),
@@ -1547,6 +1907,7 @@ mod tests {
             (Role::MenuItemRadio, Ax::MenuItem),
             (Role::Dialog, Ax::Dialog),
             (Role::AlertDialog, Ax::AlertDialog),
+            (Role::TabPanel, Ax::TabPanel),
         ] {
             assert_eq!(role_for(&with_role(role), ViewKind::View, false), ax);
         }

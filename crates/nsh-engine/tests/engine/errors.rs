@@ -56,7 +56,6 @@ fn config(bundle: Bundle, limits: nsh_engine::Limits) -> EngineConfig {
         clipboard: None,
         host: Default::default(),
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,
@@ -147,7 +146,6 @@ fn first_error(bundle: Bundle) -> String {
         clipboard: None,
         host: Default::default(),
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,
@@ -198,6 +196,44 @@ fn published_bytecode_keeps_positions_for_the_source_map() {
     let error = first_error(unsafe { Bundle::bytecode(stripped) }.with_source_map(map));
     assert!(error.contains("Error: boom"), "{error}");
     assert!(!error.contains("App.tsx:5:"), "{error}");
+}
+
+/// QuickJS counts stack columns in UTF-8 bytes, source maps in UTF-16
+/// units: non-ASCII text earlier on a minified line must not move the
+/// reported position to later source (a CJK label ahead of the throw used
+/// to report the next function's line).
+#[test]
+fn non_ascii_text_keeps_minified_positions() {
+    let bundle = bundle_app(
+        "non-ascii-errors",
+        true,
+        "import { mount, View } from \"nsh\";\n\
+         const label: string = \"点按钮触发错误，事件发往错误上报平台项目二\";\n\
+         function fail(): void {\n\
+         \x20 console.log(\"已抛出未捕获异常，等待错误上报平台收件\");\n\
+         \x20 throw new Error(label);\n\
+         }\n\
+         function later(): string {\n\
+         \x20 return label.slice(1) + String(Date.now());\n\
+         }\n\
+         setTimeout(fail, 0);\n\
+         mount(() => <View>{later()}</View>);\n",
+    );
+    let map = bundle.source_map.clone().expect("source map");
+    let bytecode = nsh_js::compile_bytecode(&bundle.code, nsh_js::Strip::Source).unwrap();
+    // SAFETY: compiled just now by this runtime.
+    let error =
+        first_error(unsafe { Bundle::bytecode(bytecode.clone()) }.with_source_map(map.clone()));
+    assert!(error.contains("App.tsx:5:"), "wrong position: {error}");
+
+    // A stack reported without the map, mapped later (`nsh symbolicate`).
+    // SAFETY: as above.
+    let raw = first_error(unsafe { Bundle::bytecode(bytecode) });
+    let mapped = nsh_engine::symbolicate(&map, &raw);
+    assert!(
+        mapped.contains("App.tsx:5:"),
+        "wrong position: {raw} -> {mapped}"
+    );
 }
 
 /// An unhandled rejection is logged with its stack mapped to the app's

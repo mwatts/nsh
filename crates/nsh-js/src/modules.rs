@@ -116,6 +116,7 @@ pub(crate) struct NativeModule {
 const NSH: &[Item] = &[
     crate::env::TOKEN_EXPORT,
     crate::env::SET_THEME_EXPORT,
+    crate::env::SET_SNAP_TO_WINDOW_MARGIN_EXPORT,
     crate::env::APP_INFO_EXPORT,
     (
         "signal",
@@ -193,7 +194,7 @@ const NSH: &[Item] = &[
         "mount",
         Export::Function(dom::mount, 2),
         Ts::function(
-            "Renders `app` into the surface; returns a function that removes it.",
+            "Renders `app` as the app root. On the desktops `app` declares its windows with\n`<Window>` (a plain root or no window is an error); off them it renders the app's one\nsurface. Returns a function that removes it.",
             &["<P extends object>(app: Component<P>, props?: P): () => void"],
         ),
     ),
@@ -474,7 +475,7 @@ pub(crate) const MODULES: &[NativeModule] = &[
         exports: crate::i18n::EXPORTS,
         also: &[],
         moved_to: None,
-        types: "",
+        types: decl!(crate::i18n::TYPES),
     },
     NativeModule {
         name: "nsh/mobile",

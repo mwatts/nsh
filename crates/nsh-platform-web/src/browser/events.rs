@@ -139,6 +139,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ("modifiers", modifiers(&event.modifiers)?),
             ("repeat", boolean(event.repeat)),
             ("defaultPrevented", boolean(event.default_prevented)),
+            ("timestamp", number(event.timestamp)),
         ])?,
         EventPayload::Wheel(w) => {
             let (dx, dy) = w.delta.xy();
@@ -166,6 +167,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
         EventPayload::FileDrop(uris) => object([
             ("uris", strings(uris)?),
             ("mimeTypes", strings(&file_mime_types(uris))?),
+            ("files", Value::array(Vec::new())?),
         ])?,
         EventPayload::FileDropAt {
             uris,
@@ -173,27 +175,77 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
         } => object([
             ("uris", strings(uris)?),
             ("mimeTypes", strings(&file_mime_types(uris))?),
+            ("files", Value::array(Vec::new())?),
             ("pagePosition", point(*page_position)?),
+        ])?,
+        // `PickedFile`s: each read one's `File` shares the dropped bytes.
+        EventPayload::FileContents(drop) => {
+            let mut files = Vec::new();
+            for file in &drop.files {
+                let read = file.status != nsh_core::picker::PickedStatus::TooLarge;
+                let js_file = if read {
+                    Value(
+                        host.new_file(&file.data, &file.mime, &file.name, file.last_modified)?
+                            .0[0] as u32,
+                    )
+                } else {
+                    Value(1)
+                };
+                files.push(object([
+                    ("file", js_file),
+                    ("name", Value::string(&file.name)?),
+                    ("type", Value::string(&file.mime)?),
+                    ("size", number(file.len as f64)),
+                    (
+                        "status",
+                        Value::string(if read { "read" } else { "tooLarge" })?,
+                    ),
+                ])?);
+            }
+            let out = object([
+                ("uris", strings(&[])?),
+                ("mimeTypes", strings(&drop.mime_types)?),
+                ("files", Value::array(files)?),
+            ])?;
+            if let Some(at) = drop.page_position {
+                out.set("pagePosition", &point(at)?)?;
+            }
+            out
+        }
+        EventPayload::TextDrop(drop) => object([
+            ("text", Value::string(&drop.text)?),
+            ("html", Value::string(&drop.html)?),
+            ("pagePosition", point(drop.page_position)?),
         ])?,
         EventPayload::Paste(paste) => {
             let mut files = Vec::new();
             for file in &paste.files {
-                let data = nsh_core::ImageData::new(file.data.clone());
                 files.push(Value(
-                    host.new_file(&data, &file.mime, &file.name, None)?.0[0] as u32,
+                    host.file(&file.data, &file.mime, &file.name, None)?.0[0] as u32,
                 ));
             }
+            let too_large = paste
+                .too_large
+                .iter()
+                .map(|file| {
+                    object([
+                        ("name", Value::string(&file.name)?),
+                        ("type", Value::string(&file.mime)?),
+                        ("size", number(file.len as f64)),
+                    ])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             object([
                 ("text", Value::string(&paste.text)?),
                 ("html", Value::string(&paste.html)?),
                 ("files", Value::array(files)?),
+                ("tooLarge", Value::array(too_large)?),
                 ("uris", strings(&paste.uris)?),
             ])?
         }
         EventPayload::Picked { id, .. }
         | EventPayload::FileRequest { id, .. }
         | EventPayload::CanvasImage { id, .. }
-        | EventPayload::Speech { id, .. }
         | EventPayload::Audio { id, .. } => object([("id", number(*id))])?,
         EventPayload::Native { name, data } => object([
             ("name", Value::string(name)?),
@@ -221,6 +273,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             object([("lines", Value::array(values)?)])?
         }
         EventPayload::Pan {
+            origin,
             translation,
             velocity_x,
             velocity_y,
@@ -228,6 +281,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             value_y,
         }
         | EventPayload::PanCancelled {
+            origin,
             translation,
             velocity_x,
             velocity_y,
@@ -239,6 +293,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                     "cancelled",
                     boolean(matches!(payload, EventPayload::PanCancelled { .. })),
                 ),
+                ("origin", point(*origin)?),
                 ("translation", point(*translation)?),
                 (
                     "velocity",
@@ -285,6 +340,28 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                     ("pressure", number(p.pressure)),
                     ("tiltX", number(p.tilt_x)),
                     ("tiltY", number(p.tilt_y)),
+                    ("eraser", boolean(p.eraser)),
+                    ("barrel", boolean(p.barrel)),
+                    (
+                        "coalesced",
+                        Value::array(
+                            p.coalesced
+                                .iter()
+                                .map(|c| {
+                                    object([
+                                        ("pageX", number(c.page.x.0)),
+                                        ("pageY", number(c.page.y.0)),
+                                        ("locationX", number(c.location.x.0)),
+                                        ("locationY", number(c.location.y.0)),
+                                        ("pressure", number(c.pressure)),
+                                        ("tiltX", number(c.tilt_x)),
+                                        ("tiltY", number(c.tilt_y)),
+                                        ("timestamp", number(c.timestamp)),
+                                    ])
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        )?,
+                    ),
                 ])?);
             }
             object([

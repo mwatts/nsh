@@ -116,20 +116,48 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
     Ok(())
 }
 
+/// Warns when the app's `locales/` directory has missing keys or mismatched
+/// `%{name}` placeholders across locales, or cannot be read.
+pub(crate) fn warn_locales(entry: &Path) {
+    let app = nsh_bundler::app_dir::app_dir_of(entry);
+    match nsh_i18n::read_translations(&app) {
+        Ok(translations) => {
+            for warning in nsh_bundler::translation_warnings(&translations) {
+                crate::ui::warn(warning);
+            }
+        }
+        Err(err) => crate::ui::warn(err),
+    }
+}
+
 /// Checks the crates of `app` with `cargo check --all-targets` (their
 /// tests and examples too), each in its own directory, so it builds in the
 /// workspace and target directory `cargo` there uses; fails on the first
 /// with errors, showing cargo's output.
 pub(crate) fn cargo_check(app: &RustApp) -> anyhow::Result<()> {
     // nshm (`nsh add`) are checked by their authors: only the
-    // app's own crates, not those checked out in the cache.
-    let cache = cache().ok();
+    // app's own crates, not those installed in `~/.nsh/nshms`, nor the
+    // nshm its crates depend on through Cargo, which they check.
+    let installed = nsh_bundler::nshm::installed_dir();
     for krate in app.crates() {
-        if cache.as_ref().is_some_and(|c| krate.dir().starts_with(c)) {
+        if !krate.is_listed()
+            || installed
+                .as_ref()
+                .is_some_and(|c| krate.dir().starts_with(c))
+        {
             continue;
         }
         let mut cmd = krate.cargo("check");
         cmd.arg("--all-targets");
+        // An SVG the crate ships in its `assets/` makes its `assets!()`
+        // expand the core's `__require_svg!`, which fails the build
+        // without the core's `svg` feature: this `cargo check` runs in
+        // the crate's own directory, where the app's manifest decides the
+        // dependency's features, so `nsh` turns it on here, as it does
+        // for the generated describe and test crates.
+        if krate.ships_svgs() && krate.declares_nsh_core() {
+            cmd.args(["--features", "nsh-core/svg"]);
+        }
         crate::ui::cargo_as(&mut cmd, ["checking", "checked"], krate.package())?;
     }
     Ok(())
@@ -166,8 +194,10 @@ fn typescript() -> anyhow::Result<PathBuf> {
         "https://registry.npmjs.org/@typescript/typescript-{name}/-/typescript-{name}-{TYPESCRIPT}.tgz"
     );
     log::info!("downloading TypeScript {TYPESCRIPT} ({url})");
+    let agent: ureq::Agent = crate::self_update::download_config().build().into();
     let mut tarball = Vec::new();
-    ureq::get(&url)
+    agent
+        .get(&url)
         .call()
         .with_context(|| format!("download {url}"))?
         .into_body()

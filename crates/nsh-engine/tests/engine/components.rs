@@ -45,7 +45,7 @@ pub(crate) fn start_with(
 }
 
 /// The engine's configuration of [`start_with`]'s app.
-fn app_config(
+pub(crate) fn app_config(
     app: &str,
     environment: Environment,
     capabilities: Option<&str>,
@@ -108,7 +108,6 @@ fn app_config(
         clipboard: None,
         host: Default::default(),
         picker: None,
-        speech: None,
         audio: None,
         windows: None,
         login_item: None,
@@ -252,6 +251,80 @@ pub(crate) fn until(
 
 pub(crate) fn shows(batch: &MountBatch, wanted: &str) -> bool {
     text_ids(batch, wanted).is_some()
+}
+
+/// `key` as pressed in the window the table's bindings belong to (a
+/// binding made in the app root is app-wide).
+fn find_in_any(
+    keymap: &nsh_core::keymap::Keymap,
+    stroke: nsh_core::keymap::Keystroke,
+) -> nsh_core::keymap::KeyMatch {
+    let window = keymap
+        .bindings()
+        .iter()
+        .find_map(|binding| binding.window)
+        .unwrap_or(ROOT_ID);
+    keymap.find_in(window, stroke, false, false)
+}
+
+const RENAMED_ACTIONS: &str = r#"import { mount, signal, View } from "nsh";
+
+const chinese = signal(false);
+setTimeout(() => chinese.set(true), 50);
+
+mount(() => (
+  <View
+    testID="row"
+    style={{ width: 40, height: 40 }}
+    accessibilityActions={[{ name: "delete", label: chinese() ? "删除" : "Delete" }]}
+    onAccessibilityAction={() => {}}
+  />
+));
+"#;
+
+/// `accessibilityActions` follows its signals on the view it is mounted
+/// on: the label changes, the name and the view stay (the screen reader's
+/// focus with it).
+#[test]
+fn accessibility_actions_follow_their_signals_in_place() {
+    let (_engine, rx) = start(RENAMED_ACTIONS);
+    let labels = |batch: &MountBatch| -> Vec<(nsh_core::NodeId, Vec<_>)> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("row") => {
+                    Some((
+                        *id,
+                        props
+                            .accessibility
+                            .actions
+                            .iter()
+                            .map(|a| (a.name.to_string(), a.label.as_deref().map(str::to_owned)))
+                            .collect(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let renamed = |batch: &MountBatch| {
+        labels(batch)
+            .iter()
+            .any(|(_, a)| a.iter().any(|(_, l)| l.as_deref() == Some("删除")))
+    };
+    let batches = until(&rx, renamed);
+    let seen: Vec<_> = batches.iter().flat_map(labels).collect();
+    let delete = |label: &str| vec![("delete".to_owned(), Some(label.to_owned()))];
+    let (id, first) = seen.first().expect("the row's props").clone();
+    assert_eq!(first, delete("Delete"));
+    assert_eq!(seen.last(), Some(&(id, delete("删除"))), "{seen:?}");
+    let created = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter(|i| matches!(i, MountItem::Create { id: c, .. } if *c == id))
+        .count();
+    assert_eq!(created, 1, "the row was made again");
 }
 
 const KEYED_CHILDREN: &str = r#"import { mount, signal, Text } from "nsh";
@@ -487,6 +560,53 @@ fn unhandled_back_presses_go_back_natively_on((engine, rx): (Engine, Receiver<Mo
         1,
         "not handled: the platform goes back (a stack pops, or the app exits)"
     );
+}
+
+#[test]
+fn js_back_progress_listeners_follow_the_back_gesture() {
+    let (engine, rx) = start(BACK_PROGRESS);
+    let root_listens = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Events {
+                    id: ROOT_ID,
+                    events,
+                } => Some(events.contains(EventKind::BackProgress)),
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "step none"));
+    assert_eq!(root_listens(&first), Some(true), "the root listens");
+    let control = engine.control();
+    let step = |phase, progress, edge| {
+        nsh_core::BackProgressEvent::new(phase, nsh_core::geometry::Percentage(progress), edge)
+            .payload()
+    };
+    use nsh_core::{BackPhase, PanEdge};
+    let mut batches = Vec::new();
+    for (phase, progress, shown) in [
+        (BackPhase::Start, 0.0, "step start 0 left"),
+        (BackPhase::Move, 0.5, "step move 0.5 left"),
+        (BackPhase::End, 0.5, "step end 0.5 left"),
+    ] {
+        control.dispatch_event(
+            ROOT_ID,
+            EventKind::BackProgress,
+            step(phase, progress, Some(PanEdge::Left)),
+        );
+        batches = until(&rx, |b| shows(b, shown));
+        assert!(batches.iter().any(|b| shows(b, shown)), "{shown}");
+    }
+    // The listener stopped at the end: the root no longer listens.
+    if root_listens(&batches).is_none() {
+        batches.extend(until(&rx, |b| {
+            root_listens(std::slice::from_ref(b)).is_some()
+        }));
+    }
+    assert_eq!(root_listens(&batches), Some(false));
 }
 
 #[test]
@@ -905,7 +1025,7 @@ fn alert_dialogs_resolve_with_the_action_chosen() {
         });
         dialog.expect("a dialog")
     };
-    let answer = |dialog: &nsh_core::Dialog, index: f64| {
+    let answer = |dialog: &nsh_core::AlertDialogRequest, index: f64| {
         engine.control().dispatch_event(
             ROOT_ID,
             EventKind::Dialog,
@@ -1137,11 +1257,10 @@ setTimeout(async () => {
 mount(() => <Text>{shown()}</Text>);
 "#;
 
-/// A terminal decodes no images: `Image.getSize` and `prefetch` reject at
-/// once, coded, and no request reaches the platform (whose answer would
-/// never come).
+/// A terminal draws images: `Image.getSize` and `prefetch` ask it, as they
+/// ask every platform.
 #[test]
-fn image_queries_reject_at_once_in_a_terminal() {
+fn image_queries_reach_a_terminal() {
     let (_engine, rx) = start_in(
         IMAGE_IN_A_TERMINAL,
         Environment {
@@ -1149,23 +1268,26 @@ fn image_queries_reject_at_once_in_a_terminal() {
             ..Environment::default()
         },
     );
-    let wanted = "Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM | \
-                  Error ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
-    let mut asked = false;
-    let batches = until(&rx, |batch| {
-        asked |= batch.items.iter().any(|i| {
-            matches!(
-                i,
-                MountItem::Command {
-                    command: Command::ImageInfo { .. },
-                    ..
-                }
-            )
-        });
-        shows(batch, wanted)
+    let asked = |batch: &MountBatch| {
+        batch
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    MountItem::Command {
+                        command: Command::ImageInfo { .. },
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    let mut count = 0;
+    until(&rx, |batch| {
+        count += asked(batch);
+        count == 2
     });
-    assert!(batches.iter().any(|b| shows(b, wanted)));
-    assert!(!asked, "an image query reached a terminal");
 }
 
 const MEASURE: &str = r#"import { mount, signal, Scroll, Text, View, type ViewRef } from "nsh";
@@ -1248,10 +1370,10 @@ import { Clipboard } from "nsh";
 const shown = signal("waiting");
 setTimeout(async () => {
   const before = await Clipboard.hasText();
-  Clipboard.writeText("copied");
+  const written = await Clipboard.writeText("copied");
   const has = await Clipboard.hasText();
   const text = await Clipboard.readText();
-  shown.set(`${before} ${has} ${text}`);
+  shown.set(`${before} ${has} ${text} ${written}`);
 }, 0);
 
 mount(() => <Text>{shown()}</Text>);
@@ -1347,7 +1469,7 @@ fn the_clipboard_takes_text_with_its_html() {
 #[test]
 fn the_clipboard_round_trips_through_the_platform() {
     let (engine, rx) = start(CLIPBOARD);
-    let commands = serve_clipboard(&engine, &rx, "false true copied");
+    let commands = serve_clipboard(&engine, &rx, "false true copied requested");
     assert_eq!(
         commands,
         [
@@ -1481,7 +1603,7 @@ fn the_clipboard_needs_its_capability() {
         Some(r#"{ "clipboard": true }"#),
         None,
     );
-    serve_clipboard(&engine, &rx, "false true copied");
+    serve_clipboard(&engine, &rx, "false true copied requested");
 }
 
 const CLIPBOARD_IMAGE: &str = r#"import { mount, signal, Text } from "nsh";
@@ -1592,16 +1714,13 @@ setTimeout(async () => {
 mount(() => <Text>{shown()}</Text>);
 "#;
 
-/// Android's backend, and a platform built outside NSH that says so
-/// (`Environment::clipboard_images`), hold text only on the clipboard.
+/// A platform built outside NSH that says so
+/// (`Environment::clipboard_images`) holds text only on the clipboard.
 #[test]
 fn clipboard_images_are_unavailable_where_the_clipboard_holds_text_only() {
-    // Android by its OS alone, as an environment that names only the OS
-    // has it; a platform built outside NSH by what it says.
-    for (os, platform, clipboard_images) in [
-        (nsh_engine::Os::Android, None, None),
-        (nsh_engine::Os::Ios, Some("miniprogram"), Some(false)),
-    ] {
+    {
+        let (os, platform, clipboard_images) =
+            (nsh_engine::Os::Ios, Some("miniprogram"), Some(false));
         let (_engine, rx) = start_in(
             CLIPBOARD_IMAGE_TEXT_ONLY,
             Environment {
@@ -1635,6 +1754,37 @@ fn clipboard_images_are_unavailable_where_the_clipboard_holds_text_only() {
         assert!(batches.iter().any(|b| shows(b, wanted)), "{os:?} {wanted}");
         assert_eq!(commands, 0, "an image call reached the platform on {os:?}");
     }
+}
+
+/// Android's backend reads and writes clipboard images (`ClipboardReads.java`):
+/// its image calls reach the platform.
+#[test]
+fn android_clipboard_images_reach_the_platform() {
+    let (_engine, rx) = start_in(
+        CLIPBOARD_IMAGE_TEXT_ONLY,
+        Environment {
+            os: nsh_engine::Os::Android,
+            ..Environment::default()
+        },
+    );
+    let (mut wrote, mut read) = (false, false);
+    until(&rx, |batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::SetClipboardImage(_),
+                } => wrote = true,
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::ReadClipboardImage { .. },
+                } => read = true,
+                _ => {}
+            }
+        }
+        wrote && read
+    });
+    assert!(wrote && read, "writeImage {wrote}, readImage {read}");
 }
 
 const CLIPBOARD_REFUSED: &str = r#"import { mount, signal, Text } from "nsh";
@@ -1916,6 +2066,68 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
+const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+
+const shown = signal("");
+
+mount(() => (
+  <View>
+    <Input
+      testID="field"
+      pasteMaxSize={4}
+      onPaste={(e) =>
+        shown.set(
+          `read ${e.files.map((f) => `${f.name}:${f.size}`).join(",")} ` +
+            `unread ${e.tooLarge.map((f) => `${f.name}:${f.type}:${f.size}`).join(",")}`,
+        )
+      }
+    />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn pasted_files_past_the_inputs_limit_reach_js_unread() {
+    let (engine, rx) = start(PASTE_LIMIT);
+    let control = engine.control();
+    let mut field = None;
+    let mut config = None;
+    until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Input { id, config: c } = item {
+                field = Some(*id);
+                config = Some(c.clone());
+            }
+        }
+        field.is_some()
+    });
+    let field = field.expect("the field");
+    // The platform reads up to the limit before it reads a file.
+    assert_eq!(config.expect("its config").paste_max_size, Some(4));
+    let mut paste = nsh_core::PasteEvent::new("");
+    // Read, read but past the limit (a platform that could not tell its
+    // size first), and not read.
+    paste.files = vec![
+        nsh_core::PastedFile::new("a.txt", "text/plain", b"abcd".to_vec()),
+        nsh_core::PastedFile::new("b.txt", "text/plain", b"abcde".to_vec()),
+    ];
+    paste.too_large = vec![nsh_core::PastedFile::too_large(
+        "clip.mp4",
+        "video/mp4",
+        400_000_000,
+    )];
+    control.dispatch_event(
+        field,
+        EventKind::Paste,
+        EventPayload::Paste(Box::new(paste)),
+    );
+    let wanted = "read a.txt:4 unread clip.mp4:video/mp4:400000000,b.txt:text/plain:5";
+    let batches = until(&rx, |batch| shows(batch, wanted));
+    assert!(batches.iter().any(|b| shows(b, wanted)), "{wanted}");
+}
+
 const PICK: &str = r#"import { mount, signal, Text } from "nsh";
 import { Picker } from "nsh";
 
@@ -2180,10 +2392,13 @@ type Route = { name: string };
 const a = createNavStack<Route>([{ name: "home" }]);
 const b = createNavStack<Route>([{ name: "more" }]);
 const tab = signal<"a" | "b">("b");
-setTimeout(() => b.push({ name: "viewer" }), 30);
-setTimeout(() => tab.set("a"), 60);
-setTimeout(() => tab.set("b"), 90);
-setTimeout(() => b.pop(), 120);
+const steps = [
+  () => b.push({ name: "viewer" }),
+  () => tab.set("a"),
+  () => tab.set("b"),
+  () => b.pop(),
+];
+let step = 0;
 
 const page = (route: Route) => (
   <NavPage
@@ -2199,6 +2414,7 @@ const page = (route: Route) => (
 
 mount(() => (
   <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
     <View style={{ flex: 1, display: tab() === "a" ? "flex" : "none" }}>
       <NavStack state={a} style={{ flex: 1 }}>{page}</NavStack>
     </View>
@@ -2216,39 +2432,54 @@ mount(() => (
 fn the_page_shown_decides_the_orientations() {
     use nsh_core::{ModalConfig as M, platform::Os};
 
-    let (_engine, rx) = start_in(
+    let (engine, rx) = start_in(
         ORIENTATIONS,
         Environment {
             os: Os::Android,
             ..Environment::default()
         },
     );
-    let mut sent = Vec::new();
-    until(&rx, |batch| {
-        for item in &batch.items {
-            if let MountItem::Command {
-                id: ROOT_ID,
-                command: Command::Orientations(bits),
-            } = item
-            {
-                sent.push(*bits);
-            }
-        }
-        sent.len() >= 4
-    });
-    // Tab b shows a page with none (the home page with portrait is in the
-    // hidden tab): nothing sent. The viewer pushed: landscape. Tab a shown:
-    // its home page's portrait. Tab b again: the viewer's. Popped, with tab
-    // a hidden: the app's own.
+    let orientation = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Orientations(bits),
+        } => Some(*bits),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let next = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the step trigger");
     assert_eq!(
-        sent,
-        [
-            M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
-            M::PORTRAIT,
-            M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
-            0,
-        ]
+        first.items.iter().find_map(orientation),
+        None,
+        "the hidden page does not set portrait"
     );
+
+    // Wait for each native command before taking the next step; wall-clock
+    // timers can become due together and coalesce into one commit.
+    let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
+    for expected in [landscape, M::PORTRAIT, landscape, 0] {
+        engine
+            .control()
+            .dispatch_event(next, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| orientation(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(orientation)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
 }
 
 const BACK: &str = r#"import { mount, signal, Text } from "nsh";
@@ -2262,6 +2493,18 @@ BackHandler.on("press", () => {
 });
 
 mount(() => <Text>{`presses ${presses()}`}</Text>);
+"#;
+
+const BACK_PROGRESS: &str = r#"import { mount, signal, Text } from "nsh";
+import { BackHandler } from "nsh/mobile";
+
+const step = signal("none");
+const stop = BackHandler.on("progress", (e) => {
+  step.set(`${e.phase} ${e.progress} ${e.edge ?? "-"}`);
+  if (e.phase === "end") stop();
+});
+
+mount(() => <Text>{`step ${step()}`}</Text>);
 "#;
 
 const FIELD: &str = r#"import { mount, signal, Text, View } from "nsh";
@@ -2354,7 +2597,7 @@ fn token_reads_the_apps_theme_in_the_appearance_shown() {
 }
 
 const MENU: &str = r#"import { mount, signal, Text } from "nsh";
-import { Menu } from "nsh/desktop";
+import { Menu, Window } from "nsh/desktop";
 
 const chosen = signal("none");
 Menu.setApplicationMenu([
@@ -2373,11 +2616,11 @@ Menu.popup([{ label: "Copy link", onSelect: () => chosen.set("copied") }]).then(
   chosen.set(`${chosen()} closed`),
 );
 
-mount(() => <Text>{chosen()}</Text>);
+mount(() => <Window id="main"><Text>{chosen()}</Text></Window>);
 "#;
 
 const MENU_ICONS: &str = r#"import { mount, Text } from "nsh";
-import { Menu } from "nsh/desktop";
+import { Menu, Window } from "nsh/desktop";
 
 const svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E";
 const url = URL.createObjectURL(new Blob(["<svg/>"], { type: "image/svg+xml" }));
@@ -2403,11 +2646,11 @@ try {
   wrong = e.message;
 }
 
-mount(() => <Text>{wrong}</Text>);
+mount(() => <Window id="main"><Text>{wrong}</Text></Window>);
 "#;
 
 const MENU_CYCLES: &str = r#"import { mount, Text } from "nsh";
-import { Menu, Tray } from "nsh/desktop";
+import { Menu, Tray, Window } from "nsh/desktop";
 
 function attempt(items: unknown, set = (items: unknown) => Menu.setApplicationMenu(items as never)) {
   try {
@@ -2433,7 +2676,7 @@ const results = [
   `fine:${attempt([{ label: "File", submenu: [{ label: "Open", submenu: [{ label: "Recent" }] }] }])}`,
   `tray:${attempt(new Array(2 ** 20 + 1).fill({ text: "a" }), (title) => Tray.set({ title } as never))}`,
 ];
-mount(() => <Text>{results.join(" ")}</Text>);
+mount(() => <Window id="main"><Text>{results.join(" ")}</Text></Window>);
 "#;
 
 /// Menus are read natively, where neither the time budget nor the
@@ -2671,7 +2914,7 @@ fn menus_reach_the_platform_and_call_back() {
 }
 
 const TRAY: &str = r#"import { mount, signal, Text } from "nsh";
-import { Tray } from "nsh/desktop";
+import { Tray, Window } from "nsh/desktop";
 
 const log = signal([]);
 const add = (entry) => log.set([...log(), entry]);
@@ -2692,7 +2935,7 @@ Tray.set({
   },
 });
 
-mount(() => <Text>{log().join(" | ") || "none"}</Text>);
+mount(() => <Window id="main"><Text>{log().join(" | ") || "none"}</Text></Window>);
 "#;
 
 /// A tray click reaches `onClick` with the icon's frame the platform
@@ -2785,7 +3028,7 @@ fn tray_clicks_report_the_icons_bounds() {
 }
 
 const TRAY_TITLE: &str = r##"import { mount, signal, Text } from "nsh";
-import { Tray } from "nsh/desktop";
+import { Tray, Window } from "nsh/desktop";
 
 const log = signal([]);
 Tray.set({ tooltip: "Quotes", title: [{ text: "AAPL " }, { text: "228.00 +1.33%", color: "#d92d20" }], titlePlacement: "left", onClick: () => log.set([...log(), "click"]) });
@@ -2804,7 +3047,7 @@ try {
   errors.push(e instanceof TypeError);
 }
 
-mount(() => <Text>{`errors ${errors.join(",")} ${log().join(",")}`}</Text>);
+mount(() => <Window id="main"><Text>{`errors ${errors.join(",")} ${log().join(",")}`}</Text></Window>);
 "##;
 
 /// A tray's title reaches the platform as its runs, each with its color
@@ -2994,7 +3237,7 @@ fn quit_requests_reach_the_app_and_it_decides() {
 }
 
 const QUIT_AT_ONCE: &str = r#"import { mount, signal, Text } from "nsh";
-import { Application } from "nsh/desktop";
+import { Application, Window } from "nsh/desktop";
 
 const saved = signal(false);
 const quits = signal(0);
@@ -3003,7 +3246,7 @@ Application.on("quitRequest", () => {
   else saved.set(true);
 });
 Application.on("quit", () => quits.set(quits() + 1));
-mount(() => <Text>{`saved ${saved()} quits ${quits()}`}</Text>);
+mount(() => <Window id="main"><Text>{`saved ${saved()} quits ${quits()}`}</Text></Window>);
 "#;
 
 /// On a [`nsh_engine::LocalEngine`] (the web's), the pump that takes a quit
@@ -3099,7 +3342,7 @@ fn a_local_engine_answers_a_quit_request_within_the_pump_that_takes_it() {
 }
 
 const WINDOW: &str = r#"import { mount, Text } from "nsh";
-import { Menu, currentWindow } from "nsh/desktop";
+import { Menu, Window, currentWindow } from "nsh/desktop";
 import os from "os";
 
 Menu.setApplicationMenu([{ label: "File", submenu: [{ role: "quit" }] }]);
@@ -3118,7 +3361,7 @@ function App() {
   return <Text>{`home ${home}`}</Text>;
 }
 
-mount(() => <App />);
+mount(() => <Window id="main"><App /></Window>);
 "#;
 
 /// The main window, the application menu and `os.homedir()` are granted by
@@ -3139,34 +3382,46 @@ fn the_application_and_the_home_directory_are_capabilities() {
             batches.iter().any(|b| shows(b, home)),
             "{capabilities:?}: no {home:?}"
         );
-        let mut seen = batches
-            .into_iter()
-            .flat_map(|b| b.items)
-            .filter_map(|item| match item {
-                MountItem::Command {
-                    id: ROOT_ID,
-                    command: Command::Desktop(command),
-                } => match *command {
-                    DesktopCommand::SetAttributes(_) => Some("title"),
-                    DesktopCommand::Request(WindowRequest::Minimize) => Some("minimize"),
-                    DesktopCommand::SetMenu(_) => Some("menu"),
-                    DesktopCommand::PopupMenu { .. } => Some("popup"),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut window = None;
+        let mut seen = Vec::new();
+        for item in batches.into_iter().flat_map(|b| b.items) {
+            let MountItem::Command {
+                id,
+                command: Command::Desktop(command),
+            } = item
+            else {
+                continue;
+            };
+            match *command {
+                DesktopCommand::OpenWindow(_) => window = Some(id),
+                DesktopCommand::SetAttributes(attributes) if Some(id) == window => {
+                    if attributes.title.is_some() {
+                        seen.push("title");
+                    }
+                }
+                DesktopCommand::Request(WindowRequest::Minimize) if Some(id) == window => {
+                    seen.push("minimize");
+                }
+                DesktopCommand::SetMenu(_) => seen.push("menu"),
+                DesktopCommand::PopupMenu { .. } => seen.push("popup"),
+                _ => {}
+            }
+        }
         seen.sort_unstable();
         seen
     };
     let all = ["menu", "minimize", "popup", "title"];
-    // Declared without them: refused (`os.homedir()` throws
-    // `ERR_ACCESS_DENIED`).
-    assert_eq!(run(Some("{}"), "home ERR_ACCESS_DENIED"), ["popup"]);
+    // A window, without the application's menu or the home directory:
+    // the window's own title and requests work, the menu is refused and
+    // `os.homedir()` throws `ERR_ACCESS_DENIED`.
+    assert_eq!(
+        run(Some(r#"{ "windows": true }"#), "home ERR_ACCESS_DENIED"),
+        ["minimize", "popup", "title"]
+    );
     // Declared with them.
     assert_eq!(
         run(
-            Some(r#"{ "application": true, "homeDir": true }"#),
+            Some(r#"{ "windows": true, "application": true, "homeDir": true }"#),
             "home string"
         ),
         all
@@ -3203,6 +3458,48 @@ fn locale_and_font_scale_follow_the_environment() {
     engine.control().set_environment(environment);
     let after = until(&rx, |b| shows(b, "de-DE 1.234,5 1.5"));
     assert!(after.iter().any(|b| shows(b, "de-DE 1.234,5 1.5")));
+}
+
+/// Persian's data, as the bundle of an app listing it carries it: numbers
+/// and dates in its own digits, which `resolvedOptions()` names. The date
+/// is written in UTC, so the test holds in every machine's zone.
+const PERSIAN: &str = r#"import { mount, Text } from "nsh";
+import { locale } from "nsh";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ languages: { fa: PERSIAN } }));
+
+const date = new Date(Date.UTC(2026, 9, 16));
+
+mount(() => (
+  <Text>{`${locale()} ${new Intl.NumberFormat().resolvedOptions().numberingSystem} ${new Intl.NumberFormat().format(1234.5)} ${new Intl.DateTimeFormat("fa", { year: "numeric", month: "numeric", day: "numeric", timeZone: "UTC" }).format(date)}`}</Text>
+));
+"#;
+
+#[test]
+fn persian_data_writes_its_own_digits() {
+    let app = PERSIAN.replace("PERSIAN", nsh_i18n::language_data("fa").unwrap());
+    let (engine, rx) = start(&app);
+    // The device's language is not Persian's: Latin digits, as before.
+    let first = until(&rx, |b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        first
+            .iter()
+            .any(|b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"))
+    );
+    let mut environment = Environment::default();
+    nsh_engine::HostEnvironment {
+        locale: nsh_engine::Locale::parse("fa-IR"),
+        font_scale: None,
+    }
+    .apply(&mut environment);
+    engine.control().set_environment(environment);
+    let after = until(&rx, |b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        after
+            .iter()
+            .any(|b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"))
+    );
 }
 
 const BASE_BUTTON: &str = r#"import { mount, signal, Text } from "nsh";
@@ -3266,6 +3563,175 @@ fn a_base_button_has_behavior_and_no_look() {
         selected.accessibility.state.selected,
         "selected follows the app"
     );
+}
+
+const BASE_ACCESSIBILITY_HOST_PROPS: &str = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
+import { Button, Collapsible } from "nsh/base";
+
+function App() {
+  const error = signal<ViewRef>();
+  const list = signal<ViewRef>();
+  return (
+    <View>
+      <Button
+        testID="button"
+        accessibilityDescription="Deletes the draft"
+        accessibilityLevel={2}
+      >
+        <Text>Delete</Text>
+      </Button>
+      <Collapsible
+        testID="details"
+        accessible
+        role="region"
+        accessibilityLabel="Details"
+        accessibilityHint="Shows the details"
+        accessibilityState={{ expanded: true }}
+        accessibilityValue={{ text: "three" }}
+        accessibilityElementsHidden={false}
+        accessibilityLiveRegion="polite"
+        accessibilityActions={[{ name: "activate" }]}
+        accessibilityActiveDescendant={error() ?? null}
+        accessibilityControls={list() ?? null}
+        accessibilityDescribedBy={error() ?? null}
+        onAccessibilityAction={() => {}}
+      >
+        <Text>Details</Text>
+      </Collapsible>
+      <Collapsible
+        testID="hidden"
+        importantForAccessibility="no-hide-descendants"
+      >
+        <Text>Hidden details</Text>
+      </Collapsible>
+      <View testID="error" ref={error}><Text>Enter a name</Text></View>
+      <View testID="list" ref={list}><Text>List</Text></View>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A component's host takes a view's accessibility props, as its classes
+/// and mouse events: the app labels a control the component's own props
+/// leave out, and the host is the view screen readers reach.
+#[test]
+fn a_component_host_takes_the_accessibility_props_of_a_view() {
+    use nsh_core::{AccessibilityRole, LiveRegion};
+    let (_engine, rx) = start(BASE_ACCESSIBILITY_HOST_PROPS);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let view = |test_id: &str| {
+        first
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(test_id) => {
+                    Some((*id, props.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{test_id}"))
+    };
+    let (_, button) = view("button");
+    assert_eq!(
+        button.accessibility.description.as_deref(),
+        Some("Deletes the draft")
+    );
+    assert_eq!(button.accessibility.level, Some(2));
+    let (details, props) = view("details");
+    let accessibility = &props.accessibility;
+    assert_eq!(accessibility.role, AccessibilityRole::Region);
+    assert_eq!(accessibility.label.as_deref(), Some("Details"));
+    assert_eq!(accessibility.hint.as_deref(), Some("Shows the details"));
+    assert_eq!(
+        accessibility.state.expanded,
+        Some(true),
+        "the state the app set"
+    );
+    assert_eq!(
+        accessibility.value.as_ref().and_then(|v| v.text.as_deref()),
+        Some("three")
+    );
+    assert_eq!(accessibility.live_region, LiveRegion::Polite);
+    assert_eq!(accessibility.actions.len(), 1);
+    assert_eq!(accessibility.actions[0].name.as_ref(), "activate");
+    assert!(
+        accessibility.active_descendant.is_some(),
+        "the ref the app passed names the view"
+    );
+    assert!(accessibility.controls.is_some());
+    assert!(accessibility.described_by.is_some());
+    assert_eq!(
+        accessibility.accessible,
+        Some(true),
+        "the `accessible` host prop"
+    );
+    let (_, hidden) = view("hidden");
+    assert_eq!(
+        hidden.accessibility.accessible,
+        Some(false),
+        "importantForAccessibility=\"no-hide-descendants\""
+    );
+    assert!(hidden.accessibility.hidden);
+    assert!(
+        first.items.iter().any(|i| matches!(
+            i,
+            MountItem::Events { id, events }
+                if *id == details && events.contains(EventKind::AccessibilityAction)
+        )),
+        "the host hears the actions assistive technologies perform"
+    );
+}
+
+const BASE_FOCUSABLE_HOST: &str = r#"import { mount, Text, View } from "nsh";
+import { Button, Switch } from "nsh/base";
+
+function App() {
+  return (
+    <View>
+      <Button testID="skipped" focusable={false}>
+        <Text>Pointer only</Text>
+      </Button>
+      <Switch testID="switch" focusable={false} />
+      <Button testID="stop">
+        <Text>Stop</Text>
+      </Button>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// `focusable` on a component goes on its host, the view Tab stops at, as
+/// on a view: false leaves a pressable component to the pointer, and a
+/// component given none keeps its own.
+#[test]
+fn a_component_host_takes_focusable() {
+    let (_engine, rx) = start(BASE_FOCUSABLE_HOST);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let focusable = |test_id: &str| {
+        first
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(props.focusable)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{test_id}"))
+    };
+    assert_eq!(focusable("skipped"), Some(false));
+    assert_eq!(focusable("switch"), Some(false));
+    assert_eq!(focusable("stop"), None);
 }
 
 const BASE_SWITCH: &str = r##"import { mount, signal, Text, View } from "nsh";
@@ -3909,10 +4375,15 @@ fn a_base_tab_reports_presses_and_its_list_holds_no_value() {
     let initial = std::slice::from_ref(&first);
 
     // The list: a tab list for screen readers, named by the app
-    // (`accessibilityLabel`) and laid out by it.
+    // (`accessibilityLabel`) and laid out by it; with no `orientation` it
+    // reports none, and both pairs of arrows move.
     let list = view_props(&first, sections).unwrap();
     assert_eq!(list.accessibility.role, AccessibilityRole::Tablist);
     assert_eq!(list.accessibility.label.as_deref(), Some("Sections"));
+    assert_eq!(
+        list.accessibility.orientation, None,
+        "a list with no orientation reports none"
+    );
 
     // The selected tab: selected for screen readers, its `selectedStyle`,
     // and the app's marker `group-selected:`.
@@ -3966,6 +4437,7 @@ fn a_base_tab_reports_presses_and_its_list_holds_no_value() {
 
 const BASE_ROVING: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Radio, RadioGroup, Tab, Tabs } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 function App() {
   const current = signal("b");
@@ -4000,7 +4472,7 @@ function App() {
   );
   return (
     <View>
-      <Tabs class="flex-row">
+      <Tabs testID="sections" orientation="horizontal" class="flex-row">
         {tab("a")}
         {tab("b")}
         {tab("c", true)}
@@ -4016,7 +4488,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 /// `nsh/base`'s `Tabs` and `RadioGroup` as WAI-ARIA's roving focus: only
@@ -4051,7 +4523,21 @@ fn base_tabs_and_radio_groups_rove_the_keyboard_focus() {
             })
             .expect(test_id)
     };
-    let [a, b, c, d, x, y, z] = ["a", "b", "c", "d", "x", "y", "z"].map(|t| id(&batches, t));
+    let [sections, a, b, c, d, x, y, z] =
+        ["sections", "a", "b", "c", "d", "x", "y", "z"].map(|t| id(&batches, t));
+    let list = batches
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .find_map(|i| match i {
+            MountItem::ViewProps { id, props } if *id == sections => Some(props.clone()),
+            _ => None,
+        })
+        .expect("the list's props");
+    assert_eq!(
+        list.accessibility.orientation,
+        Some(nsh_core::geometry::Axis::Horizontal),
+        "the app's orientation reaches the accessibility props"
+    );
     // The newest `focusable` of each view.
     let stops = |batches: &[MountBatch], views: &[u32]| -> Vec<u32> {
         views
@@ -4083,7 +4569,7 @@ fn base_tabs_and_radio_groups_rove_the_keyboard_focus() {
     };
     let bound = |keymap: &Keymap, keystroke: &str| {
         let stroke = Keystroke::parse(keystroke, nsh_engine::Os::MacOs).unwrap();
-        match keymap.find(stroke, false, false) {
+        match find_in_any(keymap, stroke) {
             KeyMatch::Fire(id) => Some(id),
             _ => None,
         }
@@ -4127,8 +4613,12 @@ fn base_tabs_and_radio_groups_rove_the_keyboard_focus() {
             .any(|i| matches!(i, MountItem::Keymap(_)))
     }));
     let keys = keymap(&batches).expect("the list's keys");
-    for keystroke in ["left", "right", "up", "down", "home", "end"] {
+    for keystroke in ["left", "right", "home", "end"] {
         assert!(bound(&keys, keystroke).is_some(), "{keystroke}");
+    }
+    // A horizontal list leaves Up and Down to the page.
+    for keystroke in ["up", "down"] {
+        assert!(bound(&keys, keystroke).is_none(), "{keystroke}");
     }
     // Right passes the disabled tab: d becomes the stop, gets the focus
     // and reports a press.
@@ -4187,6 +4677,7 @@ fn base_tabs_and_radio_groups_rove_the_keyboard_focus() {
 
 const BASE_TOGGLE: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Toggle, ToggleGroup } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 function App() {
   const marks = signal<string[]>(["b"]);
@@ -4223,7 +4714,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 /// `nsh/base`'s `Toggle` in a `ToggleGroup`: the toolbar role on the
@@ -4329,7 +4820,7 @@ fn a_base_toggle_reports_the_next_value_and_its_group_roves_without_pressing() {
     };
     let bound = |keymap: &Keymap, keystroke: &str| {
         let stroke = Keystroke::parse(keystroke, nsh_engine::Os::MacOs).unwrap();
-        match keymap.find(stroke, false, false) {
+        match find_in_any(keymap, stroke) {
             KeyMatch::Fire(id) => Some(id),
             _ => None,
         }
@@ -4947,6 +5438,7 @@ fn a_slots_props_are_the_apps_elements_own_and_live() {
 
 const POPUP_EVENTS: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Menu, MenuItem, Popover } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 function App() {
   const heard = signal<string[]>([]);
@@ -4984,14 +5476,16 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 const EXPANDED_TRIGGER: &str = r##"import { mount, Text, View } from "nsh";
 import { Popover } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 mount(() => (
-  <Popover
+  <Window id="main">
+    <Popover
     trigger={
       <View
         testID="trigger"
@@ -5004,6 +5498,7 @@ mount(() => (
   >
     <Text>Body</Text>
   </Popover>
+  </Window>
 ));
 "##;
 
@@ -5255,7 +5750,18 @@ fn popups_report_their_open_change_first(environment: Environment) {
             heard.push(format!("{name} {life}"));
             let wanted = format!("Heard: {}", heard.join(", "));
             press(view);
-            let batches = until(&rx, |b| shows(b, &wanted));
+            // No platform here reports a sheet's motion end, so on touch
+            // screens its lifecycle follows the 2 s fallback cap: wait past
+            // it rather than for 500 ms of quiet.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut batches = vec![];
+            while let Ok(batch) = rx.recv_deadline(deadline) {
+                let done = shows(&batch, &wanted);
+                batches.push(batch);
+                if done {
+                    break;
+                }
+            }
             assert!(
                 batches.iter().any(|b| shows(b, &wanted)),
                 "{wanted}: {:?}",
@@ -5293,6 +5799,7 @@ fn popups_report_their_open_change_first_on_touch_screens() {
 
 const POPUP_LOOKS: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Popover } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 function App() {
   const life = signal<string[]>([]);
@@ -5321,7 +5828,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 /// A popover's states' looks and placement from TSX: made with its
@@ -5412,6 +5919,7 @@ fn a_popovers_looks_follow_its_presence_from_tsx() {
 
 const POPOVER_TRIGGER_BOX: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Popover } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 function App() {
   const at = signal("At: none");
@@ -5434,7 +5942,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main" defaultSize={{ width: 390, height: 844 }}><App /></Window>);
 "##;
 
 /// A TSX popover is placed against its trigger's own box, as a Rust
@@ -5781,6 +6289,9 @@ fn a_base_slider_moves_the_nearer_thumb_and_tells_screen_readers_each_value() {
                 pressure: 0.5,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
             }],
         }))
     };
@@ -5809,6 +6320,125 @@ fn a_base_slider_moves_the_nearer_thumb_and_tells_screen_readers_each_value() {
     );
     let after = until(&rx, |b| shows(b, "end 21,75"));
     assert!(after.iter().any(|b| shows(b, "Price 21-75")));
+}
+
+const BASE_SLIDER_THUMBS: &str = r##"import { mount, signal, Text, View } from "nsh";
+import { Slider } from "nsh/base";
+
+function App() {
+  const price = signal<[number, number]>([20, 60]);
+  return (
+    <View>
+      <Slider
+        value={price()}
+        onChange={({ value: next }) => price.set(next as [number, number])}
+        accessibilityLabel="Maximum price"
+        startAccessibilityLabel="Minimum price"
+        class="w-[200px]"
+        trackClass="h-[20px] justify-center"
+        indicatorClass="h-[4px]"
+        thumbClass="w-[10px] h-[10px]"
+        renderThumb={({ start }) => (
+          <Text class="absolute bottom-[12px]">{`${start ? "Low" : "High"} ${price()[start ? 0 : 1]}`}</Text>
+        )}
+      />
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+/// `nsh/base`'s `Slider` drawing content in each thumb with the app's
+/// `renderThumb`: told which thumb it is (`{ start }`), the content is
+/// placed in that thumb, and follows the app's value in place, with no
+/// view made again.
+#[test]
+fn a_base_slider_draws_the_apps_content_in_each_thumb() {
+    use nsh_core::AccessibilityRole;
+    let (engine, rx) = start(BASE_SLIDER_THUMBS);
+    let (mut low_seen, mut high_seen) = (false, false);
+    let batches = until(&rx, |b| {
+        low_seen |= shows(b, "Low 20");
+        high_seen |= shows(b, "High 60");
+        low_seen && high_seen
+    });
+    let text = |wanted: &str| {
+        batches
+            .iter()
+            .find_map(|b| text_ids(b, wanted))
+            .unwrap_or_else(|| panic!("{wanted} shown"))
+    };
+    let (low, high) = (text("Low 20"), text("High 60"));
+    let items: Vec<&MountItem> = batches.iter().flat_map(|b| b.items.iter()).collect();
+    let thumb_of = |label: &str| {
+        items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.role == AccessibilityRole::Adjustable
+                        && props.accessibility.label.as_deref() == Some(label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("a thumb")
+    };
+    let (start_thumb, end_thumb) = (thumb_of("Minimum price"), thumb_of("Maximum price"));
+    // Each text is inside its own thumb.
+    let inside = |mut node: u32, thumb: u32| {
+        while let Some(parent) = items.iter().find_map(|i| match i {
+            MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+            _ => None,
+        }) {
+            if parent == thumb {
+                return true;
+            }
+            node = parent;
+        }
+        false
+    };
+    assert!(inside(low, start_thumb) && !inside(low, end_thumb));
+    assert!(inside(high, end_thumb) && !inside(high, start_thumb));
+    // Hidden from screen readers, so the thumb is never named by its
+    // content's text: the view holding it, inside the thumb.
+    let hidden = |mut node: u32, thumb: u32| {
+        while node != thumb {
+            if items.iter().any(|i| {
+                matches!(i, MountItem::ViewProps { id, props }
+                    if *id == node && props.accessibility.hidden)
+            }) {
+                return true;
+            }
+            match items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                _ => None,
+            }) {
+                Some(parent) => node = parent,
+                None => return false,
+            }
+        }
+        false
+    };
+    assert!(hidden(low, start_thumb) && hidden(high, end_thumb));
+
+    // A step of the start's thumb: its content shows the new value in
+    // place, nothing drawn again.
+    engine.control().dispatch_event(
+        start_thumb,
+        EventKind::AccessibilityAction,
+        EventPayload::Map(vec![("actionName", PayloadValue::Str("increment".into()))]),
+    );
+    let after = until(&rx, |b| shows(b, "Low 21"));
+    assert_eq!(after.iter().find_map(|b| text_ids(b, "Low 21")), Some(low));
+    assert!(
+        !after
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .any(|i| matches!(i, MountItem::Create { .. })),
+        "no view made again"
+    );
 }
 
 const BASE_SLIDER_TENS: &str = r##"import { mount, signal, View } from "nsh";
@@ -5904,6 +6534,9 @@ fn a_base_sliders_drag_ends_on_the_apps_answer_to_its_last_move() {
                 pressure: 0.5,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
             }],
         }))
     };
@@ -6394,6 +7027,7 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
 
 const BASE_SELECT_DESKTOP: &str = r##"import { mount, Text, View } from "nsh";
 import { Select } from "nsh/base";
+import { Window } from "nsh/desktop";
 
 const items = [
   { value: "apple", title: "Apple" },
@@ -6401,18 +7035,20 @@ const items = [
 ];
 
 mount(() => (
-  <View style={{ paddingTop: 100, paddingLeft: 40 }}>
-    <Select
-      items={items}
-      defaultOpen
-      accessibilityLabel="Food"
-      trigger={
-        <View testID="trigger" style={{ width: 120, height: 30 }}>
-          <Text>Pick</Text>
-        </View>
-      }
-    />
-  </View>
+  <Window id="main" defaultSize={{ width: 800, height: 600 }}>
+    <View style={{ paddingTop: 100, paddingLeft: 40 }}>
+      <Select
+        items={items}
+        defaultOpen
+        accessibilityLabel="Food"
+        trigger={
+          <View testID="trigger" style={{ width: 120, height: 30 }}>
+            <Text>Pick</Text>
+          </View>
+        }
+      />
+    </View>
+  </Window>
 ));
 "##;
 
@@ -6799,7 +7435,7 @@ fn a_base_otp_input_types_into_one_field_over_its_cells() {
 }
 
 const TAB_BAR: &str = r##"import { mount, signal } from "nsh";
-import { TabBar } from "nsh/mobile";
+import { Icon, TabBar } from "nsh/mobile";
 
 const selected = signal(0);
 
@@ -6808,7 +7444,8 @@ function App() {
     <TabBar
       items={[
         { title: "Records", icon: "list.bullet" },
-        { title: "Stats", icon: "chart.bar", badge: "3" },
+        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
+        { title: "Search", icon: <Icon symbol="magnifyingglass" /> },
         { title: "Brain", badge: "" },
       ]}
       selectedIndex={selected()}
@@ -6826,7 +7463,7 @@ fn is_tab_bar(item: &MountItem) -> bool {
 }
 
 /// `nsh/mobile`'s `TabBar` is the system's component on iOS and Android,
-/// given the tabs as the app wrote them, badges included.
+/// given the tabs as the app wrote them, including SVG icons and badges.
 #[test]
 fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
     use nsh_core::platform::Os;
@@ -6857,12 +7494,55 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             value("items"),
             Some(serde_json::json!([
                 { "title": "Records", "icon": "list.bullet" },
-                { "title": "Stats", "icon": "chart.bar", "badge": "3" },
+                { "title": "Stats", "icon": "chart.bar", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
+                { "title": "Search", "icon": "magnifyingglass" },
                 { "title": "Brain", "badge": "" },
             ])),
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+    }
+}
+
+/// The bar's own view is what takes a press: its container passes one on.
+/// A bar out of sight (`hidden`, or hidden by a pushed page's
+/// `hidesBottomBarWhenPushed`) leaves the strip it had, and a control the
+/// app draws there hears the press.
+#[test]
+fn the_tab_bars_container_takes_no_press_of_its_own() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::Ios, Os::Android] {
+        let (_engine, rx) = start_in(
+            TAB_BAR,
+            Environment {
+                os,
+                ..Environment::default()
+            },
+        );
+        let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+        let container = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar's container");
+        let props = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ViewProps { id, props } if *id == container => Some(props),
+                _ => None,
+            })
+            .next_back()
+            .expect("the container's box-none reaches the platform");
+        assert_eq!(
+            props.pointer_events,
+            nsh_core::PointerEvents::BoxNone,
+            "{os:?}"
+        );
     }
 }
 
@@ -6906,6 +7586,119 @@ fn the_tab_bar_takes_the_themes_primary_color() {
     }
 }
 
+/// On Android the bar takes the theme's `background`, the pages' color, as
+/// one color for the appearance shown; iOS keeps the system's material and
+/// gets no such prop.
+#[test]
+fn the_android_tab_bar_takes_the_themes_background_color() {
+    use nsh_core::platform::{ColorScheme, Os};
+
+    let theme = r##"{ "theme": { "cssVars": {
+        "light": { "background": "#F2F2F2" }, "dark": { "background": "#141414" } } } }"##;
+    let background = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ComponentProps { props, .. } => Some(props),
+                _ => None,
+            })
+            .flatten()
+            .rfind(|(name, _)| &**name == "background")
+            .map(|(_, value)| value.clone())
+    };
+    let environment = Environment {
+        os: Os::Android,
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    assert_eq!(
+        background(&batches),
+        Some(Some(serde_json::json!("#F2F2F2")))
+    );
+    engine.control().set_environment(Environment {
+        color_scheme: ColorScheme::Dark,
+        ..environment
+    });
+    let dark = until(&rx, |batch| {
+        background(std::slice::from_ref(batch)) == Some(Some(serde_json::json!("#141414")))
+    });
+    assert_eq!(background(&dark), Some(Some(serde_json::json!("#141414"))));
+
+    let environment = Environment {
+        os: Os::Ios,
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    assert_eq!(background(&batches), None);
+}
+
+/// A `TabBar`'s background color (`class`, `style`) is its element's view
+/// style, as any element's, which Android's bar takes as its own color: the
+/// app gives it the color of the page shown and changes it with the page,
+/// here only on Android (`android:`).
+#[test]
+fn the_tab_bars_background_follows_its_class() {
+    use nsh_core::platform::Os;
+
+    let app = r#"import { mount, signal, Text, View } from "nsh";
+import { TabBar } from "nsh/mobile";
+const selected = signal(0);
+mount(() => <View>
+  <TabBar items={[{ title: "Chats" }, { title: "Me" }]} selectedIndex={selected()}
+    class={selected() === 0 ? "android:bg-[#f2f2f2]" : "android:bg-[#ffffff]"}
+    onChange={({ index }) => selected.set(index)} />
+  <Text>{`Selected: ${selected()}`}</Text>
+</View>);
+"#;
+    let background = |batches: &[MountBatch], bar: nsh_core::NodeId| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ViewStyle { id, style } if *id == bar => Some(style.background_color.0),
+                _ => None,
+            })
+            .next_back()
+    };
+    let bar_of = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar")
+    };
+    let environment = |os| Environment {
+        os,
+        ..Environment::default()
+    };
+
+    let (engine, rx) = start_in(app, environment(Os::Android));
+    let initial = until(&rx, |batch| shows(batch, "Selected: 0"));
+    let bar = bar_of(&initial);
+    assert_eq!(background(&initial, bar), Some(0xf2f2_f2ff));
+    engine.control().dispatch_event(
+        bar,
+        EventKind::NativeEvent,
+        EventPayload::Native {
+            name: "change".into(),
+            data: serde_json::json!(1),
+        },
+    );
+    let updates = until(&rx, |batch| shows(batch, "Selected: 1"));
+    assert_eq!(background(&updates, bar), Some(0xffff_ffff));
+
+    let (_engine, rx) = start_in(app, environment(Os::Ios));
+    let initial = until(&rx, |batch| shows(batch, "Selected: 0"));
+    let bar = bar_of(&initial);
+    assert_eq!(background(&initial, bar).unwrap_or(0), 0);
+}
+
 /// Where the system has no tab bar it renders nothing: no component at all;
 /// `isAvailable` tells which platforms `nsh/mobile` serves.
 #[test]
@@ -6914,10 +7707,13 @@ fn the_tab_bar_renders_nothing_on_the_desktops_and_the_web() {
 
     let app = TAB_BAR
         .replace("mount, signal", "mount, signal, Text")
-        .replace("import { TabBar }", "import { TabBar, isAvailable }")
+        .replace(
+            "import { Icon, TabBar }",
+            "import { Window } from \"nsh/desktop\";\nimport { Icon, TabBar, isAvailable }",
+        )
         .replace(
             "mount(App);",
-            "mount(() => <><App /><Text>{`Ready: ${isAvailable}`}</Text></>);",
+            "mount(() => <Window id=\"main\"><App /><Text>{`Ready: ${isAvailable}`}</Text></Window>);",
         );
     for (os, available) in [(Os::Ios, true), (Os::Android, true)] {
         let (_engine, rx) = start_in(
@@ -8619,6 +9415,7 @@ fn base_plot_sankey_layout() {
 
 const BASE_PLOT_SANKEY_HOVER: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Plot, Sankey } from "nsh/base/plot";
+import { Window } from "nsh/desktop";
 
 type Stage = { name: string };
 
@@ -8650,7 +9447,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 /// A `Sankey`'s node hover, keys and labels (`gpui-component`'s
@@ -8791,7 +9588,7 @@ fn base_plot_sankey_hovers_its_nodes_and_labels_them() {
     };
     let press = |all: &[MountBatch], key: &str| {
         let found = keymap(all).map_or(KeyMatch::None, |k| {
-            k.find(Keystroke::parse(key, Os::MacOs).unwrap(), false, false)
+            find_in_any(&k, Keystroke::parse(key, Os::MacOs).unwrap())
         });
         let KeyMatch::Fire(id) = found else {
             panic!("{key} is not bound")
@@ -11428,6 +12225,7 @@ fn base_plot_appear_scope_remembers_the_appears_that_finished() {
 
 const BASE_PLOT_KEYS: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Line, Pie, Plot } from "nsh/base/plot";
+import { Window } from "nsh/desktop";
 
 function App() {
   const hovered = signal<number | null>(null);
@@ -11458,7 +12256,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 /// `Plot`'s keyboard: an interactive plot is a stop of the keyboard focus
@@ -11529,7 +12327,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
             .next_back()
     };
     let found = |all: &[MountBatch], key: &str| match keymap(all) {
-        Some(k) => k.find(Keystroke::parse(key, Os::MacOs).unwrap(), false, false),
+        Some(k) => find_in_any(&k, Keystroke::parse(key, Os::MacOs).unwrap()),
         None => KeyMatch::None,
     };
     let bound = |all: &[MountBatch], key: &str| matches!(found(all, key), KeyMatch::Fire(_));
@@ -11622,6 +12420,7 @@ fn a_base_plot_moves_its_hover_with_the_keys_while_focused() {
 
 const BASE_PLOT_REVERSE: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Area, Bar, Grid, Line, Plot, PlotAxis } from "nsh/base/plot";
+import { Window } from "nsh/desktop";
 
 function App() {
   const hovered = signal<number | null>(null);
@@ -11660,7 +12459,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 /// A scale's `reverse` (visx's option, d3's range written backwards;
@@ -11808,7 +12607,7 @@ fn base_plot_reversed_scales_run_from_the_other_edge() {
     };
     let press = |all: &[MountBatch], key: &str| {
         let found = match keymap(all) {
-            Some(k) => k.find(Keystroke::parse(key, Os::MacOs).unwrap(), false, false),
+            Some(k) => find_in_any(&k, Keystroke::parse(key, Os::MacOs).unwrap()),
             None => KeyMatch::None,
         };
         let KeyMatch::Fire(id) = found else {
@@ -11842,6 +12641,7 @@ fn base_plot_reversed_scales_run_from_the_other_edge() {
 
 const BASE_PLOT_TREEMAP: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Plot, Treemap } from "nsh/base/plot";
+import { Window } from "nsh/desktop";
 
 type Node = { id: string; parent?: string; name: string; cap?: number };
 
@@ -11883,7 +12683,7 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => <Window id="main"><App /></Window>);
 "##;
 
 /// `nsh/base/plot`'s `Treemap` (d3's `treemap` of a `stratify`
@@ -11978,7 +12778,7 @@ fn base_plot_treemap_lays_out_hovers_and_steps() {
     };
     let press = |all: &[MountBatch], key: &str| {
         let found = keymap(all).map_or(KeyMatch::None, |k| {
-            k.find(Keystroke::parse(key, Os::MacOs).unwrap(), false, false)
+            find_in_any(&k, Keystroke::parse(key, Os::MacOs).unwrap())
         });
         let KeyMatch::Fire(id) = found else {
             panic!("{key} is not bound")
@@ -12032,354 +12832,17 @@ fn component_prop(batches: &[MountBatch], id: u32, key: &str) -> Option<serde_js
         .and_then(|(_, value)| value.clone())
 }
 
-const SEGMENTED_CONTROL: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { SegmentedControl } from "nsh/mobile";
-const selected = signal(0);
-const items = signal([{ title: "Light", icon: "sun.max" }, { title: "Dark" }]);
-mount(() => <View>
-  <SegmentedControl items={items()} selectedIndex={selected()}
-    onChange={({ index }) => {
-      selected.set(index);
-      items.set([{ title: "Light", icon: "sun.max" }, { title: "Dark", disabled: true }]);
-    }} />
-  <Text>{`Selected: ${selected()}`}</Text>
-</View>);
-"#;
-
-/// `nsh/mobile`'s `SegmentedControl` is the system's control on iOS: its
-/// segments and selection reach it, the user's choice comes back as
-/// `onChange({ index })` and the app's new props reach the same control.
-#[test]
-fn the_segmented_control_is_the_systems_on_ios_and_reports_the_choice() {
-    use nsh_core::platform::{Os, SEGMENTED_CONTROL_COMPONENT};
-
-    let (engine, rx) = start_in(
-        SEGMENTED_CONTROL,
-        Environment {
-            os: Os::Ios,
-            ..Environment::default()
-        },
-    );
-    let initial = until(&rx, |batch| shows(batch, "Selected: 0"));
-    let control = component_id(&initial, SEGMENTED_CONTROL_COMPONENT).expect("the control");
-    assert_eq!(
-        component_prop(&initial, control, "items"),
-        Some(serde_json::json!([{ "title": "Light", "icon": "sun.max" }, { "title": "Dark" }]))
-    );
-    assert_eq!(
-        component_prop(&initial, control, "selectedIndex"),
-        Some(serde_json::json!(0))
-    );
-    assert_eq!(
-        component_prop(&initial, control, "disabled"),
-        Some(serde_json::json!(false))
-    );
-    engine.control().dispatch_event(
-        control,
-        EventKind::NativeEvent,
-        EventPayload::Native {
-            name: "change".into(),
-            data: serde_json::json!(1),
-        },
-    );
-    let updates = until(&rx, |batch| shows(batch, "Selected: 1"));
-    assert_eq!(
-        component_prop(&updates, control, "selectedIndex"),
-        Some(serde_json::json!(1))
-    );
-    assert_eq!(
-        component_prop(&updates, control, "items"),
-        Some(serde_json::json!([
-            { "title": "Light", "icon": "sun.max" },
-            { "title": "Dark", "disabled": true },
-        ]))
-    );
-}
-
-/// Elsewhere the segmented control takes no room and makes no component.
-#[test]
-fn the_segmented_control_shows_nothing_off_ios() {
-    use nsh_core::platform::{Os, SEGMENTED_CONTROL_COMPONENT};
-
-    for os in [Os::Android, Os::MacOs] {
-        let (_engine, rx) = start_in(
-            SEGMENTED_CONTROL,
-            Environment {
-                os,
-                ..Environment::default()
-            },
-        );
-        let batches = until(&rx, |batch| shows(batch, "Selected: 0"));
-        assert!(
-            !batches.iter().any(|b| b
-                .items
-                .iter()
-                .any(|i| is_component(i, SEGMENTED_CONTROL_COMPONENT))),
-            "{os:?}"
-        );
-    }
-}
-
-const SWITCH: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { Switch } from "nsh/mobile";
-const on = signal(false);
-const locked = signal(false);
-mount(() => <View>
-  <Switch checked={on()} accessibilityLabel="Notifications"
-    onChange={({ checked }) => on.set(checked)} />
-  <Switch checked={locked()} disabled accessibilityLabel="Locked"
-    onChange={() => {}} />
-  <Text>{`On: ${on()}`}</Text>
-</View>);
-"#;
-
-/// The native switches mounted in `batches`, in order.
-fn switches(batches: &[MountBatch]) -> Vec<u32> {
-    batches
-        .iter()
-        .flat_map(|batch| &batch.items)
-        .filter_map(|item| match item {
-            MountItem::Component { id, name }
-                if &**name == nsh_core::platform::SWITCH_COMPONENT =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// `nsh/mobile`'s `Switch` is the system's switch on iOS and Android: its
-/// value, `disabled` and label reach it, the user's flip comes back as
-/// `onChange({ checked })`, the app's new value reaches the same switch,
-/// and a flip the app has heard bumps `revision`, so the switch shows
-/// a value the app kept again.
-#[test]
-fn the_switch_is_the_systems_on_mobile_and_follows_the_app() {
-    use nsh_core::platform::Os;
-
-    for os in [Os::Ios, Os::Android] {
-        let (engine, rx) = start_in(
-            SWITCH,
-            Environment {
-                os,
-                ..Environment::default()
-            },
-        );
-        let initial = until(&rx, |batch| shows(batch, "On: false"));
-        let ids = switches(&initial);
-        assert_eq!(ids.len(), 2, "two switches on {os:?}");
-        // Each switch by its label: the mount order is not the tree's.
-        let by_label = |label: &str| {
-            *ids.iter()
-                .find(|&&id| {
-                    component_prop(&initial, id, "accessibilityLabel")
-                        == Some(serde_json::json!(label))
-                })
-                .unwrap_or_else(|| panic!("the {label} switch on {os:?}"))
-        };
-        let (on, locked) = (by_label("Notifications"), by_label("Locked"));
-        assert_eq!(
-            component_prop(&initial, on, "checked"),
-            Some(serde_json::json!(false))
-        );
-        assert_eq!(
-            component_prop(&initial, on, "disabled"),
-            Some(serde_json::json!(false))
-        );
-        assert_eq!(
-            component_prop(&initial, locked, "disabled"),
-            Some(serde_json::json!(true))
-        );
-        // The app follows the flip.
-        engine.control().dispatch_event(
-            on,
-            EventKind::NativeEvent,
-            EventPayload::Native {
-                name: "change".into(),
-                data: serde_json::json!(true),
-            },
-        );
-        let updates = until(&rx, |batch| shows(batch, "On: true"));
-        assert_eq!(
-            component_prop(&updates, on, "checked"),
-            Some(serde_json::json!(true)),
-            "{os:?}"
-        );
-        // The app keeps its value: the switch is told it again.
-        engine.control().dispatch_event(
-            locked,
-            EventKind::NativeEvent,
-            EventPayload::Native {
-                name: "change".into(),
-                data: serde_json::json!(true),
-            },
-        );
-        let kept = until(&rx, |batch| {
-            component_prop(std::slice::from_ref(batch), locked, "revision").is_some()
-        });
-        assert_eq!(
-            component_prop(&kept, locked, "revision"),
-            Some(serde_json::json!(1)),
-            "{os:?}"
-        );
-        assert_eq!(
-            component_prop(&kept, locked, "checked"),
-            None,
-            "the kept value stays as it was on {os:?}"
-        );
-    }
-}
-
-/// The desktops and the web have no system switch: it takes no room and
-/// makes no component.
-#[test]
-fn the_switch_shows_nothing_off_mobile() {
-    use nsh_core::platform::Os;
-
-    for os in [Os::MacOs, Os::Web] {
-        let (_engine, rx) = start_in(
-            SWITCH,
-            Environment {
-                os,
-                ..Environment::default()
-            },
-        );
-        let batches = until(&rx, |batch| shows(batch, "On: false"));
-        assert!(switches(&batches).is_empty(), "{os:?}");
-    }
-}
-
-const DATE_TIME_PICKER: &str = r#"import { mount, signal, Text, View } from "nsh";
-import { DateTimePicker } from "nsh/mobile";
-const value = signal("2026-11-17T09:30");
-mount(() => <View>
-  <DateTimePicker mode="dateTime" value={value()} min="2026-11-01T00:00" max="bogus"
-    minuteInterval={7} accessibilityLabel="Reminder" onChange={({ value: v }) => value.set(v)} />
-  <DateTimePicker mode="time" value="09:30" />
-  <Text>{`Picked: ${value()}`}</Text>
-</View>);
-"#;
-
-/// `nsh/mobile`'s `DateTimePicker` is the system's picker on iOS and
-/// Android: its value and bounds reach it as fields, a minute step that
-/// does not divide an hour and a bound that is no date are not passed on,
-/// its `accessibilityLabel` reaches it (none without one), and the user's
-/// pick comes back as `onChange({ value })` in the mode's form.
-#[test]
-fn the_date_time_picker_is_the_systems_on_mobile_and_reports_the_pick() {
-    use nsh_core::platform::{DATE_TIME_PICKER_COMPONENT, Os};
-
-    for os in [Os::Ios, Os::Android] {
-        let (engine, rx) = start_in(
-            DATE_TIME_PICKER,
-            Environment {
-                os,
-                ..Environment::default()
-            },
-        );
-        let initial = until(&rx, |batch| shows(batch, "Picked: 2026-11-17T09:30"));
-        // Each picker by its mode: the mount order is not the tree's.
-        let by_mode = |mode: &str| {
-            initial
-                .iter()
-                .flat_map(|batch| &batch.items)
-                .find_map(|item| match item {
-                    MountItem::Component { id, name }
-                        if &**name == DATE_TIME_PICKER_COMPONENT
-                            && component_prop(&initial, *id, "mode")
-                                == Some(serde_json::json!(mode)) =>
-                    {
-                        Some(*id)
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("the {mode} picker on {os:?}"))
-        };
-        let (picker, unnamed) = (by_mode("dateTime"), by_mode("time"));
-        assert_eq!(
-            component_prop(&initial, picker, "value"),
-            Some(
-                serde_json::json!({ "year": 2026, "month": 11, "day": 17, "hour": 9, "minute": 30 })
-            )
-        );
-        assert_eq!(
-            component_prop(&initial, picker, "min"),
-            Some(
-                serde_json::json!({ "year": 2026, "month": 11, "day": 1, "hour": 0, "minute": 0 })
-            )
-        );
-        assert_eq!(
-            component_prop(&initial, picker, "max"),
-            Some(serde_json::json!(null))
-        );
-        assert_eq!(
-            component_prop(&initial, picker, "minuteInterval"),
-            Some(serde_json::json!(1))
-        );
-        assert_eq!(
-            component_prop(&initial, picker, "accessibilityLabel"),
-            Some(serde_json::json!("Reminder")),
-            "{os:?}"
-        );
-        assert_eq!(
-            component_prop(&initial, unnamed, "accessibilityLabel"),
-            Some(serde_json::json!(null)),
-            "{os:?}"
-        );
-        engine.control().dispatch_event(
-            picker,
-            EventKind::NativeEvent,
-            EventPayload::Native {
-                name: "change".into(),
-                data: serde_json::json!({ "year": 2026, "month": 12, "day": 1, "hour": 18, "minute": 45 }),
-            },
-        );
-        let updates = until(&rx, |batch| shows(batch, "Picked: 2026-12-01T18:45"));
-        assert_eq!(
-            component_prop(&updates, picker, "value"),
-            Some(
-                serde_json::json!({ "year": 2026, "month": 12, "day": 1, "hour": 18, "minute": 45 })
-            ),
-            "{os:?}"
-        );
-    }
-}
-
-/// The desktops and the web have no system date picker: it takes no room
-/// and makes no component.
-#[test]
-fn the_date_time_picker_shows_nothing_off_mobile() {
-    use nsh_core::platform::{DATE_TIME_PICKER_COMPONENT, Os};
-
-    for os in [Os::MacOs, Os::Web] {
-        let (_engine, rx) = start_in(
-            DATE_TIME_PICKER,
-            Environment {
-                os,
-                ..Environment::default()
-            },
-        );
-        let batches = until(&rx, |batch| shows(batch, "Picked: 2026-11-17T09:30"));
-        assert!(
-            !batches.iter().any(|b| b
-                .items
-                .iter()
-                .any(|i| is_component(i, DATE_TIME_PICKER_COMPONENT))),
-            "{os:?}"
-        );
-    }
-}
-
 const MENU_BUTTON: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { MenuButton } from "nsh/base";
+import { Window } from "nsh/desktop";
 const chosen = signal("none");
 const dark = signal(false);
-mount(() => <View>
+mount(() => <Window id="main"><View>
   <MenuButton accessibilityLabel="Account" title="me@example.com"
+    accessibilityHint={dark() ? undefined : "Choose an appearance"}
     items={[
       { id: "settings", label: "Settings", icon: "gearshape" },
-      { id: "", label: "Appearance", inline: true, items: [
+      { id: "", label: "Appearance", inline: true, singleSelection: true, items: [
         { id: "light", label: "Light", checked: !dark() },
         { id: "dark", label: "Dark", checked: dark() },
       ] },
@@ -12388,13 +12851,13 @@ mount(() => <View>
     <Text>Account</Text>
   </MenuButton>
   <Text>{`Chosen: ${chosen()}`}</Text>
-</View>);
+</View></Window>);
 "#;
 
 /// `nsh/base`'s `MenuButton` covers its content with the system's button on
 /// iOS and Android: the menu's items, title and label reach it as data, a
 /// chosen item comes back as `onSelect({ id })`, and the new checks reach
-/// the same button.
+/// the same button. A section of one choice says so.
 #[test]
 fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() {
     use nsh_core::platform::{MENU_BUTTON_COMPONENT, Os};
@@ -12416,7 +12879,7 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
         let appearance = |dark: bool| {
             serde_json::json!([
                 { "id": "settings", "label": "Settings", "icon": "gearshape" },
-                { "id": "", "label": "Appearance", "inline": true, "items": [
+                { "id": "", "label": "Appearance", "inline": true, "singleSelection": true, "items": [
                     { "id": "light", "label": "Light", "checked": !dark },
                     { "id": "dark", "label": "Dark", "checked": dark },
                 ] },
@@ -12434,6 +12897,10 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
             component_prop(&initial, button, "accessibilityLabel"),
             Some(serde_json::json!("Account"))
         );
+        assert_eq!(
+            component_prop(&initial, button, "accessibilityHint"),
+            Some(serde_json::json!("Choose an appearance"))
+        );
         engine.control().dispatch_event(
             button,
             EventKind::NativeEvent,
@@ -12446,6 +12913,10 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
         assert_eq!(
             component_prop(&updates, button, "items"),
             Some(appearance(true))
+        );
+        assert_eq!(
+            component_prop(&updates, button, "accessibilityHint"),
+            Some(serde_json::Value::Null)
         );
     }
 }
@@ -12480,9 +12951,10 @@ fn the_menu_button_is_a_plain_button_on_the_desktops() {
 
 const SYSTEM_CONTEXT_MENU: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { ContextMenu, MenuItem } from "nsh/base";
+import { Window } from "nsh/desktop";
 const chosen = signal("none");
 const pinned = signal(false);
-mount(() => <View>
+mount(() => <Window id="main"><View>
   <ContextMenu title="Notes.txt"
     items={[
       { id: "pin", label: "Pin", icon: "pin", checked: pinned() },
@@ -12496,7 +12968,7 @@ mount(() => <View>
     <MenuItem><Text>Drawn pin</Text></MenuItem>
   </ContextMenu>
   <Text>{`Chosen: ${chosen()}`}</Text>
-</View>);
+</View></Window>);
 "#;
 
 /// `nsh/base`'s `ContextMenu` given `items` is the system's context menu on
@@ -12578,4 +13050,85 @@ fn a_context_menu_draws_its_children_on_the_desktops() {
             .any(|i| is_component(i, CONTEXT_MENU_COMPONENT))),
         "{os:?}"
     );
+}
+
+const ORDERED: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  return (
+    <View>
+      <View
+        testID="hold"
+        style={{ height: 20 }}
+        onPress={() => {
+          // Busy, so the next inputs reach the engine in one batch.
+          const until = Date.now() + 300;
+          while (Date.now() < until) {}
+          note("hold");
+        }}
+      />
+      <Button title="Press" onPress={() => note("button")} />
+      <View testID="after" style={{ height: 20 }} onPress={() => note("after")} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's event and a plain view's that come after it in the
+/// same batch of input reach JS in the order they happened (#4256).
+#[test]
+fn a_components_event_reaches_js_before_a_later_plain_event_in_one_batch() {
+    let (engine, rx) = start(ORDERED);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let test_id = |wanted: &str| {
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let (hold, after) = (test_id("hold"), test_id("after"));
+    let button = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events }
+                if events.contains(EventKind::Press) && *id != hold && *id != after =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("the button");
+    let control = engine.control();
+    control.dispatch_event(hold, EventKind::Press, EventPayload::None);
+    // JS is busy in the hold's handler: both presses wait in one batch.
+    std::thread::sleep(Duration::from_millis(100));
+    control.dispatch_event(button, EventKind::Press, EventPayload::None);
+    control.dispatch_event(after, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last = String::new();
+    while last.matches('|').count() < 2 {
+        let batch = rx.recv_deadline(deadline).expect("the three presses' log");
+        if let Some(text) = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { text, .. } if text.text.starts_with("log ") => Some(&text.text),
+            _ => None,
+        }) {
+            last = text.clone();
+        }
+    }
+    assert_eq!(last, "log hold|button|after");
 }

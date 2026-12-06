@@ -25,11 +25,24 @@ impl Views {
         self.0.borrow().get(&id).cloned()
     }
 
+    /// The live shader views (including the root for a screen effect) at
+    /// device readiness. None if an outer callback still borrows the tree;
+    /// the caller installs nothing until the whole snapshot can be taken.
+    pub(crate) fn try_shader_views(&self) -> Option<Vec<NshView>> {
+        let mut shaders = Vec::new();
+        for view in self.0.try_borrow().ok()?.values() {
+            if view.try_state_mut()?.shader.is_some() {
+                shaders.push(view.clone());
+            }
+        }
+        Some(shaders)
+    }
+
     fn insert(&self, id: NodeId, view: NshView) {
         self.0.borrow_mut().insert(id, view);
     }
 
-    fn remove(&self, id: NodeId) -> Option<NshView> {
+    pub(crate) fn remove(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow_mut().remove(&id)
     }
 
@@ -49,6 +62,10 @@ pub(crate) struct Mounter {
     pub(crate) layout_animation: Option<LayoutAnimation>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
+    /// The inputs whose value from JS this batch dropped as stale: a
+    /// selection JS set with it in the batch is stale too (its offsets are
+    /// for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
 }
 
 impl Mounter {
@@ -60,6 +77,7 @@ impl Mounter {
             root,
             layout_animation: None,
             rtl: false,
+            stale_values: Vec::new(),
         }
     }
 
@@ -84,9 +102,12 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.layout_animation = None;
+        self.stale_values.clear();
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        // Overlays shown, moved or gone: their popup windows follow.
+        crate::popup::sync(surface);
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {
@@ -249,6 +270,7 @@ impl Mounter {
                 if let Some(view) = &self.get(*id) {
                     let old = view.state().text.as_ref().map(|t| t.text.clone());
                     crate::text::set(view, text, layout, *content);
+                    crate::input::text_changed(surface, view);
                     if let Some(old) = old {
                         crate::transition::text_changed(surface, view, &old, text);
                     }
@@ -337,6 +359,9 @@ impl Mounter {
                     crate::canvas::set(surface, view, drawing.clone());
                 }
             }
+            // GPU views draw nothing on this backend yet
+            // (`docs/dev/gpu-views.md`).
+            MountItem::GpuView { .. } => {}
             MountItem::Shader { id, layer } => {
                 if let Some(view) = &self.get(*id) {
                     crate::shader::set(surface, view, layer.clone());
@@ -370,8 +395,10 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::text_input::value(view, text, *count);
+                if let Some(view) = &self.get(*id)
+                    && crate::text_input::value(view, text, *count)
+                {
+                    self.stale_values.push(*id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -457,20 +484,36 @@ impl Mounter {
                 }
                 _ => {}
             },
+            // A view that is not an input lets go of its own focus only: a
+            // field editing elsewhere keeps it. The root (`dismiss_keyboard`)
+            // ends any editing.
             Command::Blur => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::blur(view),
-                Some(view) if view.id() != ROOT_ID && crate::keyboard::blur(surface, view) => {}
-                _ => crate::text_input::blur_all(surface),
+                Some(view) if id != ROOT_ID => crate::keyboard::blur(surface, view),
+                _ if id == ROOT_ID => crate::text_input::blur_all(surface),
+                _ => {}
             },
             Command::SetSelection { start, end } => {
-                if let Some(view) = view {
+                if let Some(view) = view
+                    && !self.stale_values.contains(&id)
+                {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
-            // Not carried out on this platform yet: the app's paste is lost,
-            // so say so.
-            Command::InsertText(_) => {
-                log::warn!("insertText is not supported on Windows yet; nothing inserted")
+            Command::ClearSelection => {
+                if let Some(view) = view {
+                    crate::selectable_view::clear_in(view);
+                }
+            }
+            Command::SelectAll => {
+                if let Some(view) = view {
+                    crate::selectable_view::select_in(surface, view);
+                }
+            }
+            Command::InsertText(text) => {
+                if let Some(view) = view {
+                    crate::text_input::insert_text(view, text);
+                }
             }
             Command::ScrollTo { y, .. } if view.is_some_and(|v| v.kind() == ViewKind::Input) => {
                 crate::text_input::scroll_to(view.expect("an input"), *y);
@@ -499,6 +542,9 @@ impl Mounter {
             | Command::GoForward
             | Command::StopLoading
             | Command::InjectJavaScript(_)
+            | Command::Evaluate { .. }
+            | Command::CancelEvaluate { .. }
+            | Command::SendInput(_)
             | Command::PostMessage(_)
             | Command::Load(_)
             | Command::WebViewRequest(_)
@@ -512,6 +558,16 @@ impl Mounter {
             // `id`.
             Command::Desktop(desktop) if id != ROOT_ID => {
                 crate::app_window::command(surface, id, view, desktop);
+            }
+            // A dialog shows over the window whose content raised it. The
+            // app raises an alert without naming one (`AlertDialog.show`):
+            // it is the focused window's, else the first's.
+            Command::Dialog(dialog) => {
+                let window = match view {
+                    Some(v) if id != ROOT_ID => crate::app_window::window_of(surface, v),
+                    _ => crate::app_window::dialog_window(surface),
+                };
+                crate::system::show_dialog(surface, window, dialog);
             }
             other => crate::system::command(surface, id, other),
         }
@@ -550,6 +606,7 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }
         | MountItem::Shader { .. }
+        | MountItem::GpuView { .. }
         | MountItem::NavShader { .. } => Redraw::Nothing,
         MountItem::Frame { id, .. }
         | MountItem::ViewStyle { id, .. }

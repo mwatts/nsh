@@ -11,39 +11,17 @@ A tooltip is a short hint next to what it is about: what an icon button does, th
 On the desktops and in desktop browsers it shows once the pointer has rested on its trigger for `delay` (500 ms), and
 hides when the pointer leaves or presses the trigger. Once one tooltip has shown, the pointer reads on without
 waiting: moving to another trigger within 300 ms of leaving shows that one's tooltip at once, so each
-tool of a toolbar tells what it is as the pointer passes; a press on a trigger or Escape ends it, and the next
+tool of a toolbar tells what it is as the pointer passes; a press on a trigger ends it, and the next
 tooltip waits for its `delay` again. On every device it also shows at once when the keyboard moves
 the focus to its trigger (Tab, the arrow keys, a shortcut, or the app's `focus()` after a key), and hides when the
-focus leaves or Escape is pressed, so keyboard users read the same hints. A click or a tap that focuses the trigger
+focus leaves, so keyboard users read the same hints. A click or a tap that focuses the trigger
 leaves the tooltip to the pointer, as `focus-visible:` styles do: the press hides it, and the pointer resting on the
 trigger again shows it. Phones and tablets otherwise show a tooltip only when the app opens it (`open`). It never
-takes the pointer or presses, so the trigger works exactly as it does without it.
+takes the pointer, presses or keys, so the trigger, and Escape, work exactly as they do without it.
 
 `Tooltip` from [`nsh/base`](../modules/nsh-base.md) is given as the `tooltip` prop every element has
 ([Common props](index.md#tooltips)), as GPUI's `.tooltip(..)`: the element is what the pointer rests on and what it
 is placed against. The tooltip itself is the bubble: style it with `class` / `style`, and its children are what it says.
-
-```rust tabs
-use nsh_base::tooltip;
-use nsh_core::prelude::*;
-
-fn save_button(on_save: impl Fn() + 'static) -> impl IntoElement {
-    view()
-        .on_press(on_save)
-        .accessibility_label("Save")
-        .p_2()
-        .child(text("💾"))
-        .tooltip(
-            tooltip()
-                .placement(Placement::Bottom)
-                .rounded_md()
-                .bg(rgb(0x111827))
-                .px_2()
-                .py_1()
-                .child(text("Save the document").text_color(white())),
-        )
-}
-```
 
 ```tsx tabs
 import { Text, View } from "nsh";
@@ -64,6 +42,28 @@ function SaveButton(props: { onSave: () => void }) {
       <Text>💾</Text>
     </View>
   );
+}
+```
+
+```rust tabs
+use nsh_base::tooltip;
+use nsh_core::prelude::*;
+
+fn save_button(on_save: impl Fn() + 'static) -> impl IntoElement {
+    view()
+        .on_press(on_save)
+        .accessibility_label("Save")
+        .p_2()
+        .child(text("💾"))
+        .tooltip(
+            tooltip()
+                .placement(Placement::Bottom)
+                .rounded_md()
+                .bg(rgb(0x111827))
+                .px_2()
+                .py_1()
+                .child(text("Save the document").text_color(white())),
+        )
 }
 ```
 
@@ -112,7 +112,7 @@ once hidden, which it keeps while the `transition-*` classes of its `class` run;
 
 | Event | Rust | Description |
 |---|---|---|
-| `onOpenChange` | `.on_open_change(\|e\| ..)` | The pointer rested on the trigger, or left or pressed it (`reason` `"hover"`); the keyboard moved the focus to it, or the focus left it (`"focus"`); Escape was pressed while it showed (`"cancel"`). |
+| `onOpenChange` | `.on_open_change(\|e\| ..)` | The pointer rested on the trigger, or left or pressed it (`reason` `"hover"`); the keyboard moved the focus to it, or the focus left it (`"focus"`). |
 | `onOpen` | `.on_open(\|\| ..)` | It is shown. |
 | `onClose` | `.on_close(\|\| ..)` | It is gone, after its exit; also when the app hid it. |
 

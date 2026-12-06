@@ -1,5 +1,6 @@
 //! The small runtime modules: `nsh/android`
-//! (`isAvailable`, `BackHandler.on("press", …)` over the registry's module),
+//! (`isAvailable`, `BackHandler.on("press" | "progress", …)` over the
+//! registry's module),
 //! `nsh/ios` (`isAvailable`, `InputAccessoryView`), `nsh/mobile`
 //! (`isAvailable`, with the registry's `TabBar`), `nsh`'s `WebView` and
 //! `Video` (their host elements as components, which the compiler makes
@@ -35,6 +36,9 @@ pub(crate) struct PlatformModules {
     /// `BackHandler.on("press", …)` listeners, in order (id, owned
     /// function).
     back: RefCell<Vec<(u32, JsValue)>>,
+    /// `BackHandler.on("progress", …)` listeners, in order (id, owned
+    /// function).
+    back_progress: RefCell<Vec<(u32, JsValue)>>,
     /// `host.on` listeners, in order (id, event, owned function).
     host_listeners: RefCell<Vec<(u32, String, JsValue)>>,
     next: std::cell::Cell<u32>,
@@ -45,7 +49,13 @@ pub(crate) struct PlatformModules {
 impl PlatformModules {
     /// Frees the values held (the state is unregistered).
     pub(crate) fn free_all(&mut self, raw: *mut JsContext) {
-        for (_, f) in self.back.borrow_mut().drain(..) {
+        let back = self.back.borrow_mut().drain(..).collect::<Vec<_>>();
+        let progress = self
+            .back_progress
+            .borrow_mut()
+            .drain(..)
+            .collect::<Vec<_>>();
+        for (_, f) in back.into_iter().chain(progress) {
             // SAFETY: owned values; no JS runs from here on.
             unsafe { qjs::JS_FreeValue(raw, f) };
         }
@@ -110,7 +120,7 @@ unsafe extern "C" fn nothing(
 // --- nsh/android ------------------------------------------------------------------------
 
 /// `BackHandler`: the registry's module (`exitApp`) with listeners of the
-/// hardware back button.
+/// hardware back button and of the back gesture's steps.
 fn back_handler(cx: *mut JsContext) -> JsValue {
     let handler = crate::components::runtime_module(cx, "nsh/mobile", "BackHandler")
         // SAFETY: a new object when the runtime has none.
@@ -121,22 +131,34 @@ fn back_handler(cx: *mut JsContext) -> JsValue {
     handler
 }
 
-/// `BackHandler.on("press", f)`: a function that removes the listener,
-/// which goes by itself with the owner it was added under (the component
-/// rendering), or when hot module replacement runs the module that added
-/// it again.
+/// The `BackHandler` events: their listeners and the root's event that
+/// calls them.
+fn back_listeners(m: &PlatformModules, kind: EventKind) -> &RefCell<Vec<(u32, JsValue)>> {
+    match kind {
+        EventKind::BackProgress => &m.back_progress,
+        _ => &m.back,
+    }
+}
+
+/// `BackHandler.on("press" | "progress", f)`: a function that removes the
+/// listener, which goes by itself with the owner it was added under (the
+/// component rendering), or when hot module replacement runs the module
+/// that added it again.
 unsafe extern "C" fn add_back_listener(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    if dom::string_arg(cx, arg(argc, argv, 0)).as_deref() != Some("press") {
-        // SAFETY: throws on a live context.
-        return unsafe {
-            qjs::JS_ThrowTypeError(cx, c"BackHandler.on: the event is \"press\"".as_ptr())
-        };
-    }
+    let kind = match dom::string_arg(cx, arg(argc, argv, 0)).as_deref() {
+        Some("press") => EventKind::BackPress,
+        Some("progress") => EventKind::BackProgress,
+        _ => {
+            let message = c"BackHandler.on: the event is \"press\" or \"progress\"";
+            // SAFETY: throws on a live context.
+            return unsafe { qjs::JS_ThrowTypeError(cx, message.as_ptr()) };
+        }
+    };
     let f = arg(argc, argv, 1);
     // SAFETY: an inline check.
     if !unsafe { qjs::JS_IsFunction(cx, f) } {
@@ -147,13 +169,18 @@ unsafe extern "C" fn add_back_listener(
     m.next.set(id);
     // SAFETY: a dup the listeners own.
     let first = {
-        let mut back = m.back.borrow_mut();
+        let mut back = back_listeners(m, kind).borrow_mut();
         back.push((id, unsafe { qjs::JS_DupValue(cx, f) }));
         back.len() == 1
     };
     if first {
-        let on = reactive::new_function(cx, c"onBackPress", on_back_press, 0);
-        let r = dom::set_handler(cx, 1, EventKind::BackPress, on);
+        let on = match kind {
+            EventKind::BackProgress => {
+                reactive::new_function(cx, c"onBackProgress", on_back_progress, 1)
+            }
+            _ => reactive::new_function(cx, c"onBackPress", on_back_press, 0),
+        };
+        let r = dom::set_handler(cx, 1, kind, on);
         // SAFETY: ours.
         unsafe { qjs::JS_FreeValue(cx, on) };
         if let Err(e) = r {
@@ -164,7 +191,10 @@ unsafe extern "C" fn add_back_listener(
         cx,
         remove_back_listener,
         0,
-        &mut [qjs::JS_NewFloat64(id as f64)],
+        &mut [
+            qjs::JS_NewFloat64(id as f64),
+            qjs::JS_NewFloat64(kind as u32 as f64),
+        ],
     );
     let remove = crate::web::js::V::own(cx, remove);
     crate::keymap::undo_with_owner(cx, &remove);
@@ -179,11 +209,19 @@ unsafe extern "C" fn remove_back_listener(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    let mut id = 0f64;
-    // SAFETY: one data value, the listener's id.
-    unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    let (mut id, mut kind) = (0f64, 0f64);
+    // SAFETY: two data values, the listener's id and its event's kind.
+    unsafe {
+        qjs::JS_ToFloat64(cx, &mut id, *data);
+        qjs::JS_ToFloat64(cx, &mut kind, *data.add(1));
+    }
+    let kind = if kind as u32 == EventKind::BackProgress as u32 {
+        EventKind::BackProgress
+    } else {
+        EventKind::BackPress
+    };
     let (gone, empty) = {
-        let mut back = modules(cx).back.borrow_mut();
+        let mut back = back_listeners(modules(cx), kind).borrow_mut();
         let i = back.iter().position(|(i, _)| *i == id as u32);
         (i.map(|i| back.remove(i).1), back.is_empty())
     };
@@ -191,10 +229,64 @@ unsafe extern "C" fn remove_back_listener(
         // SAFETY: owned.
         unsafe { qjs::JS_FreeValue(cx, f) };
         if empty {
-            let _ = dom::set_handler(cx, 1, EventKind::BackPress, UNDEFINED);
+            let _ = dom::set_handler(cx, 1, kind, UNDEFINED);
         }
     }
     UNDEFINED
+}
+
+/// A step of the back gesture (`{ phase, progress, edge? }`): every
+/// listener hears it, the newest first, as the views' did before. A
+/// listener that throws leaves the next ones called; the first error is
+/// thrown once they all ran.
+unsafe extern "C" fn on_back_progress(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let e = arg(argc, argv, 0);
+    let listeners: Vec<JsValue> = modules(cx)
+        .back_progress
+        .borrow()
+        .iter()
+        .rev()
+        // SAFETY: dups for the calls.
+        .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
+        .collect();
+    let mut first = None;
+    let mut fatal = false;
+    for f in listeners {
+        if !fatal {
+            let mut args = [e];
+            // SAFETY: a call of an owned function with a borrowed argument,
+            // then its result.
+            unsafe {
+                let r = qjs::JS_Call(cx, f, UNDEFINED, 1, args.as_mut_ptr());
+                if qjs::JS_IsException(r) {
+                    let error = crate::web::js::take_exception(cx);
+                    // An interrupt stops them all.
+                    if qjs::JS_IsUncatchableError(error.raw()) {
+                        first = Some(error);
+                        fatal = true;
+                    } else {
+                        first.get_or_insert(error);
+                    }
+                } else {
+                    qjs::JS_FreeValue(cx, r);
+                }
+            }
+        }
+        // SAFETY: ours.
+        unsafe { qjs::JS_FreeValue(cx, f) };
+    }
+    match first {
+        Some(error) => {
+            let _ = crate::web::js::throw(cx, error);
+            qjs::JS_EXCEPTION
+        }
+        None => UNDEFINED,
+    }
 }
 
 /// The back button: the newest listener first; when none handles it (`true`
@@ -269,6 +361,27 @@ export interface BackListeners {
    * stack pops, else the app exits. The returned function stops listening;
    * a listener added while a component renders stops with the component. */
   on(event: "press", listener: () => boolean | void): () => void;
+  /** Follows the system's back gesture (predictive back, Android 14 and
+   * later): `listener` hears each step of a gesture no modal takes, from
+   * `"start"` to `"end"` (the `press` follows) or `"cancel"`, the most
+   * recently added listener first. While one listens, the stacks leave the
+   * gesture to the app and do not preview their pop. The returned function
+   * stops listening; a listener added while a component renders stops with
+   * the component. */
+  on(event: "progress", listener: (event: BackProgressEvent) => void): () => void;
+}
+
+/** A step of the system's back gesture (`BackHandler.on("progress", ..)`). */
+export interface BackProgressEvent {
+  /** Where it is in the gesture: the finger started it, moved, let go to
+   * go back (the `press` follows), or let go without going back (or the
+   * system cancelled it). */
+  phase: "start" | "move" | "end" | "cancel";
+  /** How far the gesture went, from 0 to 1, as the system reports it. */
+  progress: number;
+  /** The screen edge the swipe started at; absent when the system names
+   * none. */
+  edge?: "left" | "right";
 }
 "#;
 
@@ -460,17 +573,66 @@ pub(crate) const HOST_EXPORTS: &[Item] = &[(
 
 /// The hand-written exports of `nsh/mobile` (with the registry's
 /// `TabBar`).
-pub(crate) const MOBILE_EXPORTS: &[Item] = &[(
-    "isAvailable",
-    Export::Value(|cx| {
-        let env = crate::env::current(cx);
-        boolean(matches!(env.os, Os::Ios | Os::Android) && env.tab_bar)
-    }),
-    Ts::value(
-        "True on iOS (and Mac Catalyst) and Android, unless a platform built outside NSH\nshows no system tab bar there.",
-        "boolean",
+pub(crate) const MOBILE_EXPORTS: &[Item] = &[
+    (
+        "isAvailable",
+        Export::Value(|cx| {
+            let env = crate::env::current(cx);
+            boolean(matches!(env.os, Os::Ios | Os::Android) && env.tab_bar)
+        }),
+        Ts::value(
+            "True on iOS (and Mac Catalyst) and Android, unless a platform built outside NSH\nshows no system tab bar there.",
+            "boolean",
+        ),
     ),
-)];
+    (
+        "Icon",
+        Export::Value(|cx| reactive::new_function(cx, c"Icon", icon, 1)),
+        Ts::function(
+            "A `TabBar` tab's icon (its `icon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. With both props, the symbol\nis a loading and error fallback. Icon describes the icon without rendering a view.",
+            &[
+                "(props: { symbol: string; svg?: string } | { svg: string; symbol?: string }): TabIcon",
+            ],
+        ),
+    ),
+];
+
+/// `Icon(props)`: the tab icon `TabIcon` decodes, `{ svg?, symbol? }`
+/// read from the props once (a JSX call passes getters).
+unsafe extern "C" fn icon(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let props = arg(argc, argv, 0);
+    // SAFETY: a new object and borrowed props; each value read is owned and
+    // either moved into the object or freed.
+    unsafe {
+        let out = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(out) {
+            return out;
+        }
+        if qjs::JS_IsObject(props) {
+            for key in [c"svg", c"symbol"] {
+                let value = qjs::JS_GetPropertyStr(cx, props, key.as_ptr());
+                if qjs::JS_IsException(value) {
+                    qjs::JS_FreeValue(cx, out);
+                    return value;
+                }
+                if qjs::JS_IsString(value) {
+                    if qjs::JS_SetPropertyStr(cx, out, key.as_ptr(), value) < 0 {
+                        qjs::JS_FreeValue(cx, out);
+                        return qjs::JS_EXCEPTION;
+                    }
+                } else {
+                    qjs::JS_FreeValue(cx, value);
+                }
+            }
+        }
+        out
+    }
+}
 
 /// `nsh/ios`.
 pub(crate) const IOS_EXPORTS: &[Item] = &[(
@@ -558,7 +720,20 @@ unsafe extern "C" fn native_component(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1)];
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), qjs::JS_FALSE];
+    native(cx, render_native, 1, &mut data)
+}
+
+/// `gpuView(name, { props, events })`: the component of the GPU views
+/// drawn by the renderer a UI set registered as `name`: a native
+/// component's props and events, and children over what it draws.
+unsafe extern "C" fn gpu_view(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), qjs::JS_TRUE];
     native(cx, render_native, 1, &mut data)
 }
 
@@ -607,8 +782,8 @@ unsafe extern "C" fn render_native(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (name, spec).
-    let (name, spec) = unsafe { (*data, *data.add(1)) };
+    // SAFETY: three data values (name, spec, whether it is a GPU view).
+    let (name, spec, gpu) = unsafe { (*data, *data.add(1), qjs::JS_ToBool(cx, *data.add(2)) == 1) };
     let props = arg(argc, argv, 0);
     let Some(own) = names(cx, spec, c"props") else {
         return qjs::JS_EXCEPTION;
@@ -616,7 +791,8 @@ unsafe extern "C" fn render_native(
     let Some(events) = names(cx, spec, c"events") else {
         return qjs::JS_EXCEPTION;
     };
-    let node = match dom::create_element(cx, Tag::Native) {
+    let tag = if gpu { Tag::GpuView } else { Tag::Native };
+    let node = match dom::create_element(cx, tag) {
         Ok(node) => node,
         Err(e) => return e,
     };
@@ -627,6 +803,14 @@ unsafe extern "C" fn render_native(
         skip.push("children".into());
         let skip_refs: Vec<&str> = skip.iter().map(String::as_str).collect();
         dom::spread_except(cx, node, props, &skip_refs)?;
+        // A GPU view's children show over what it draws.
+        if gpu {
+            let reader = dom::prop_reader(cx, props, "children");
+            let r = dom::insert_value_at(cx, node, reader, None);
+            // SAFETY: ours.
+            unsafe { qjs::JS_FreeValue(cx, reader) };
+            r?;
+        }
         // Its own props, as the component's (`$name`), followed.
         for key in &own {
             let get = dom::prop_reader(cx, props, key);
@@ -752,6 +936,16 @@ pub(crate) const NATIVE_EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "gpuView",
+        Export::Function(gpu_view, 2),
+        Ts::function(
+            "A component for the GPU views drawn by the renderer a UI set registered as\n`name` (Rust `gpu_renderer(\"gallery/scene\", …)` of `nsh-gpu` in the app's\n`#[native_module]` function): its renderer draws the box with the GPU on a\nthread of its own, every frame it needs, under the view's children. It\ntakes every prop of a `View`, its own props `P` (sent to the renderer;\nan animated value reaches it on every frame it changes, without JS) and\nhandlers of the events `E` it emits. Where nothing is registered under\n`name`, or the device has no GPU, it draws nothing of its own.",
+            &[
+                "<P extends object = {}, E extends object = {}>(name: string, spec: NativeComponentSpec<P, E>): (props: GpuViewProps<P, E>) => JSX.Element",
+            ],
+        ),
+    ),
+    (
         "nativeModule",
         Export::Function(native_module, 1),
         Ts::function(
@@ -771,6 +965,12 @@ export type NativeEventHandlers<E> = { [K in keyof E & string as `on${Capitalize
  * platform then pushes its value (a number or a color) to the component
  * on every frame it changes, without JS. */
 export type NativeComponentProps<P, E> = Omit<ViewProps, "children" | "ref"> & { ref?: NativeComponentRef | ((node: NativeComponentRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E>;
+
+/** The props of a GPU view (`gpuView`): a view's, with its children over
+ * what the renderer draws, the renderer's own props `P` (numbers and
+ * colors may be animated values, which reach it without JS) and handlers
+ * of its events `E`. */
+export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E>;
 
 /** What a native component takes and emits. */
 export interface NativeComponentSpec<P, E> {

@@ -138,21 +138,40 @@ final class SystemUi {
         }
         b.setOnDismissListener(d -> {
             if (TestAgent.shownDialog == d) TestAgent.shownDialog = null;
-            if (mounter.dialogs.get(dialogId) == d) mounter.dialogs.remove(dialogId);
+            if (mounter.dialogs.get(dialogId) == d) {
+                mounter.dialogs.remove(dialogId);
+                mounter.dialogMoves.remove(dialogId);
+            }
             if (!answered[0]) {
                 answered[0] = true;
                 answer(mounter, dialogId, -1, field);
             }
         });
         AlertDialog shown = b.create();
+        // A text field keeps the focus it has as the alert shows. The buttons exist once it shows.
+        if (field == null && !sheet) shown.setOnShowListener(d -> focusByDefault(shown, styles));
         if (field != null && shown.getWindow() != null) {
             // The field has the focus as it shows: bring the keyboard up with it.
             shown.getWindow().setSoftInputMode(
                     android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         }
+        // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+        if (shown.getWindow() != null) AppFocus.watch(shown.getWindow().getDecorView());
         shown.show();
         TestAgent.shownDialog = shown;
         mounter.dialogs.put(dialogId, shown);
+        // Its window is the activity's: going for a configuration change, the activity takes it off, unanswered, and
+        // the one made again shows it again, with what was typed in it.
+        mounter.dialogMoves.put(dialogId, () -> {
+            String typed = field != null ? field.getText().toString() : input;
+            answered[0] = true;
+            mounter.dialogs.remove(dialogId);
+            mounter.dialogMoves.remove(dialogId);
+            shown.dismiss();
+            boolean reselect = selectAll && java.util.Objects.equals(typed, input);
+            return () -> dialog(mounter, dialogId, title, message, cancelable, sheet, texts, styles, typed, placeholder,
+                    reselect, required);
+        });
         if (surface != 0 && shown.getWindow() != null) {
             // The theme's shape (corners, insets), filled with the app's color.
             Drawable background = shown.getWindow().getDecorView().getBackground();
@@ -171,6 +190,39 @@ final class SystemUi {
     }
 
     /**
+     * The button a remote's OK presses first: the last default button, else a cancel button, rather than the positive
+     * one, which may be destructive. Android would focus the positive button, whatever its style: as the
+     * alert's window takes focus with keys (a focus requested before it shows is lost then), and on the first key
+     * after touches. In touch mode the button takes no focus.
+     */
+    private static void focusByDefault(AlertDialog shown, int[] styles) {
+        android.widget.Button chosen = shownButton(shown, styles, 0);
+        if (chosen == null) chosen = shownButton(shown, styles, 1);
+        if (chosen == null) return;
+        android.widget.Button button = chosen;
+        button.setFocusedByDefault(true);
+        button.requestFocus();
+        // The first key after touches focuses the default focus from Android 9. Android 8 searches down from the top
+        // instead: focus the button once that search has run. The listener runs just before it.
+        shown.getWindow().getDecorView().getViewTreeObserver().addOnTouchModeChangeListener(inTouchMode -> {
+            if (!inTouchMode) button.post(button::requestFocus);
+        });
+    }
+
+    /** The last shown button of {@code style}: the last three actions' (an empty label's is hidden). */
+    private static android.widget.Button shownButton(AlertDialog shown, int[] styles, int style) {
+        int n = styles.length;
+        // The last button is positive, the one before negative, the one before that neutral.
+        int[] which = {AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL};
+        for (int i = n - 1; i >= Math.max(0, n - 3); i--) {
+            if (styles[i] != style) continue;
+            android.widget.Button button = shown.getButton(which[n - 1 - i]);
+            if (button != null && button.getVisibility() == View.VISIBLE) return button;
+        }
+        return null;
+    }
+
+    /**
      * The text field of an alert ({@link #dialog}), set as {@code b}'s view with the theme's dialog padding, its
      * text {@code input} and its caret after it unless {@code selectAll}.
      */
@@ -179,7 +231,10 @@ final class SystemUi {
         android.content.Context context = b.getContext();
         android.widget.EditText field = new android.widget.EditText(context);
         field.setSingleLine(true);
-        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        // Not full screen in landscape: the alert stays in sight, as the app's inputs do (InputBox).
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN);
         field.setText(input);
         if (placeholder != null) field.setHint(placeholder);
         if (textColor != 0) field.setTextColor(textColor);
@@ -258,6 +313,7 @@ final class SystemUi {
         AlertDialog shown = mounter.dialogs.get(dialogId);
         if (shown == null) return;
         mounter.dialogs.remove(dialogId);
+        mounter.dialogMoves.remove(dialogId);
         shown.dismiss();
     }
 
@@ -287,6 +343,26 @@ final class SystemUi {
     static boolean openUrl(Context context, String url) {
         android.content.Intent intent = new android.content.Intent(
                 android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));
+        Activity activity = activity(context);
+        if (activity == null) intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            (activity != null ? activity : context).startActivity(intent);
+            return true;
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            return false;
+        }
+    }
+
+    /**
+     * {@code AppSettings.open}: opens the app's page in the system's settings (App info,
+     * {@code Settings.ACTION_APPLICATION_DETAILS_SETTINGS} for {@code package:<the app's package>}), where the user
+     * turns back on a permission they denied. From the view's activity, as {@link #openUrl} opens a URL (a new task
+     * from any other context, as the system needs). Whether the system opened it.
+     */
+    static boolean openAppSettings(Context context) {
+        android.content.Intent intent = new android.content.Intent(
+                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.fromParts("package", context.getPackageName(), null));
         Activity activity = activity(context);
         if (activity == null) intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
         try {

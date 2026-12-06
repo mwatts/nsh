@@ -12,12 +12,12 @@
 use std::{cell::RefCell, fmt::Write as _};
 
 use nsh_core::{
-    BorderStyle, Color, Command, EventKind, EventMask, Filter, Gradient, GradientKind,
+    BorderStyle, ClipInset, Color, Command, EventKind, EventMask, Filter, Gradient, GradientKind,
     GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition, MountItem,
     NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior, Transform,
     TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     element::PropEnum,
-    geometry::{DefiniteLength, REM_SIZE, Radians, Size, relative},
+    geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
 };
 use rustc_hash::FxHashMap;
 
@@ -502,16 +502,12 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
             // `-webkit-mask-image` for WebKit, which still needs the prefix.
             let _ = write!(css, "mask-image:{m};-webkit-mask-image:{m};");
         }
+        if let Some(clip) = &effects.clip_path {
+            let _ = write!(css, "clip-path:{};", clip_path(clip));
+        }
     }
     if !shadows.is_empty() {
         let _ = write!(css, "box-shadow:{};", shadows.join(","));
-    }
-    if !s.transform.is_identity() {
-        let _ = write!(
-            css,
-            "transform:{};",
-            css_transform(&s.transform, |_| None).trim_end()
-        );
     }
     let o = s.transform_origin;
     if o.x != relative(0.5) || o.y != relative(0.5) {
@@ -537,7 +533,7 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if s.hidden {
         css.push_str("visibility:hidden;");
     }
-    let cursor = kebab(&format!("{:?}", s.cursor));
+    let cursor = s.cursor.name();
     if cursor != "auto" {
         let _ = write!(css, "cursor:{cursor};");
     }
@@ -560,6 +556,12 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         }
         if p.has(TransitionProps::SHAPE) {
             props.extend(["border-radius", "outline-width"]);
+        }
+        if p.has(TransitionProps::CLIP_PATH) {
+            props.push("clip-path");
+        }
+        if p.has(TransitionProps::FILTER) {
+            props.push("filter");
         }
         let easing = match t.spring {
             // It times itself: its progress over the time it settles in.
@@ -630,6 +632,29 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         None
     };
     (css, border)
+}
+
+/// CSS's `inset()` of a clip path: each edge its points plus its fraction
+/// of the box (`calc()` when it has both, as an interpolated inset does),
+/// then the corners' radii.
+fn clip_path(clip: &ClipInset) -> String {
+    let edge = |o: Points, f: Percentage| match (o.0 != 0.0, f.0 != 0.0) {
+        (true, true) => format!("calc({}px + {}%)", o.0, f.0 * 100.0),
+        (false, true) => format!("{}%", f.0 * 100.0),
+        _ => format!("{}px", o.0),
+    };
+    let (o, f, r) = (clip.offsets, clip.fractions, clip.radii);
+    format!(
+        "inset({} {} {} {} round {}px {}px {}px {}px)",
+        edge(o.top, f.top),
+        edge(o.right, f.right),
+        edge(o.bottom, f.bottom),
+        edge(o.left, f.left),
+        r.top_left.0,
+        r.top_right.0,
+        r.bottom_right.0,
+        r.bottom_left.0
+    )
 }
 
 fn border_style(s: BorderStyle) -> &'static str {
@@ -765,14 +790,18 @@ fn props_json(p: &ViewProps) -> String {
         let _ = write!(s, ",\"longPressDelay\":{d}");
     }
     if let Some(a) = p.pan_activation {
+        use nsh_core::element::PropEnum as _;
         let n = |v: Option<f32>| v.map_or("null".to_owned(), |v| v.to_string());
+        let name = |v: Option<&'static str>| v.map_or("null".to_owned(), |v| format!("\"{v}\""));
         let _ = write!(
             s,
-            ",\"panActivation\":[{},{},{},{}]",
+            ",\"panActivation\":[{},{},{},{},{},{}]",
             n(a.active_offset_x.map(|v| v.0)),
             n(a.active_offset_y.map(|v| v.0)),
             n(a.fail_offset_x.map(|v| v.0)),
-            n(a.fail_offset_y.map(|v| v.0))
+            n(a.fail_offset_y.map(|v| v.0)),
+            name(a.direction.map(|d| d.js_name())),
+            name(a.edge.map(|e| e.js_name()))
         );
     }
     if let Some(l) = &a.label {
@@ -784,6 +813,9 @@ fn props_json(p: &ViewProps) -> String {
     }
     // The role's JS name, which is ARIA's (`columnheader`, `treeitem`).
     let _ = write!(s, ",\"role\":{}", json_str(enum_name(&a.role)));
+    if let Some(o) = a.orientation {
+        let _ = write!(s, ",\"orientation\":{}", json_str(enum_name(&o)));
+    }
     if a.state.disabled {
         s.push_str(",\"disabled\":true");
     }
@@ -873,6 +905,11 @@ fn props_json(p: &ViewProps) -> String {
     if p.continues_text {
         s.push_str(",\"continuesText\":true");
     }
+    // A shown overlay's place in the Tab order: after this view
+    // (`overlayTab`).
+    if let Some(after) = p.tab_after {
+        let _ = write!(s, ",\"tabAfter\":{after}");
+    }
     // A list in its parent's viewport: its cells are read in screen order.
     match p.screen_order {
         Some(nsh_core::geometry::Axis::Vertical) => s.push_str(",\"screenOrder\":\"vertical\""),
@@ -907,11 +944,17 @@ fn input_json(c: &InputConfig) -> String {
     if c.paste_behavior != nsh_core::PasteBehavior::Insert {
         s.push_str(",\"pasteInserts\":false");
     }
+    if let Some(max) = c.paste_max_size {
+        let _ = write!(s, ",\"pasteMaxSize\":{max}");
+    }
     if !c.scrollbar_visible {
         s.push_str(",\"noIndicator\":true");
     }
-    if c.replaced {
-        s.push_str(",\"replaced\":true");
+    if c.report_scroll {
+        s.push_str(",\"reportScroll\":true");
+    }
+    if c.select_text_on_focus {
+        s.push_str(",\"selectTextOnFocus\":true");
     }
     s.push('}');
     s
@@ -1095,6 +1138,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 Some(c) => out.str(&css_color(c)),
                 None => out.raw("null"),
             };
+            if style.transform.is_identity() {
+                out.raw("null");
+            } else {
+                out.str(css_transform(&style.transform, |_| None).trim_end());
+            }
             // `borderCurve: "continuous"`: `nsh.js`'s `placeCorners` draws
             // them, by the frame too.
             if style.continuous_corners {
@@ -1182,6 +1230,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 if !run.after.is_empty() {
                     out.s.push(',');
                     push_str(&mut out.s, &run.after);
+                } else if run.line_height.is_some() {
+                    out.s.push_str(",null");
+                }
+                // Its line's height, when not its own.
+                if let Some(height) = run.line_height {
+                    let _ = write!(out.s, ",{height}");
                 }
                 out.s.push(']');
             }
@@ -1202,7 +1256,22 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 Some(c) => out.str(&css_color(c)),
                 None => out.raw("null"),
             };
-            if !layout.backgrounds.is_empty() || !text.links.is_empty() {
+            // What attachments copy as, where the copy puts them among the
+            // runs (which hold no attachments): hidden ones and ones cut off
+            // copy as nothing.
+            let copies: Vec<_> = text
+                .copy_texts
+                .iter()
+                .filter(|copy| !text.hidden_at(copy.index))
+                .filter_map(|copy| Some((copy, layout.attachment_place(copy.index)?)))
+                .collect();
+            let copies_sent = !copies.is_empty();
+            // A text a line limit cut is named by all of it, as iOS and
+            // macOS name theirs, not by the lines left (`op_t`).
+            let label = layout.spoken_label(text);
+            let label_sent = label.is_some();
+            if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent || label_sent
+            {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
                 out.s.push_str(",[");
                 for (i, b) in layout.backgrounds.iter().enumerate() {
@@ -1219,8 +1288,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 out.s.push(']');
             }
-            if !text.links.is_empty() {
-                // Links, as runs name them: `[node, events]`.
+            if !text.links.is_empty() || copies_sent || label_sent {
+                // Links, as runs name them: `[node, events, stop]` (`stop`
+                // 1 for a stop of Tab, `TextLink::focus_stop`), and its
+                // `href` after them when the link goes somewhere (drawn as
+                // an `<a href>`).
                 out.s.push_str(",[");
                 for (i, link) in text.links.iter().enumerate() {
                     if i > 0 {
@@ -1228,9 +1300,33 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", link.node);
                     push_events(&mut out.s, link.events);
+                    let _ = write!(out.s, ",{}", u8::from(link.focus_stop));
+                    if let Some(href) = text.link_href(i) {
+                        out.s.push(',');
+                        push_str(&mut out.s, href);
+                    }
                     out.s.push(']');
                 }
                 out.s.push(']');
+            }
+            if copies_sent || label_sent {
+                // `[offset, text, run, before]`: the copy text goes after
+                // that run's characters (before its line's break), or
+                // before them (`before` 1).
+                out.s.push_str(",[");
+                for (i, (copy, (run, before))) in copies.iter().enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    let _ = write!(out.s, "[{},", copy.index);
+                    push_str(&mut out.s, &copy.text);
+                    let _ = write!(out.s, ",{run},{}]", u8::from(*before));
+                }
+                out.s.push(']');
+            }
+            if let Some(label) = &label {
+                out.s.push(',');
+                push_str(&mut out.s, label);
             }
             out.end();
         }
@@ -1322,6 +1418,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             out.item("shi").num(*id).end();
         }
         MountItem::NavShader { id, shader } => {
+            #[cfg(feature = "rust-parts")]
+            crate::shader::note(item);
             let layer = shader.as_ref().map(|s| &*s.layer);
             let ms = shader
                 .as_ref()
@@ -1332,7 +1430,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(ms)
                 .end();
         }
+        // GPU views draw nothing on this backend yet
+        // (`docs/dev/gpu-views.md`).
+        MountItem::GpuView { .. } => {}
         MountItem::Shader { id, layer } => {
+            #[cfg(feature = "rust-parts")]
+            crate::shader::note(item);
             out.item("sh")
                 .num(*id)
                 .raw(&crate::shader::encode_layer(layer.as_deref()))
@@ -1428,6 +1531,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.item("video")
                     .num(*id)
                     .opt_str(v.source.as_deref())
+                    .opt_str(v.poster.as_deref())
                     .bool(v.paused)
                     .bool(v.muted)
                     .num(v.volume)
@@ -1441,11 +1545,25 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         },
         MountItem::Command { id, command } => encode_command(out, *id, command),
         MountItem::Component { id, name } => out.item("comp").num(*id).str(name).end(),
+        // `nsh.js` hands each to the component's `setProp`: `[name, value]`,
+        // `[name]` for one removed.
+        MountItem::ComponentProps { id, props } => {
+            let props: Vec<serde_json::Value> = props
+                .iter()
+                .map(|(name, value)| match value {
+                    Some(value) => serde_json::json!([name.as_ref(), value]),
+                    None => serde_json::json!([name.as_ref()]),
+                })
+                .collect();
+            out.item("cprops")
+                .num(*id)
+                .raw(&serde_json::Value::Array(props).to_string())
+                .end();
+        }
         // Browsers hit-test what overflows a box themselves; the keymap
-        // stays in Rust (`nsh_key`).
-        // No registered native components on the web.
-        MountItem::ComponentProps { .. }
-        | MountItem::ComponentPropSlots { .. }
+        // stays in Rust (`nsh_key`). Web components take no slots (they
+        // draw their own content).
+        MountItem::ComponentPropSlots { .. }
         | MountItem::Keymap(_)
         | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }
@@ -1459,6 +1577,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
     match command {
         Command::Focus => out.item("cmd").num(id).str("focus").end(),
         Command::Blur => out.item("cmd").num(id).str("blur").end(),
+        Command::ClearSelection => out.item("cmd").num(id).str("clearSelection").end(),
+        Command::SelectAll => out.item("cmd").num(id).str("selectAll").end(),
         Command::ScrollTo { x, y, animated } => {
             out.item("cmd")
                 .num(id)
@@ -1623,18 +1743,6 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             .str("pickScreenColor")
             .num(*request)
             .end(),
-        // `navigator.share`; a page shares no local files, so a share with
-        // files says only that it has some (`nsh.js` refuses it).
-        Command::Share { id: request, sheet } => out
-            .item("cmd")
-            .num(id)
-            .str("share")
-            .num(*request)
-            .opt_str(sheet.title.as_deref())
-            .opt_str(sheet.text.as_deref())
-            .opt_str(sheet.url.as_deref())
-            .bool(!sheet.files.is_empty())
-            .end(),
         Command::ReadClipboard {
             id: request,
             has_only,
@@ -1723,6 +1831,15 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .raw(&args.to_string())
                 .end();
         }
+        // `nsh.js` hands it to the component's `command`.
+        Command::Native { name, args } => {
+            out.item("cmd")
+                .num(id)
+                .str("native")
+                .str(name)
+                .raw(&args.to_string())
+                .end();
+        }
         // `nsh.js` `hostPost`: nothing comes back.
         Command::HostPost { name, args } => {
             out.item("cmd")
@@ -1765,6 +1882,12 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         // A browser's bars are the browser's; the browser's own developer
         // tools measure the page.
         Command::StatusBar(_) | Command::PerfMonitor(_) | Command::PerfMonitorMode(_) => {}
+        // The app's design tokens, for the platform's own controls (Linux's
+        // menus, iOS's and Android's alerts). The page has none that take
+        // them: the app's views already have them resolved in the core, and
+        // the runtime's dialogs and menus keep the page's own look. Nothing
+        // here is left to change, so this is no unsupported call.
+        Command::Tokens(_) => {}
         // The main window's title is the page's title (`nsh.js` writes it
         // where the app is the page); the rest of a window is the browser's.
         Command::Desktop(desktop) => match (id == nsh_core::ROOT_ID, &**desktop) {
@@ -1787,9 +1910,9 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
             (true, nsh_core::desktop::DesktopCommand::Quit) => {
                 out.item("cmd").num(id).str("quit").end();
             }
-            _ => log::debug!("web: command {desktop:?} is not supported"),
+            _ => nsh_core::platform::warn_unsupported("web", desktop),
         },
-        other => log::debug!("web: command {other:?} is not supported"),
+        other => nsh_core::platform::warn_unsupported("web", other),
     }
 }
 
@@ -1926,6 +2049,61 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_clip_path_is_css_clip_path_and_transitions_by_name() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "clipPath",
+                nsh_core::StyleValue::Str("inset(0 8px 100% 50% round 12px 0 4px 2px)"),
+            )
+            .unwrap();
+        style
+            .set("transitionProperty", nsh_core::StyleValue::Str("clip-path"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("clip-path:inset(0px 8px 100% 50% round 12px 0px 4px 2px);"),
+            "{css}"
+        );
+        assert!(css.contains("transition-property:clip-path;"), "{css}");
+        // Between a length and a percentage, an edge is both: `calc()`.
+        let half = ClipInset::new()
+            .bottom(nsh_core::geometry::percentage(1.0))
+            .lerp(&ClipInset::new().bottom(Points(10.0)), 0.5);
+        assert_eq!(
+            clip_path(&half),
+            "inset(0px 0px calc(5px + 50%) 0px round 0px 0px 0px 0px)"
+        );
+        // `none` writes nothing.
+        style
+            .set("clipPath", nsh_core::StyleValue::Str("none"))
+            .unwrap();
+        assert!(!view_css(&style.view).0.contains("clip-path:inset"));
+    }
+
+    #[test]
+    fn a_shown_overlays_place_in_the_tab_order_reaches_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("tabAfter"));
+        props.tab_after = Some(6);
+        assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_filter_blur_transitions_by_name() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("filter", nsh_core::StyleValue::Str("blur(12px)"))
+            .unwrap();
+        style
+            .set("transitionProperty", nsh_core::StyleValue::Str("filter"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("filter:blur(12px);"), "{css}");
+        assert!(css.contains("transition-property:filter;"), "{css}");
+    }
+
     fn commands(id: u32, command: DesktopCommand) -> String {
         let mut out = Out::new();
         encode_command(&mut out, id, &Command::Desktop(Box::new(command)));
@@ -1981,5 +2159,150 @@ mod tests {
         );
         // Restarting is the browser's (the user reloads).
         assert_eq!(commands(nsh_core::ROOT_ID, DesktopCommand::Restart), "[]");
+    }
+
+    /// The design tokens the core sends every page as it starts are no
+    /// command the page ignores: nothing is drawn and nothing is logged.
+    #[test]
+    fn the_apps_tokens_are_no_unsupported_command() {
+        use std::sync::Mutex;
+
+        static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                if record.level() == log::Level::Warn {
+                    WARNINGS.lock().unwrap().push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).expect("no other logger in these tests");
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let mut out = Out::new();
+        encode_command(
+            &mut out,
+            nsh_core::ROOT_ID,
+            &Command::Tokens(std::sync::Arc::new(nsh_core::element::Tokens::default())),
+        );
+        assert_eq!(out.finish(), "[]");
+        assert_eq!(*WARNINGS.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_videos_poster_reaches_the_browser() {
+        let props = nsh_core::VideoProps {
+            source: Some("https://example.com/clip.mp4".into()),
+            poster: Some("https://example.com/poster.png".into()),
+            ..Default::default()
+        };
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::NativeProps {
+                id: 7,
+                props: NativeProps::Video(Box::new(props)),
+            },
+        );
+        assert_eq!(
+            out.finish(),
+            r#"[["video",7,"https://example.com/clip.mp4","https://example.com/poster.png",false,false,1,1,false,"contain",false,250]]"#
+        );
+    }
+
+    #[test]
+    fn a_native_components_props_and_commands_reach_the_browser() {
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::ComponentProps {
+                id: 4,
+                props: vec![
+                    (
+                        "flvUrl".into(),
+                        Some(serde_json::json!("https://cdn.test/a.flv")),
+                    ),
+                    ("muted".into(), None),
+                ],
+            },
+        );
+        encode(
+            &mut out,
+            &MountItem::Command {
+                id: 4,
+                command: Command::Native {
+                    name: "seek".into(),
+                    args: serde_json::json!({ "to": 3 }),
+                },
+            },
+        );
+        assert_eq!(
+            out.finish(),
+            r#"[["cprops",4,[["flvUrl","https://cdn.test/a.flv"],["muted"]]],["cmd",4,"native","seek",{"to":3}]]"#
+        );
+    }
+
+    #[test]
+    fn style_transform_stays_inline_in_op_s_instead_of_generating_css_classes() {
+        let id = 99_991;
+        let mut classes = Vec::new();
+        for i in 0..(OWN_RULES_AFTER + 3) {
+            let mut style = ViewStyle::default();
+            style.background_color = Color::rgba(25, 51, 76, 255);
+            style
+                .transform
+                .push(TransformKind::TranslateX, i as f32 + 0.5);
+            let mut out = Out::new();
+            encode(
+                &mut out,
+                &MountItem::ViewStyle {
+                    id,
+                    style: Box::new(style),
+                },
+            );
+            let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+            let items = batch.as_array().unwrap();
+            let css_ops: Vec<_> = items.iter().filter(|it| it[0] == "css").collect();
+            if i == 0 {
+                assert_eq!(css_ops.len(), 1);
+                assert!(!css_ops[0][2].as_str().unwrap().contains("transform"));
+            } else {
+                assert!(
+                    css_ops.is_empty(),
+                    "step {i} unexpectedly emitted css ops: {css_ops:?}"
+                );
+            }
+            let s_op = items.iter().find(|it| it[0] == "s").unwrap();
+            classes.push(s_op[2].as_str().unwrap().to_owned());
+            assert_eq!(
+                s_op[5].as_str().unwrap(),
+                format!("translateX({}px)", i as f32 + 0.5)
+            );
+        }
+        assert!(classes.iter().all(|c| c == &classes[0]));
+        assert!(!classes[0].starts_with('i'));
+
+        let mut reset_style = ViewStyle::default();
+        reset_style.background_color = Color::rgba(25, 51, 76, 255);
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::ViewStyle {
+                id,
+                style: Box::new(reset_style),
+            },
+        );
+        let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+        let s_op = batch
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it[0] == "s")
+            .unwrap();
+        assert!(s_op[5].is_null());
     }
 }
