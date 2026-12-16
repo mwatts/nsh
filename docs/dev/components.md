@@ -470,7 +470,8 @@ reasons: `reactive-components.md`.
   it is mounted, so mounting and unmounting it never reach the ref's owner. Once that owner is gone, `node()` is `None`
   and commands do nothing, as with no element carrying it. A measurement (`measure()`) waits in the core for the layout
   of the commit it goes out with, as JS's `Command::Measure` does, and is answered there (`Core::measure`); none goes to
-  the platform.
+  the platform. `text_index_at(point)` on a text block's ref waits the same way and is answered from the block's last
+  final layout (`Core::text_index_at`, the text engine's `index_at`).
 - **Element attributes for system UI**: `.inset_padding(insets)` / `.inset_margin(insets)` add to the padding /
   margin the styles resolve to (a dialog's or a component's system insets, so the app's own padding stays; `env()` terms add the same way),
   `.inline_style(props.style)` applies a `element::Style` prop (a value or a binding).
@@ -509,10 +510,16 @@ a method returning `()` gives `void`, with no reply (JS calls it and moves on, a
 one returning `Result<(), E>` gives `Promise<void>` (rejected with the `Err`'s message: the method runs at the
 commit, after the JS call returned, so it cannot throw); one returning a value gives `Promise<T>` (a wrong argument
 rejects it). Promises settle from the core's events (`JsEvent::Reply`, the boxed value converted then) in the same
-frame's commit rounds. A command (a method returning `()`) given an id, a key or an index the component does not have
-(`DockArea.selectTab`, `DiffView.goToHunk`, `Editor.fold`, `DataTable.scrollToRow`, ...) does nothing and logs a
-`log::warn!` with the method and the value: it runs at the commit, so it cannot throw, and a silent no-op would hide
-the app's bug. Rust calls the methods directly: `ComponentRef::api::<CounterApi>()`.
+frame's commit rounds. An `async fn` method gives `Promise<T>` (`Promise<void>` for `()`) that answers when its work
+ends (`MethodRun::Async`): its arguments are converted in the JS call (a wrong argument rejects), its op
+(`RustCall::MethodTask`) starts it with the API in order with the props set before it, and it runs as a task of the
+component's owner holding the API (`Rc`), so it awaits timers, `fetch`, `background` work or signals as any task of
+the view does; its value, an `Err`'s message or a panic's settles the promise (`Action::Return`), and the component
+going first rejects it ("the component went away before the method finished"). Rust calls the methods directly:
+`ComponentRef::api::<CounterApi>()` (an `async` one is awaited there). A command (a method returning `()`) given an
+id, a key or an index the component does not have (`DockArea.selectTab`, `DiffView.goToHunk`, `Editor.fold`,
+`DataTable.scrollToRow`, ...) does nothing and logs a `log::warn!` with the method and the value: it runs at the
+commit, so it cannot throw, and a silent no-op would hide the app's bug.
 
 ## Modules
 

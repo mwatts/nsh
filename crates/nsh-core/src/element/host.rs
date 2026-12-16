@@ -11,8 +11,8 @@ use super::{
     Accessible, AnyElement, Interactive, IntoReactive,
     builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
-        self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
+        self, CaretEvent, Composition, HintReason, KeyPress, NativeEvent, OverlayPosition,
+        Selection, ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -939,6 +939,21 @@ impl Input {
         )
     }
 
+    /// The selection or caret moved, with where it shows where the
+    /// backend knows it ([`crate::SelectionEvent`]: the caret's rectangle
+    /// and the selection's first line, in the input's coordinates; the GPUI
+    /// backend sends them): where a menu at the caret goes.
+    pub fn on_selection_change_with_rects<M>(
+        self,
+        listener: impl IntoListener<crate::SelectionEvent, M>,
+    ) -> Self {
+        self.listen(
+            EventKind::SelectionChange,
+            listener.into_listener(),
+            events::selection_event,
+        )
+    }
+
     /// The caret moved: with the selection, or as the text scrolled or
     /// wrapped again ([`CaretEvent`]: where it is, in the input and in the
     /// root view).
@@ -951,9 +966,21 @@ impl Input {
     }
 
     /// A key was pressed: the character, `Backspace`, `Enter`, `Escape`,
-    /// `ArrowUp` or `ArrowDown`.
+    /// `ArrowUp` or `ArrowDown`. See [`Self::on_key_press_with_modifiers`].
     pub fn on_key_press<M>(self, listener: impl IntoListener<str, M>) -> Self {
         self.listen(EventKind::KeyPress, listener.into_listener(), events::key)
+    }
+
+    /// A key was pressed, with the modifier keys held ([`KeyPress`]). It
+    /// is reported before the input acts on the key and cannot stop it: a
+    /// key binding with [`crate::keymap::When::Always`] (`on_key_with`)
+    /// takes a key before the focused input sees it.
+    pub fn on_key_press_with_modifiers<M>(self, listener: impl IntoListener<KeyPress, M>) -> Self {
+        self.listen(
+            EventKind::KeyPress,
+            listener.into_listener(),
+            events::key_press,
+        )
     }
 
     /// An input method's composition started, changed or ended (the text

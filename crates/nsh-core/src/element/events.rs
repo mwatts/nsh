@@ -7,7 +7,7 @@ use super::{builder::Listener, task::Executor};
 use crate::{
     Bounds, ContextMenuEvent, EventPayload, JsonValue, MouseEvent, PayloadValue, PinchEvent, Point,
     Points, PressEvent, Size, TouchEvent, WheelEvent,
-    geometry::{DevicePixels, Radians},
+    geometry::{DevicePixels, Radians, point, px},
 };
 
 /// Local files or directories, or web links, dropped on an element
@@ -126,13 +126,29 @@ pub struct GestureEvent<T = f32> {
     pub velocity: f32,
 }
 
-/// An input's selection (UTF-16 units; equal for a caret).
+/// An input's selection (UTF-16 units; equal for a caret). Where it
+/// shows: [`crate::SelectionEvent`]
+/// (`Input::on_selection_change_with_rects`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Selection {
     /// Start.
     pub start: u32,
     /// End.
     pub end: u32,
+}
+
+/// A key an input reports (`on_key_press_with_modifiers`): the typed
+/// text, `Backspace` (text was deleted), `Enter`, or, from the GPUI
+/// backend, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Delete`,
+/// `Escape` and `Tab`, before the input acts on them; with the modifier
+/// keys held where the backend knows them (none otherwise).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyPress {
+    /// The key.
+    pub key: String,
+    /// The modifier keys held.
+    pub modifiers: crate::keymap::Modifiers,
 }
 
 /// The selection of a selectable view changed
@@ -587,6 +603,19 @@ pub(crate) fn key(p: &EventPayload) -> Option<Cow<'_, str>> {
     string(p, "key").map(Cow::Borrowed)
 }
 
+pub(crate) fn key_press(p: &EventPayload) -> Option<Cow<'_, KeyPress>> {
+    Some(Cow::Owned(KeyPress {
+        key: string(p, "key")?.to_owned(),
+        modifiers: crate::keymap::Modifiers {
+            ctrl: flag(p, "ctrlKey"),
+            alt: flag(p, "altKey"),
+            shift: flag(p, "shiftKey"),
+            cmd: flag(p, "metaKey"),
+            alt_graph: flag(p, "altGraphKey"),
+        },
+    }))
+}
+
 pub(crate) fn action(p: &EventPayload) -> Option<Cow<'_, str>> {
     string(p, "actionName").map(Cow::Borrowed)
 }
@@ -625,10 +654,40 @@ pub(crate) fn terminated(p: &EventPayload) -> Option<Cow<'_, str>> {
 }
 
 pub(crate) fn selection(p: &EventPayload) -> Option<Cow<'_, Selection>> {
+    let e = selection_event(p)?;
     Some(Cow::Owned(Selection {
-        start: number(p, "start") as u32,
-        end: number(p, "end") as u32,
+        start: e.start,
+        end: e.end,
     }))
+}
+
+pub(crate) fn selection_event(p: &EventPayload) -> Option<Cow<'_, crate::SelectionEvent>> {
+    Some(match p {
+        EventPayload::Selection(e) => Cow::Borrowed(e),
+        _ => {
+            let start = number(p, "start") as u32;
+            let end = number(p, "end") as u32;
+            let caret = rect_field(p, "caretX", "caretY", "caretWidth", "caretHeight");
+            let first = rect_field(p, "firstX", "firstY", "firstWidth", "firstHeight");
+            Cow::Owned(match caret {
+                Some(caret) => crate::SelectionEvent::showing(start, end, caret, first),
+                None => crate::SelectionEvent::new(start, end),
+            })
+        }
+    })
+}
+
+/// A rectangle named `x`, `y`, `w`, `h` in a map payload. Absent when `x`
+/// is absent, so a zero coordinate is still a rectangle.
+fn rect_field(p: &EventPayload, x: &str, y: &str, w: &str, h: &str) -> Option<Bounds<Points>> {
+    field(p, x)?;
+    Some(Bounds {
+        origin: point(px(number(p, x)), px(number(p, y))),
+        size: Size {
+            width: px(number(p, w)),
+            height: px(number(p, h)),
+        },
+    })
 }
 
 /// The selection of a selectable view (`text`, `start`).
@@ -967,6 +1026,64 @@ mod tests {
                 .unwrap()
                 .uris,
             uris
+        );
+    }
+
+    #[test]
+    fn selection_reads_the_caret_where_the_backend_sends_it() {
+        use crate::{
+            EventPayload, PayloadValue, SelectionEvent,
+            geometry::{bounds, point, px, size},
+        };
+        let plain = EventPayload::Map(vec![
+            ("start", PayloadValue::Number(2.0)),
+            ("end", PayloadValue::Number(5.0)),
+        ]);
+        let s = super::selection_event(&plain).unwrap();
+        assert_eq!((s.start, s.end, s.caret, s.first_rect), (2, 5, None, None));
+        let mut event = SelectionEvent::new(1, 4);
+        event.caret = Some(bounds(point(px(30.0), px(8.0)), size(px(1.0), px(17.0))));
+        event.first_rect = Some(bounds(point(px(8.0), px(8.0)), size(px(22.0), px(17.0))));
+        let sent = EventPayload::Selection(event);
+        let s = super::selection_event(&sent).unwrap();
+        assert_eq!(*s, event);
+        let plain = super::selection(&sent).unwrap();
+        assert_eq!((plain.start, plain.end), (1, 4));
+        let caret = bounds(point(px(12.0), px(4.0)), size(px(2.0), px(18.0)));
+        let line = bounds(point(px(0.0), px(4.0)), size(px(40.0), px(18.0)));
+        let from_fields = EventPayload::Map(vec![
+            ("start", PayloadValue::Number(3.0)),
+            ("end", PayloadValue::Number(3.0)),
+            ("caretX", PayloadValue::Number(12.0)),
+            ("caretY", PayloadValue::Number(4.0)),
+            ("caretWidth", PayloadValue::Number(2.0)),
+            ("caretHeight", PayloadValue::Number(18.0)),
+            ("firstX", PayloadValue::Number(0.0)),
+            ("firstY", PayloadValue::Number(4.0)),
+            ("firstWidth", PayloadValue::Number(40.0)),
+            ("firstHeight", PayloadValue::Number(18.0)),
+        ]);
+        let s = super::selection_event(&from_fields).unwrap();
+        assert_eq!(
+            (s.start, s.end, s.caret, s.first_rect),
+            (3, 3, Some(caret), None)
+        );
+        let from_fields = EventPayload::Map(vec![
+            ("start", PayloadValue::Number(1.0)),
+            ("end", PayloadValue::Number(4.0)),
+            ("caretX", PayloadValue::Number(12.0)),
+            ("caretY", PayloadValue::Number(4.0)),
+            ("caretWidth", PayloadValue::Number(2.0)),
+            ("caretHeight", PayloadValue::Number(18.0)),
+            ("firstX", PayloadValue::Number(0.0)),
+            ("firstY", PayloadValue::Number(4.0)),
+            ("firstWidth", PayloadValue::Number(40.0)),
+            ("firstHeight", PayloadValue::Number(18.0)),
+        ]);
+        let s = super::selection_event(&from_fields).unwrap();
+        assert_eq!(
+            (s.start, s.end, s.caret, s.first_rect),
+            (1, 4, Some(caret), Some(line))
         );
     }
 

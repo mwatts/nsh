@@ -504,8 +504,9 @@ pub fn Quote(props: QuoteProps) -> impl IntoElement {
 
 A Rust app's tests run it headless, in `cargo test` or in `nsh test`, with the same driver: on the real engine,
 without a window, with display frames at 60 Hz, so timers, tasks and animations run as on screen. The driver starts
-the app, keeps a model of the views it shows and takes steps (`press`, `type_text`, `submit`, `scroll`, `wait_for`)
-on views named by selectors (a text, an accessibility label or a test id; `text:`, `label:`, `id:`); a step that
+the app, keeps a model of the views it shows and takes steps (`press`, `type_text`, `submit`, `scroll`, `wait_for`;
+keyboard steps: `select` sets an input's selection, which typing replaces, and `press_key("mod+z")` goes to the
+app's key bindings first, then to the focused input) on views named by selectors (a text, an accessibility label or a test id; `text:`, `label:`, `id:`); a step that
 cannot be taken fails with the texts on screen.
 
 In `cargo test`, `nsh_testing::Headless` (nsh-testing's default features, without QuickJS) runs the root

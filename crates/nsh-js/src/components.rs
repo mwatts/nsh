@@ -1509,14 +1509,12 @@ unsafe extern "C" fn call_method(
     nsh_core::reactive::flush(crate::reactive::Js(cx));
     // A wrong argument's error names the component (`Stepper.setValue`).
     crate::classes::send(cx, this, args, method.promises(), |host| {
-        make(host)
-            .map(|call| RustCall::Method(id, call))
-            .map_err(|e| match e {
-                nsh_core::element::Thrown::Type(m) => {
-                    nsh_core::element::Thrown::Type(format!("{}.{m}", spec.export))
-                }
-                other => other,
-            })
+        make.start(host, id).map_err(|e| match e {
+            nsh_core::element::Thrown::Type(m) => {
+                nsh_core::element::Thrown::Type(format!("{}.{m}", spec.export))
+            }
+            other => other,
+        })
     })
 }
 

@@ -332,6 +332,10 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         super::reactive::call_api(self.state.host, call)
     }
 
+    fn start(&mut self, task: super::MethodTask) -> Option<super::ModuleFuture> {
+        super::reactive::start_api(self.state.host, task)
+    }
+
     fn owner(&self) -> Option<Owner> {
         self.state.owner
     }

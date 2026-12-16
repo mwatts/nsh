@@ -147,8 +147,8 @@ pub use self::{
         TextPartStyle, View, image, text, view,
     },
     call::{
-        AnyValue, EventToJs, JsEvent, JsResult, MethodCall, OpCall, ParkedPost, Posts, RustCall,
-        RustOp, TaskStart, ToJs,
+        AnyValue, EventToJs, JsEvent, JsResult, MethodCall, MethodTask, OpCall, ParkedPost, Posts,
+        RustCall, RustOp, TaskStart, ToJs,
     },
     callback::{
         Callback, CallbackArgs, CallbackHandle, CallbackRet, Exception, JsCall, Settles, Trace,
@@ -160,8 +160,9 @@ pub use self::{
     },
     component::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
-        HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, PropDecode, PropKind, PropSpec,
-        Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, SetCrate, declarations,
+        HOST_PROPS, Method, MethodRun, MethodSpec, Methods, NoEvent, Param, PropDecode, PropKind,
+        PropSpec, Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, SetCrate,
+        declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
@@ -171,7 +172,7 @@ pub use self::{
     env::Environment,
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
-        ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
+        ImageProgress, KeyPress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
         ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
         WebNavigation,
     },
@@ -246,9 +247,9 @@ pub use crate::{
     ModalPresentation, MouseButton, MouseEvent, PanActivation, PanDirection, PanEdge,
     PasteBehavior, PasteEvent, PastedFile, PinchEvent, PinchPhase, PointerEvents, PointerType,
     PressEvent, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation, ScrollAlignment,
-    ScrollEdge, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
-    SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin, Viewability,
-    WheelDelta, WheelEvent, WindowsViewProps,
+    ScrollEdge, SelectionEvent, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
+    StatusBarStyle, SubmitBehavior, TextShadow, TouchEvent, TransformKind, TransformOrigin,
+    Viewability, WheelDelta, WheelEvent, WindowsViewProps,
     animation::{
         Curve, EaseMode, Easing, Extrapolate, Keyframe, KeyframeTiming, MotionChannel, MotionKind,
         MotionPreset, MotionSpec, Output as AnimationOutput, PlaybackDirection, StaggerFrom,
@@ -267,6 +268,7 @@ pub use crate::{
         Weekday,
     },
     style::Color,
+    text::TextLine,
 };
 
 /// What the macros' code and nsh's generated workspace name.

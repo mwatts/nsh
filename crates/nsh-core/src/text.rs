@@ -2243,17 +2243,36 @@ impl TextEngine for ApproxTextEngine {
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
-        // Each character as wide as the others, reported as one line.
+        // Each character is as wide as the others. A text with no hard
+        // break that is wider than its box splits into the line count
+        // `measure` reports, each line an equal share of the characters
+        // (the last the rest). A hard break stays one run: its measured
+        // height already counts the breaks.
         let line = prepared.line;
         let font = prepared.font;
         let natural = prepared.strut_font * 1.2;
         let baseline = natural + (line - natural) * 0.5;
         let advance = font * 0.55;
-        let units = prepared.chars.saturating_add(prepared.astral.len());
-        let mut layout = ApproxLayout {
-            attachments: Vec::new(),
-            attachment_widths: Vec::new(),
-            line: TextLine {
+        let chars_n = prepared.chars;
+        let astral = &prepared.astral;
+        let units = chars_n.saturating_add(astral.len());
+        let unit_of = |k: usize| -> u32 {
+            let before = astral.partition_point(|&i| (i as usize) < k);
+            u32::try_from(k.saturating_add(before)).unwrap_or(u32::MAX)
+        };
+        let width = Points(chars_n as f32 * font.0 * 0.55);
+        let mut count = match size.width {
+            w if prepared.breaks.is_empty() && width > w && w > Points::ZERO => {
+                (width.0 / w.0).ceil()
+            }
+            _ => 1.0,
+        };
+        if prepared.max_lines > 0 {
+            count = count.min(prepared.max_lines as f32);
+        }
+        let count = (count as usize).max(1).min(chars_n.max(1));
+        let lines = if count <= 1 {
+            vec![TextLine {
                 end: u32::try_from(units).unwrap_or(u32::MAX),
                 width: size.width,
                 height: line,
@@ -2261,10 +2280,34 @@ impl TextEngine for ApproxTextEngine {
                 descender: (line - baseline).max(Points::ZERO),
                 x_height: font * 0.5,
                 ..TextLine::default()
-            },
+            }]
+        } else {
+            let per = chars_n.div_ceil(count).max(1);
+            (0..count)
+                .map(|k| {
+                    let from = (k * per).min(chars_n);
+                    let to = ((k + 1) * per).min(chars_n);
+                    TextLine {
+                        start: unit_of(from),
+                        end: unit_of(to),
+                        y: line * k as f32,
+                        width: advance * (to - from) as f32,
+                        height: line,
+                        ascender: baseline,
+                        descender: (line - baseline).max(Points::ZERO),
+                        x_height: font * 0.5,
+                        ..TextLine::default()
+                    }
+                })
+                .collect()
+        };
+        let mut layout = ApproxLayout {
+            attachments: Vec::new(),
+            attachment_widths: Vec::new(),
+            lines,
             advance,
-            chars: u32::try_from(prepared.chars).unwrap_or(u32::MAX),
-            astral: prepared.astral.clone(),
+            chars: u32::try_from(chars_n).unwrap_or(u32::MAX),
+            astral: astral.clone(),
         };
         layout.attachment_widths = prepared
             .attachments
@@ -2288,7 +2331,7 @@ impl TextEngine for ApproxTextEngine {
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
         layout
             .downcast::<ApproxLayout>()
-            .map_or_else(Vec::new, |l| vec![l.line.clone()])
+            .map_or_else(Vec::new, |l| l.lines.clone())
     }
 
     fn attachments(&self, layout: &TextLayout) -> Vec<Option<Point<Points>>> {
@@ -2301,14 +2344,29 @@ impl TextEngine for ApproxTextEngine {
         let Some(l) = layout.downcast::<ApproxLayout>() else {
             return TextPosition::default();
         };
-        TextPosition::new(l.unit_of(l.hit_x(p.x)), Affinity::Downstream)
+        let line = l
+            .lines
+            .iter()
+            .find(|line| p.y < line.y + line.height)
+            .unwrap_or(
+                l.lines
+                    .last()
+                    .expect("an approximate layout has at least one line"),
+            );
+        let x = (p.x - line.x).max(Points::ZERO) + l.x_of(line.start);
+        let k = l.hit_x(x).clamp(l.char_at(line.start), l.char_at(line.end));
+        TextPosition::new(l.unit_of(k), Affinity::Downstream)
     }
 
     fn caret_rect(&self, layout: &TextLayout, position: TextPosition) -> Option<Bounds<Points>> {
         let l = layout.downcast::<ApproxLayout>()?;
+        let line = l.line_at(position.offset)?;
         Some(Bounds::new(
-            point(l.x_of(position.offset), l.line.y),
-            size(Points::ZERO, l.line.height),
+            point(
+                line.x + l.x_of(position.offset) - l.x_of(line.start),
+                line.y,
+            ),
+            size(Points::ZERO, line.height),
         ))
     }
 
@@ -2316,14 +2374,19 @@ impl TextEngine for ApproxTextEngine {
         let Some(l) = layout.downcast::<ApproxLayout>() else {
             return;
         };
-        if range.start >= range.end || range.start >= l.line.end {
+        if range.start >= range.end {
             return;
         }
-        let (x1, x2) = (l.x_of(range.start), l.x_of(range.end));
-        out.push(Bounds::new(
-            point(x1, l.line.y),
-            size(x2 - x1, l.line.height),
-        ));
+        for line in &l.lines {
+            if range.start >= line.end || range.end <= line.start {
+                continue;
+            }
+            let from = range.start.max(line.start);
+            let to = range.end.min(line.end);
+            let x1 = line.x + l.x_of(from) - l.x_of(line.start);
+            let x2 = line.x + l.x_of(to) - l.x_of(line.start);
+            out.push(Bounds::new(point(x1, line.y), size(x2 - x1, line.height)));
+        }
     }
 
     fn register_font(&self, _: &[u8]) -> Result<(), String> {
@@ -2390,12 +2453,13 @@ impl ApproxPrepared {
     }
 }
 
-/// [`ApproxTextEngine`]'s final layout: reported as one line.
+/// [`ApproxTextEngine`]'s final layout. One line when the text fits or has
+/// a hard break; otherwise one line per equal share of the characters.
 struct ApproxLayout {
     attachments: Vec<Option<Point<Points>>>,
+    lines: Vec<TextLine>,
     /// `(char_index, width)` of each attachment, sorted by `char_index`.
     attachment_widths: Vec<(u32, Points)>,
-    line: TextLine,
     /// The width of every character.
     advance: Points,
     chars: u32,
@@ -2426,6 +2490,15 @@ impl ApproxLayout {
             };
         }
         k.min(self.chars)
+    }
+
+    /// The line whose range holds `o`, else the last line when `o` is at
+    /// or past the end.
+    fn line_at(&self, o: u32) -> Option<&TextLine> {
+        self.lines
+            .iter()
+            .find(|line| o < line.end)
+            .or(self.lines.last())
     }
 
     /// The x of the caret at UTF-16 offset `o`.

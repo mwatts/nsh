@@ -107,6 +107,7 @@ pub use crate::element::{
     KeyCapture,
     KeyEvent,
     // Scrolling and lists.
+    KeyPress,
     KeyboardAppearance,
     KeyboardDismissMode,
     KeyboardTaps,

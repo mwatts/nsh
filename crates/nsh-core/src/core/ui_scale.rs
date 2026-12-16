@@ -600,6 +600,14 @@ impl crate::ops::EventPayload {
                 point(&mut e.position);
                 point(&mut e.page_position);
             }
+            P::Selection(e) => {
+                if let Some(caret) = &mut e.caret {
+                    *caret = *caret / scale;
+                }
+                if let Some(first_rect) = &mut e.first_rect {
+                    *first_rect = *first_rect / scale;
+                }
+            }
             P::FileDropAt { page_position, .. } => point(page_position),
             P::TextDrop(drop) => point(&mut drop.page_position),
             P::Drag(drag) => {

@@ -1652,6 +1652,9 @@ pub(super) struct Components {
     /// Elements to measure once this commit is laid out
     /// ([`crate::element::ElementRef::measure`]).
     pub(super) measures: Vec<(NodeId, AnswerSlot<Option<crate::Measurement>>)>,
+    /// Points of text blocks to find the caret offsets of once this commit
+    /// is laid out ([`crate::element::ElementRef::text_index_at`]).
+    pub(super) text_indexes: Vec<(NodeId, crate::Point<Points>, AnswerSlot<Option<u32>>)>,
     /// Lists to tell where their viewports start once this commit is laid
     /// out ([`crate::element::ElementRef::measure_scroll_position`]).
     pub(super) scroll_positions: Vec<(NodeId, AnswerSlot<Option<crate::ListScrollPosition>>)>,
@@ -1842,6 +1845,7 @@ impl Default for Components {
             next_fetch: 1,
             animations: FxHashMap::default(),
             measures: Vec::new(),
+            text_indexes: Vec::new(),
             scroll_positions: Vec::new(),
             transition_times: Vec::new(),
             text_contents: Vec::new(),
@@ -3367,6 +3371,57 @@ impl<M: TextEngine> Core<M> {
                     self.component_failed(host, message);
                 }
                 self.settle(call, result);
+            }
+            RustCall::MethodTask(host, task) => {
+                let mut failed = None;
+                let started = match self
+                    .components
+                    .instances
+                    .get_mut(&host)
+                    .map(|i| &mut i.inner)
+                {
+                    Some(Inner::Component(inner)) => {
+                        // Its view's owner: the API is registered there.
+                        let owner = inner.failure_owner();
+                        match caught(|| inner.start(task)) {
+                            Ok(Some(future)) => Ok((owner, future)),
+                            Ok(None) => {
+                                Err(format!("{} has no ref of this method's type", inner.name()))
+                            }
+                            Err(message) => {
+                                failed = Some(message.clone());
+                                Err(message)
+                            }
+                        }
+                    }
+                    _ => {
+                        drop_caught(task);
+                        Err(format!("node {host} hosts no Rust component"))
+                    }
+                };
+                self.apply_actions();
+                if let Some(message) = failed {
+                    self.component_failed(host, message);
+                }
+                match started {
+                    Ok((owner, future)) => {
+                        let reply = Reply {
+                            call,
+                            executor: Rc::downgrade(&self.components.executor),
+                            sent: false,
+                        };
+                        // A task of the component: it ends with it, and the
+                        // reply's drop rejects the call then.
+                        drop(owner.scope(|| {
+                            crate::element::spawn(async move {
+                                let mut reply = reply;
+                                let result = crate::element::module::catching(future).await;
+                                reply.send(result);
+                            })
+                        }));
+                    }
+                    Err(message) => self.settle(call, Err(message.into())),
+                }
             }
             // Its place, released: the call runs there.
             RustCall::Post(place) => drop(place),
@@ -8779,6 +8834,9 @@ impl<M: TextEngine> Core<M> {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }
             Action::Measure(id, answer) => self.components.measures.push((id, answer)),
+            Action::TextIndex(id, at, answer) => {
+                self.components.text_indexes.push((id, at, answer))
+            }
             Action::MeasureScrollPosition(id, answer) => {
                 self.components.scroll_positions.push((id, answer))
             }
@@ -10621,6 +10679,38 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             None => self.events.push(JsEvent::Component { host, event }),
+        }
+    }
+}
+
+/// Settles call `call` with what an `async` method's task gives, or
+/// rejects it when the task is dropped first (its component went).
+struct Reply {
+    call: u32,
+    executor: std::rc::Weak<Executor>,
+    sent: bool,
+}
+
+impl Reply {
+    fn send(&mut self, result: JsResult) {
+        self.sent = true;
+        match self.executor.upgrade() {
+            Some(executor) if self.call != 0 => executor.act(Action::Return(self.call, result)),
+            _ => {
+                if let Err(e) = &result {
+                    log::warn!(target: "js", "an async method failed: {e}");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.send(Err(
+                "the component went away before the method finished".into()
+            ));
         }
     }
 }

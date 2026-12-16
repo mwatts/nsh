@@ -446,7 +446,7 @@ pub fn Quote(props: QuoteProps) -> impl IntoElement {
 ## 测试
 
 Rust 应用的测试以无界面方式运行它，可以在 `cargo test` 中，也可以在 `nsh test` 中，使用同一个驱动：运行在真实的引擎上，没有窗口，以
-60 Hz 提供显示帧，所以定时器、任务和动画都像在屏幕上一样运行。驱动启动应用，维护一份它所显示视图的模型，并在用选择器指定的视图上执行步骤（`press`、`type_text`、`submit`、`scroll`、`wait_for`），选择器可以是文本、无障碍标签或
+60 Hz 提供显示帧，所以定时器、任务和动画都像在屏幕上一样运行。驱动启动应用，维护一份它所显示视图的模型，并在用选择器指定的视图上执行步骤（`press`、`type_text`、`submit`、`scroll`、`wait_for`；键盘步骤：`select` 设置输入框的选区，输入的文字替换选区；`press_key("mod+z")` 先交给应用的快捷键绑定，再交给获得焦点的输入框），选择器可以是文本、无障碍标签或
 test id（`text:`、`label:`、`id:`）；步骤无法执行时，会带着屏幕上的文字失败。
 
 在 `cargo test` 中，`nsh_testing::Headless`（nsh-testing 的默认特性，不含 QuickJS）运行根组件（`app.screen()`：屏幕上的文字、应用发送的命令）；`EngineConfig::new`

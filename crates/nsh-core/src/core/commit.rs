@@ -379,6 +379,9 @@ impl<M: TextEngine> Core<M> {
         for (id, answer) in std::mem::take(&mut self.components.measures) {
             answer.borrow_mut().deliver(self.measure(id));
         }
+        for (id, at, answer) in std::mem::take(&mut self.components.text_indexes) {
+            answer.borrow_mut().deliver(self.text_index_at(id, at));
+        }
         for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
             answer.borrow_mut().deliver(self.list_scroll_position(id));
         }

@@ -676,6 +676,20 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The caret offset (UTF-16) nearest `at` (in the view's coordinates)
+    /// in text block `id`'s last final layout; `None` when it is no laid
+    /// out text block or the text engine cannot tell.
+    pub fn text_index_at(&self, id: NodeId, at: Point<Points>) -> Option<u32> {
+        let key = self.key(id).ok()?;
+        let layout = self.nodes[key as usize].layout?;
+        let Some(super::LeafContext::Text(cx)) = self.layout.get_node_context(layout) else {
+            return None;
+        };
+        let laid = cx.laid_out.as_ref()?;
+        let at = point(at.x - laid.content.origin.x, at.y - laid.content.origin.y);
+        Some(self.text_engine.hit_test(&laid.layout, at).offset)
+    }
+
     /// Inline attachments get their positions from their text's final layout.
     /// A reveal must make a culled text first, as other commands make their view,
     /// so its attachment can be measured before reveal expands into scrolls.

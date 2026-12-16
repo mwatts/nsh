@@ -284,6 +284,13 @@ pub(crate) enum Action {
     /// Measures the node with the layout of the commit the action goes out
     /// with; the measurement resolves the slot.
     Measure(NodeId, AnswerSlot<Option<crate::Measurement>>),
+    /// The caret offset nearest a point of a text block, with the layout
+    /// of the commit the action goes out with; it resolves the slot.
+    TextIndex(
+        NodeId,
+        crate::geometry::Point<crate::geometry::Points>,
+        AnswerSlot<Option<u32>>,
+    ),
     /// Measures where the list's viewport starts among its rows with the
     /// layout of the commit the action goes out with; the position
     /// resolves the slot.

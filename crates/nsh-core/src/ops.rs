@@ -225,7 +225,7 @@ events! {
     MomentumEnd = "onMomentumEnd": "A scroll view stopped gliding (payload: [`EventPayload::Scroll`]).",
     Dialog = "onDialog": "An alert or action sheet closed (root only; payload: `id`, `index`, -1 when dismissed, and `value`, the text of its text field when it has one).",
     Touch = "onTouch": "Touches on the view or inside it, for the JS touch and responder handlers (payload: [`EventPayload::Touch`]).",
-    SelectionChange = "onSelectionChange": "The selection (or caret) of an input moved (payload: `start`, `end` in UTF-16 units), or the selection of a selectable view changed (payload: `text`, the selected text as a copy gives it, empty once nothing is selected; `start`, where it starts in the view's whole text; `bounds`, the box around it in the view, to which the core adds `pageBounds`; `anchorNode` / `anchorNodeOffset` and `focusNode` / `focusNodeOffset`, the text node of each end and the offset in it, which the core and the runtime turn into `anchor` and `focus`, the list item each end is in).",
+    SelectionChange = "onSelectionChange": "The selection (or caret) of an input moved (payload: `start`, `end` in UTF-16 units, as [`EventPayload::Selection`] when caret geometry is available), or the selection of a selectable view changed (payload: `text`, the selected text as a copy gives it, empty once nothing is selected; `start`, where it starts in the view's whole text; `bounds`, the box around it in the view, to which the core adds `pageBounds`; `anchorNode` / `anchorNodeOffset` and `focusNode` / `focusNodeOffset`, the text node of each end and the offset in it, which the core and the runtime turn into `anchor` and `focus`, the list item each end is in).",
     KeyPress = "onKeyPress": "A key was pressed in an input (payload: `key`: the character, `Backspace` or `Enter`; on iOS also `start` and `end`, the range of the input's text, in UTF-16 units, the edit replaces).",
     LoadEnd = "onLoadEnd": "An image finished loading, or failed.",
     ImageInfo = "onImageInfo": "An `Image.getSize` / `Image.prefetch` request finished (root only; payload: `id`, `width` and `height` in pixels, or `error`).",
@@ -968,6 +968,52 @@ pub struct PressEvent {
     pub clicks: u32,
 }
 
+/// An input's selection ([`EventKind::SelectionChange`]): its range and,
+/// on backends that know them, where it shows.
+/// Rust components hear it with `Input::on_selection_change_with_rects`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SelectionEvent {
+    /// Start (UTF-16 units).
+    pub start: u32,
+    /// End (UTF-16 units; `start` for a caret).
+    pub end: u32,
+    /// The caret's rectangle, in the input's coordinates (its top left
+    /// corner, padding and border included; the text's scrolling applied):
+    /// where a menu at the caret goes.
+    pub caret: Option<Bounds<Points>>,
+    /// The rectangle of the selection's first line, in the same
+    /// coordinates; `None` for a caret.
+    pub first_rect: Option<Bounds<Points>>,
+}
+
+impl SelectionEvent {
+    /// The selection `start..end` (a caret when equal), with no geometry.
+    pub fn new(start: u32, end: u32) -> Self {
+        Self {
+            start,
+            end,
+            ..Self::default()
+        }
+    }
+
+    /// The selection `start..end` with the caret's rectangle. `first_line`
+    /// is the selection's first line. A caret (`start == end`) has none.
+    pub fn showing(
+        start: u32,
+        end: u32,
+        caret: Bounds<Points>,
+        first_line: Option<Bounds<Points>>,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            caret: Some(caret),
+            first_rect: (start != end).then_some(first_line).flatten(),
+        }
+    }
+}
+
 /// Where a context menu was asked for ([`EventKind::ContextMenu`]), in
 /// points.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1540,6 +1586,8 @@ pub enum EventPayload {
     /// `onPressDown`, `onPressUp`), with the modifier keys and the click
     /// count, on backends that know it.
     Press(PressEvent),
+    /// An input's selection and where it shows (`onSelectionChange`).
+    Selection(SelectionEvent),
     /// Local file URLs offered on drag entry or dropped by the user, in the platform's order.
     FileDrop(Vec<String>),
     /// [`Self::FileDrop`] with where the files were let go, in the

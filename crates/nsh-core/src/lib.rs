@@ -50,6 +50,7 @@ pub mod media_session;
 pub mod mobile;
 mod mount;
 pub mod navigation;
+pub mod navigation_key;
 pub mod notifications;
 pub mod open_url;
 mod ops;
@@ -104,6 +105,7 @@ macro_rules! __require_svg {
 pub mod tailwind;
 mod text;
 pub mod text_edit;
+pub mod text_hold;
 pub mod time;
 mod transform;
 pub mod transition;
@@ -169,7 +171,8 @@ pub use crate::{
         ModalPresentation, ModalProp, MouseButton, MouseEvent, NativeProp, NodeId, Op, OverlayProp,
         PasteBehavior, PasteEvent, PastedFile, PayloadValue, PinchEvent, PinchPhase, PointerType,
         PressEvent, Prop, ROOT_ID, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation,
-        ScreenProp, ScrollAlignment, ScrollProp, ScrollbarSetting, SharedResize, SheetDetent,
+        ScreenProp, ScrollAlignment, ScrollProp, ScrollbarSetting, SelectionEvent, SharedResize,
+        SheetDetent,
         SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle, SubmitBehavior, Tag,
         TextDrop, TouchEvent, TouchPhase, TouchPoint, TransitionFallback, Viewability, WebElement,
         WebInput, WebKey, WebLoad, WebSource, WheelDelta, WheelEvent, dialog_default_button,
