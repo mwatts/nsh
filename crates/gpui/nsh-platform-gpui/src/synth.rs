@@ -17,10 +17,10 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{AnyWindowHandle, App, AppContext as _, AsyncApp, Window};
 
-use crate::{
-    input::{KeyEvent, Modifiers},
-    surface::Surface,
-};
+#[cfg(feature = "dev")]
+use crate::input::{KeyEvent, Modifiers};
+#[cfg(feature = "dev")]
+use crate::surface::Surface;
 
 /// Runs `f` in window `window` (the main one or one of the app's own) on
 /// the main thread, then redraws what changed. `None` when it is gone.
@@ -78,6 +78,7 @@ pub(crate) async fn drawn(window: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     true
 }
 
+#[cfg(feature = "dev")]
 /// Presses and releases the key a test step names (`keyboard.press`/`up`,
 /// `app.press`): the step's explicit keystroke is the source, so the key
 /// goes through the router real keys do ([`crate::input::window_key`]) with
@@ -125,6 +126,7 @@ pub(crate) fn press_keys(surface: &Rc<Surface>, stroke: &nsh_core::keymap::Keyst
     handled
 }
 
+#[cfg(feature = "dev")]
 /// The character `stroke` types on the US layout, when it types one.
 fn typed(stroke: &nsh_core::keymap::Keystroke) -> Option<char> {
     match stroke.key {
@@ -136,6 +138,7 @@ fn typed(stroke: &nsh_core::keymap::Keystroke) -> Option<char> {
     }
 }
 
+#[cfg(feature = "dev")]
 /// Presses and releases a programmatic key `vk` in the surface's input
 /// root, as the platform's own action (a menu role, a line break, select
 /// all): no raw notification follows, as no key source reported it. True
@@ -206,6 +209,40 @@ pub(crate) async fn frame(
             Ok((capture(window)?, window.viewport_size()))
         })
     }
+}
+
+/// PNG bytes of `handle`'s content, one pixel per point (what the removed
+/// `shot` step wrote). A denser display's device pixels are scaled to the
+/// window's point size.
+///
+/// On Linux the pixels are read from the X server, so the window has to be
+/// an X11 window (`DISPLAY` set and `WAYLAND_DISPLAY` empty). On macOS and
+/// Windows the frame is GPUI's offscreen image, which needs the `shot`
+/// feature. `Err` when the window has closed or the frame cannot be read.
+pub fn screenshot(
+    handle: gpui::WindowHandle<crate::AppView>,
+    cx: &mut AsyncApp,
+) -> gpui::Task<Result<Vec<u8>, String>> {
+    cx.spawn(async move |cx| match frame(handle.into(), cx).await {
+        None => Err("the window is gone".to_owned()),
+        Some(Err(err)) => Err(format!("{err:#}")),
+        Some(Ok((frame, content))) => {
+            let (w, h) = (
+                f32::from(content.width).round().max(1.0) as u32,
+                f32::from(content.height).round().max(1.0) as u32,
+            );
+            let frame = if (frame.width(), frame.height()) == (w, h) {
+                frame
+            } else {
+                ::image::imageops::resize(&frame, w, h, ::image::imageops::FilterType::Triangle)
+            };
+            let mut png = std::io::Cursor::new(Vec::new());
+            frame
+                .write_to(&mut png, ::image::ImageFormat::Png)
+                .map(|()| png.into_inner())
+                .map_err(|err| err.to_string())
+        }
+    })
 }
 
 /// The window's last frame, in device pixels.

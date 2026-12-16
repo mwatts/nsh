@@ -152,6 +152,7 @@ Features:
 | `video` | videos with GStreamer (`native/video.rs`); without it a video is a placeholder that reports `onError` | Linux |
 | `dev` | the dev server client, log forwarding, the error overlay, the test agent (`dev.rs`, `agent.rs`); the optional parts stay as the build has them, so an embedding app's development build runs apps with its release's parts (`nsh-gpui-host` lists every part itself) | yes |
 | `shot` | screenshots on macOS and Windows (`nsh test --target gpui`'s) through GPUI's `test-support` (`Window::render_to_image`); the tests in windows of GPUI's test platform (`tests.rs`) | macOS, Windows |
+| `test-support` | a host's tests of its accessibility tree in windows of GPUI's test platform, which have no AccessKit adapter (`accessibility::tree`, `accessibility::perform_action`) | no |
 | `runtime-shaders` | GPUI's Metal shaders compiled when the app starts, not by the build (`gpui_platform/runtime_shaders`): builds on a Mac without the Metal Toolchain; nothing elsewhere | the CLI's, where `xcrun metal` fails; never the distribution's |
 
 `shot` turns on GPUI's test support, for the host and the tests; apps that embed the crate leave it off. With it, the
@@ -228,6 +229,25 @@ NSH_RENDER_OUTPUT_DIR=/tmp/nsh-embedding cargo test --manifest-path crates/gpui/
 
 These fixtures disable disk caches and use inert storage. They wait for the app's layout acknowledgement on
 the same GPUI queue as its commit before drawing the screenshots; the deadline only guards against a hang.
+
+### Testing a host's accessibility tree
+
+A window of GPUI's test platform has no AccessKit adapter: nothing attaches, so GPUI builds no tree, and nothing
+sends an action. With `test-support`, and `GPUI_A11Y_ACTIVE=1` in the test's environment (GPUI's `test-support`
+reads it once per process and builds every window's tree as though an assistive technology were attached), a host's
+test reads and acts on what the backend gave the tree:
+
+- `accessibility::tree(window)` is what the surfaces drawn in `window` gave GPUI's tree in its last frame built
+  with a client attached (`access::synthetic`): the views' nodes as the adapter gets them, the focused element's
+  under the focus proxy's id, under a `Window` root, as an AccessKit `TreeUpdate` (`accesskit_consumer::Tree` reads
+  it as the adapters do). A native component's elements push GPUI's own nodes, which are not in it.
+- `accessibility::perform_action(&request, window, cx)` runs an AccessKit `ActionRequest` as GPUI runs one the
+  adapter sends: the listener the view registered for that node and action as the surface painted. It is false when
+  no view took that action on that node.
+
+What is left out is GPUI's routing of a request to its listener and the platform's adapter (NSAccessibility, UI
+Automation, AT-SPI): [Checking the accessibility tree on Linux](#checking-the-accessibility-tree-on-linux) covers
+those.
 
 ## Architecture
 
@@ -458,10 +478,14 @@ and Windows.
   corners, but glyphs, borders, videos and native components are cut by its rectangle.
 - **Effects GPUI cannot draw**: `filter: blur()`, `backdropFilter` and `mixBlendMode` are not drawn (no offscreen
   passes); shadows are not cut out of a translucent fill; `borderCurve: "continuous"` draws circular corners.
-- **Canvas text** is approximated: clipped to its clip's bounds, upright under rotations, made smaller rather than
-  narrower for `maxWidth`, gradients paint it in their middle color, `strokeText` fills, its shadows are not blurred,
-  composite operations and `clearRect` do not apply to it. The images of offscreen canvases hold the glyphs drawn as
-  outlines, which follow every canvas rule; emoji and glyphs of fonts without a matching file stay on screen only.
+- **Canvas text** is shaped by GPUI's text system and drawn as the font's glyph outlines, rasterized with the rest of
+  the drawing (`canvas.rs`), so it is exact: transformed, clipped, stroked, shadowed and composited as any shape.
+  Glyphs without a font file or an outline (emoji, a font GPUI fell back to, any drawn before the system's fonts are
+  found) are approximated: GPUI glyphs above the pixmap, clipped to their clip's bounds, upright under rotations,
+  made smaller rather than narrower for `maxWidth`, in a gradient's middle color, filled for `strokeText`, with
+  unblurred shadows, and without composite operations or `clearRect`. The images of offscreen canvases hold only the
+  glyphs drawn as outlines; emoji and glyphs of fonts without a matching file stay on screen only.
+- **Zooming scroll views**: `zoomTo` and the zoom props are ignored.
 - **Shader effects and transitions**: only shader fills draw (GPUI has no offscreen passes to picture children
   in): an effect's or a transition's children show as they are and a transition changes them at once, a screen effect
   or transition draws nothing, and pages and dialogs with `transitionShader` come and go as they would without it.

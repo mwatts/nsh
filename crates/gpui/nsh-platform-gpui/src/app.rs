@@ -172,6 +172,12 @@ pub struct AppOptions {
     /// functions read it with `nsh_core::element::engine_context`, so each view
     /// reaches its own part of the embedding app.
     pub context: nsh_engine::EngineContext,
+    /// The UI sets the engines of the views made with these options serve,
+    /// in place of the process's ([`set_ui_sets`]): an embedding app gives
+    /// a view it trusts less (a preview of a module someone else wrote,
+    /// say) only the sets that view may reach. A set that is not here does
+    /// not exist for the app the view runs. `None` serves the process's.
+    pub ui_sets: Option<Vec<nsh_core::element::Registry>>,
     /// Mounts a plain JS root in the view instead of opening an implicit
     /// desktop window. The host still controls its own window; explicit
     /// windows, the platform environment and Rust roots are unchanged.
@@ -275,6 +281,7 @@ impl Default for AppOptions {
             data_dir: None,
             storage: None,
             context: Default::default(),
+            ui_sets: None,
             inline_root: false,
             host: nsh_engine::HostChannel::default(),
             transparent: false,
@@ -372,6 +379,12 @@ pub struct AppView {
 }
 
 impl AppView {
+    /// Characters typed after an action that moves focus, still waiting
+    /// for a field. The caller inserts them. Empty when nothing is waiting.
+    pub fn take_pending_text(&self) -> String {
+        crate::text_input::take_pending(&self.surface)
+    }
+
     /// A view with no app yet (in `cx.new(|cx| AppView::new(...))`). Set
     /// [`AppOptions::inline_root`] to embed a plain JS root in the view.
     pub fn new(options: AppOptions, window: &mut Window, cx: &mut Context<Self>) -> AppView {
@@ -1232,7 +1245,7 @@ fn engine_config(options: &AppOptions, app: App) -> EngineConfig {
         // NSH draws no header: a page's `header` sits at its top.
         header_heights: nsh_core::NO_NATIVE_HEADER,
         limits: options.limits,
-        ui_sets: ui_sets(),
+        ui_sets: options.ui_sets.clone().unwrap_or_else(ui_sets),
         runtime: None,
         support_dir: nsh_engine::support_dir(),
         data_dir: options.data_dir.clone(),

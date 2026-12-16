@@ -143,6 +143,8 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
     let _in = crate::window::enter(surface, root);
     if surface.window_focus_requested.take() && !focus.is_focused(window) {
         let focus = focus.clone();
+        // After this paint. Text already queued for the next field stays
+        // queued: this only moves the window's focus handle.
         window.defer(cx, move |window, cx| window.focus(&focus, cx));
     }
     // The focused field's caret shows while the surface has the window's
@@ -151,11 +153,29 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
     if crate::text_input::window_focus(surface, has_focus) {
         window.refresh();
     }
-    if crate::text_input::wants_text(surface)
+    // Register while this view contains the window's focus, even with no
+    // field. A paint that waits until a field is focused drops the
+    // characters of the turn the field takes the keyboard: that focus is
+    // deferred, so the turn's keys find no handler. A native component
+    // that has the keyboard keeps its own characters; registering here
+    // would hand them to the next field.
+    let target = if crate::native::focused(surface, window) {
+        None
+    } else if focus.is_focused(window) {
+        Some(focus.clone())
+    } else if focus.contains_focused(window, cx) {
+        window.focused(cx)
+    } else {
+        None
+    };
+    let mut live = false;
+    if let Some(target) = target
         && let Some(view) = view.upgrade()
     {
-        window.handle_input(focus, gpui::ElementInputHandler::new(bounds, view), cx);
+        window.handle_input(&target, gpui::ElementInputHandler::new(bounds, view), cx);
+        live = true;
     }
+    crate::text_input::set_handler_live(surface, live);
 
     if hitbox.is_hovered(window) {
         let (x, y) = root_point(surface, window.mouse_position());
@@ -195,6 +215,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         if button == 0 && crate::input::window_drag(&s, x, y) {
             if crate::window::movable(&s, root) {
                 window.start_window_move();
+                crate::text_input::disarm(&s);
             }
             return;
         }
@@ -223,6 +244,11 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             },
         );
         cx.stop_propagation();
+        // A press that did not focus a field cancels text waiting for one.
+        // The press handler then arms a fresh wait if the app handled it.
+        if crate::text_input::focused(&s).is_none() {
+            crate::text_input::disarm(&s);
+        }
         crate::rt::flush(cx);
     });
 
@@ -372,13 +398,6 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         let (dx, dy, precise) = match e.delta {
             ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y), true),
             ScrollDelta::Lines(l) => (-l.x * LINE, -l.y * LINE, false),
-            // Pages (a wheel set to scroll one screen at a time) are the
-            // viewport's width and height; the surface's size stands for
-            // it, as a page is on the web backend. Steps, like lines.
-            ScrollDelta::Pages(p) => {
-                let (width, height) = s.size();
-                (-p.x * width, -p.y * height, false)
-            }
         };
         let event = WheelEvent {
             x,
@@ -393,7 +412,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         // `onWheel` keeps GPUI's unit, pages in points; positive toward the
         // end, as `dx`.
         let delta = match e.delta {
-            ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => nsh_core::WheelDelta::Points(
+            ScrollDelta::Pixels(_) => nsh_core::WheelDelta::Points(
                 nsh_core::geometry::point(nsh_core::Points(dx), nsh_core::Points(dy)),
             ),
             ScrollDelta::Lines(l) => {
@@ -468,6 +487,9 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             repeat: e.is_held,
             modifiers: crate::keys::modifiers(&e.keystroke.modifiers),
         };
+        if vk == Some(crate::keys::VK_ESCAPE) {
+            crate::text_input::disarm(&s);
+        }
         let handled = if crate::native::focused(&s, window) {
             crate::input::component_key(&s, event, raw.as_ref())
         } else {
@@ -481,6 +503,19 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         if handled {
             cx.stop_propagation();
             window.prevent_default();
+        } else if !crate::native::focused(&s, window)
+            && let Some(text) = e.keystroke.key_char.as_deref()
+            && !crate::text_input::handler_live(&s)
+        {
+            // The handler is registered on a later paint. Take the
+            // character now so this turn does not drop it. When a handler
+            // is up, the input method delivers the character instead.
+            let text: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !text.is_empty() {
+                crate::text_input::typed_without_handler(&s, &text);
+                cx.stop_propagation();
+                window.prevent_default();
+            }
         }
         crate::rt::flush(cx);
     });

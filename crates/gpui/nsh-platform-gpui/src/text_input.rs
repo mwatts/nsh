@@ -16,16 +16,23 @@
 //! key and input method calls into its operations and its changes into
 //! events.
 //!
-//! Text arrives through GPUI's input handler, never as key downs: while
-//! an editable field has the focus, the surface's element registers its
+//! Text arrives through GPUI's input handler. Whenever the surface's view
+//! contains the window's focus, its element registers the
 //! [`crate::app::AppView`] as the window's input handler
-//! (`Window::handle_input`), and the view hands every call to [`ime`]
-//! here. Typed characters come as `replace_text_in_range` once the key
-//! down was not taken (keys the field takes, as Backspace or Ctrl+A, stop
-//! there); input methods mark text (`replace_and_mark_text_in_range`, the
-//! composition shown underlined at the caret, the clause being converted
-//! thicker) and commit it, and ask where the caret is
-//! (`bounds_for_range`) to place their candidate window.
+//! (`Window::handle_input`), whether or not a field is focused, and the
+//! view hands every call to [`ime`] here. Typed characters come as
+//! `replace_text_in_range` once the key down was not taken (keys the field
+//! takes, as Backspace or Ctrl+A, stop there). Text typed with no field
+//! waits only after an action that can move focus (a binding, a menu item,
+//! a press, or `set_focus` on the stack), and only until a field takes the
+//! keyboard, the wait is cancelled, or about three seconds pass on the
+//! surface clock. Anything else typed with no field is dropped. A character
+//! that arrives before the handler is registered follows the same rule.
+//! Input methods mark text
+//! (`replace_and_mark_text_in_range`, the composition shown underlined at
+//! the caret, the clause being converted thicker) and commit it on a
+//! settled field, and ask where the caret is (`bounds_for_range`) to place
+//! their candidate window.
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
@@ -48,7 +55,10 @@
 //!
 //! `onKeyPress` reports what typing inserts and deletes, as UIKit does
 //! (nothing for pasted text, no Backspace for a selection typed over), and
-//! Escape, as on the other desktops.
+//! Escape, as on the other desktops; and, before the input acts on them,
+//! the arrows, Delete and Tab. The keys from the keyboard carry the
+//! modifiers held. A handler cannot stop the input: the app's key bindings
+//! (`crate::keymap`) see a key first and take it.
 //!
 //! Shortcuts use the platform's command key: Ctrl, or Command on macOS
 //! (where Option moves by words and Command to the line's edges).
@@ -712,6 +722,8 @@ struct Focus {
     /// `set_focus` is on the stack. Text typed now waits for the field it
     /// settles on.
     changing: bool,
+    /// The last paint registered the window's input handler.
+    handler: bool,
 }
 
 thread_local! {
@@ -887,8 +899,36 @@ fn move_focus(surface: &Rc<Surface>, view: Option<&NshView>, old: Option<&NshVie
         view.changed();
     }
     blink::update();
-    // The input handler is registered (or not) by the next frame.
+    // The window's input handler follows on the next paint. Until then a
+    // character key is delivered here, so the turn of the focus change
+    // does not drop it.
     surface.invalidate();
+}
+
+/// The last paint registered the window's input handler for `surface`.
+pub(crate) fn set_handler_live(surface: &Surface, live: bool) {
+    FOCUS.with(|f| {
+        f.borrow_mut().entry(surface.key()).or_default().handler = live;
+    });
+}
+
+/// Whether the last paint registered the window's input handler.
+pub(crate) fn handler_live(surface: &Surface) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|focus| focus.handler)
+    })
+}
+
+/// A character arrived with no input handler registered. The focused field
+/// takes it, or the armed queue keeps it for the next field.
+pub(crate) fn typed_without_handler(surface: &Rc<Surface>, text: &str) {
+    if !queue_if_unsettled(surface, text)
+        && let Some((view, input)) = ime::field(surface)
+    {
+        insert(surface, &view, &input, text, true);
+    }
 }
 
 /// An action that can move focus just ran. Text typed now waits for the
@@ -999,7 +1039,31 @@ pub(crate) fn removing(surface: &Surface, view: &NshView) {
     }
 }
 
-/// Drops text waiting for a field. Escape, or the window going inactive.
+/// Text still waiting for a field, and the wait ends. A save that runs
+/// before the field mounts takes it.
+pub(crate) fn take_pending(surface: &Surface) -> String {
+    if !armed(surface) {
+        return String::new();
+    }
+    FOCUS.with(|f| {
+        f.borrow_mut()
+            .get_mut(&surface.key())
+            .map(|focus| {
+                focus.until = None;
+                std::mem::take(&mut focus.pending)
+                    .into_iter()
+                    .filter_map(|held| match held {
+                        Held::Text(text) => Some(text),
+                        Held::Key(..) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Drops text waiting for a field. A pointer press that focuses nothing,
+/// Escape, or the window going inactive.
 pub(crate) fn disarm(surface: &Surface) {
     FOCUS.with(|f| {
         if let Some(focus) = f.borrow_mut().get_mut(&surface.key()) {
@@ -1033,9 +1097,25 @@ fn armed(surface: &Surface) -> bool {
     })
 }
 
-/// Queues `text` while the queue is armed and the engine has not handled
-/// the key that armed it, or while focus is moving. False when the
-/// character goes to the focused field, or nowhere.
+/// A plain character is text for the next field, not a binding of the
+/// list that still has the keyboard. Space on the Inbox is one.
+pub(crate) fn character_is_text(surface: &Surface) -> bool {
+    armed(surface) && !wants_text(surface) && has_pending(surface)
+}
+
+/// Text is already waiting for the next field. A binding pressed again
+/// with nothing waiting (`j` down a list) still fires.
+fn has_pending(surface: &Surface) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|focus| !focus.pending.is_empty())
+    })
+}
+
+/// Queues `text` while the queue is armed and no editable field has the
+/// keyboard, or while focus is moving. False when the character goes to
+/// the focused field, or nowhere.
 fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
     let plain: String = text.chars().filter(|c| !c.is_control()).collect();
     if plain.is_empty() {
@@ -1073,10 +1153,11 @@ fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
     true
 }
 
-/// Gives what waits to the focused field, in order. Text is inserted. A
-/// key goes to the field as if typed now. It stops while the engine has
-/// not handled a key that armed the queue again, and with no field yet,
-/// while the queue is armed. A field taking the last of it ends the wait.
+/// Gives what waits to the focused field, in order: text is inserted, a
+/// key goes to the field as if typed now. It stops while the engine has not
+/// handled a key that armed the queue again (Return in the editor), and
+/// with no field yet, while the queue is armed. A field taking the last of
+/// it ends the wait.
 fn flush_pending(surface: &Rc<Surface>) {
     if !armed(surface) && !wants_text(surface) {
         disarm(surface);
@@ -1299,9 +1380,9 @@ pub(crate) mod ime {
         range: Option<Range<usize>>,
         text: &str,
     ) {
-        // No field yet, or the engine has not handled the key that may
-        // move focus. Keep the text, in order, for the field that has the
-        // keyboard when that key is handled.
+        // No field yet, or focus is moving: keep the text in order for the
+        // field that takes the keyboard, ahead of what that field receives
+        // after it has it.
         if super::queue_if_unsettled(surface, text) {
             return;
         }
@@ -1344,9 +1425,9 @@ pub(crate) mod ime {
         text: &str,
         selected: Option<Range<usize>>,
     ) {
-        // A composition needs a settled field. Text typed while the
-        // engine has not handled the key that may move focus is committed
-        // onto the next field instead of marking the one that is leaving.
+        // A composition needs a settled field. Text typed while focus is
+        // moving is committed onto the next field instead of marking the
+        // one that is leaving.
         if super::queue_if_unsettled(surface, text) {
             return;
         }
@@ -1542,7 +1623,36 @@ fn key_press(surface: &Surface, view: &NshView, key: &str) {
     });
 }
 
-/// Reports the selection if it moved and JS listens, then the caret.
+/// Reports `key`, pressed on the keyboard with `m` held.
+fn key_press_with(surface: &Surface, view: &NshView, key: &str, m: Modifiers) {
+    send(surface, view, EventKind::KeyPress, || {
+        EventPayload::Map(vec![
+            ("key", PayloadValue::Str(key.to_owned())),
+            ("altKey", PayloadValue::Bool(m.alt)),
+            ("ctrlKey", PayloadValue::Bool(m.ctrl)),
+            ("metaKey", PayloadValue::Bool(m.meta)),
+            ("shiftKey", PayloadValue::Bool(m.shift)),
+        ])
+    });
+}
+
+/// The `onKeyPress` name of a key reported before the input acts on it
+/// (the input moves the caret, deletes forward, or Tab moves the focus).
+fn navigation_key(vk: u16) -> Option<&'static str> {
+    Some(match vk {
+        VK_LEFT => "ArrowLeft",
+        VK_RIGHT => "ArrowRight",
+        VK_UP => "ArrowUp",
+        VK_DOWN => "ArrowDown",
+        VK_DELETE => "Delete",
+        VK_TAB => "Tab",
+        _ => return None,
+    })
+}
+
+/// Reports the selection if it moved and JS listens (with the caret's and
+/// the selection's first line's rectangles, [`nsh_core::SelectionEvent`]),
+/// then the caret.
 fn report_selection(surface: &Surface, view: &NshView, input: &InputState) {
     if view.state().events.contains(EventKind::SelectionChange) {
         let range = {
@@ -1553,10 +1663,9 @@ fn report_selection(surface: &Surface, view: &NshView, input: &InputState) {
         };
         if input.reported.replace(range) != range {
             send(surface, view, EventKind::SelectionChange, || {
-                EventPayload::Map(vec![
-                    ("start", PayloadValue::Number(range.0 as f64)),
-                    ("end", PayloadValue::Number(range.1 as f64)),
-                ])
+                let mut event = nsh_core::SelectionEvent::new(range.0, range.1);
+                (event.caret, event.first_rect) = selection_rects(view, input);
+                EventPayload::Selection(event)
             });
         }
     }
@@ -1592,6 +1701,47 @@ fn caret_bounds(view: &NshView, input: &InputState) -> nsh_core::Bounds<Points> 
         ),
         size: nsh_core::geometry::size(Points(CARET_WIDTH), Points(h)),
     }
+}
+
+/// The caret's rectangle and the selection's first line (none for a
+/// caret), in the view's coordinates: the editor's offset by the content
+/// box.
+fn selection_rects(
+    view: &NshView,
+    input: &InputState,
+) -> (
+    Option<nsh_core::Bounds<Points>>,
+    Option<nsh_core::Bounds<Points>>,
+) {
+    let Some(layout) = input.layout() else {
+        return (None, None);
+    };
+    let content = content_rect(view, input).origin;
+    let (ox, oy) = input.origin(&layout);
+    let rect = |x: f32, y: f32, w: f32, h: f32| nsh_core::Bounds {
+        origin: nsh_core::Point {
+            x: content.x + Points(ox + x),
+            y: content.y + Points(oy + y),
+        },
+        size: nsh_core::Size {
+            width: Points(w),
+            height: Points(h),
+        },
+    };
+    let model = input.model.borrow();
+    let secure = input.secure();
+    let (cx, cy, ch) = layout.caret(model.display_caret(secure));
+    let caret = rect(cx, cy, CARET_WIDTH, ch);
+    let first = model.has_selection().then(|| {
+        let (s, e) = model.selection();
+        let (s, e) = (model.to_display(s, secure), model.to_display(e, secure));
+        layout
+            .rects(s, e)
+            .into_iter()
+            .next()
+            .map(|(x, y, w, h)| rect(x, y, w, h))
+    });
+    (Some(caret), first.flatten())
 }
 
 /// Reports the composition if it started, changed or ended since last
@@ -1678,7 +1828,7 @@ fn submit(surface: &Rc<Surface>, view: &NshView, input: &InputState, blur: bool)
     send(surface, view, EventKind::SubmitEditing, || {
         EventPayload::Text { text, count }
     });
-    // A submit may move focus, so text typed after it waits.
+    // A submit may move focus (Return in an editor splits the block).
     arm(surface);
     if blur {
         set_focus(surface, None);
@@ -2336,6 +2486,14 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     };
     // Command+Left / Right on macOS: the line's edges (Home / End's).
     let edge = mac && m.meta && (vk == VK_LEFT || vk == VK_RIGHT);
+    // Reported before the input acts, so that a component knows where the
+    // caret was (a block editor moves to the next block from the last
+    // line); a binding that takes the key (`crate::keymap`) ran before.
+    if let Some(name) = navigation_key(vk)
+        && !input.composing()
+    {
+        key_press_with(surface, &view, name, m);
+    }
     match vk {
         // The input method takes the keys it composes with.
         _ if input.composing() => false,
@@ -2401,7 +2559,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // Backspace in an empty field deletes nothing but is still a
             // key press.
             if deleted || empty {
-                key_press(surface, &view, "Backspace");
+                key_press_with(surface, &view, "Backspace", m);
             }
             input.goal_x.set(None);
             after_edit(surface, &view, &input, deleted);
@@ -2419,7 +2577,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         // focus from the field (`navigation::key_pressed`).
         _ if vk == VK_ESCAPE => {
             if !m.ctrl && !m.alt && !event.repeat {
-                key_press(surface, &view, "Escape");
+                key_press_with(surface, &view, "Escape", m);
             }
             false
         }

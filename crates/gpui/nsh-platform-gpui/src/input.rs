@@ -1660,10 +1660,11 @@ fn captures(
 /// A key from the window while one of the surface's native components has
 /// the keyboard focus; true when handled. GPUI gives the component the key
 /// first (its key bindings, then its key listeners), so this sees only
-/// keys the component let through: the window's shortcuts, then the app's
-/// bindings as while a text field is edited (a binding whose `when` is
-/// `auto` leaves typing keys to the component), then the menu's shortcuts.
-/// Every other key stays the component's.
+/// keys the component let through: the window's shortcuts (the reserved
+/// quit key among them), then the app's bindings and the menu's shortcuts
+/// as while a text field is edited (one whose `when` is `auto` leaves the
+/// component the keys it types, moves or deletes with). Every other key
+/// stays the component's.
 pub(crate) fn component_key(
     surface: &Rc<Surface>,
     event: KeyEvent,
@@ -2677,6 +2678,8 @@ fn find_press(
     .map(|p| p.clicked(modifiers.core(), clicks))
 }
 
+/// Starts a press with the pointer at `at` (root coordinates):
+/// `onPressDown`.
 fn press_in(surface: &Rc<Surface>, press: &mut Press, at: (f32, f32)) {
     if let Some(kind) = press.press_in() {
         press_event(surface, press, kind, at);
@@ -2686,8 +2689,16 @@ fn press_in(surface: &Rc<Surface>, press: &mut Press, at: (f32, f32)) {
 /// Ends a press: `onPressUp`, then `onPress` if `fire` (released inside)
 /// and it was no long press. `at` is the pointer in root coordinates.
 fn press_out(surface: &Rc<Surface>, press: &mut Press, fire: bool, at: (f32, f32)) {
-    for kind in press.press_out(fire) {
+    let kinds: Vec<_> = press.press_out(fire).collect();
+    let pressed = kinds.contains(&EventKind::Press);
+    for kind in kinds {
         press_event(surface, press, kind, at);
+    }
+    // A press the app handled may move focus. Text typed after it waits
+    // for the field. A press that focuses nothing has already dropped
+    // whatever was waiting.
+    if pressed {
+        crate::text_input::arm(surface);
     }
 }
 
@@ -2705,8 +2716,9 @@ fn press_event(surface: &Surface, press: &Press, kind: EventKind, (x, y): (f32, 
 }
 
 fn cancel_press(surface: &Rc<Surface>, p: &mut Pointer) {
+    let at = (p.x, p.y);
     if let Some(mut press) = p.press.take() {
-        press_out(surface, &mut press, false, (p.x, p.y));
+        press_out(surface, &mut press, false, at);
     }
 }
 

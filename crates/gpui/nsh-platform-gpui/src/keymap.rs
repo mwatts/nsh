@@ -131,14 +131,27 @@ pub(crate) fn key_stroke(
         None => KeyMatch::None,
     };
     if let Some(id) = found.fired() {
+        let plain = stroke.is_some_and(|key| {
+            matches!(key.key, Key::Char(_))
+                && !key.modifiers.ctrl
+                && !key.modifiers.alt
+                && !key.modifiers.cmd
+        }) && crate::text_input::character_is_text(surface);
+        // A list still focused binds Space. While text is waiting for the
+        // next field, that character is part of the text.
+        if plain {
+            return false;
+        }
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
             EventPayload::Value(PayloadValue::Number(id as f64)),
         );
-        // Escape cancels text waiting for a field. Every other binding may
-        // move focus, so text typed straight after it waits for that field.
-        if event.vk != keys::VK_ESCAPE {
+        // Escape cancels text waiting for a field. Every other binding that
+        // takes its key may move focus, so text typed straight after it
+        // waits for that field. One passing the key through leaves it to
+        // be typed where it is.
+        if event.vk != keys::VK_ESCAPE && found.consumed() {
             crate::text_input::arm(surface);
         }
     }
@@ -431,7 +444,13 @@ mod tests {
                     meta: modifiers.cmd,
                 },
             };
-            key_stroke(&surface, &event, editing, None, text.map(|t| (t, modifiers)))
+            key_stroke(
+                &surface,
+                &event,
+                editing,
+                None,
+                text.map(|t| (t, modifiers)),
+            )
         };
         // Shift+A types `A`; `é` has no virtual key code and still types.
         // (With no engine running nothing is dispatched: what the key

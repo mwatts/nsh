@@ -44,7 +44,7 @@ use std::{
 };
 
 use gpui::{
-    Font, FontFeatureTag, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, LineLayout,
+    Font, FontFeatures, FontId, FontStyle, FontWeight, GlyphId, LineLayout,
     SharedString, TextRun, TextSystem, WindowTextSystem, px,
 };
 use nsh_core::{
@@ -556,17 +556,24 @@ impl GpuiTextEngine {
         };
         // GPUI takes tags of letters and digits; nsh also accepts `_`, which
         // no registered OpenType feature uses, so such a tag is left out.
-        let mut features = style
+        let features: Vec<(String, u32)> = style
             .font_feature_settings
             .effective(style.font_variant)
-            .filter_map(|(tag, value)| Some((FontFeatureTag::new(tag)?, value)))
-            .peekable();
+            .filter_map(|(tag, value)| {
+                let s = std::str::from_utf8(&tag).ok()?;
+                if s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    Some((s.to_owned(), value))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let font = Font {
             family,
-            features: if features.peek().is_none() {
+            features: if features.is_empty() {
                 FontFeatures::default()
             } else {
-                FontFeatures::new(features)
+                FontFeatures(std::sync::Arc::new(features))
             },
             fallbacks,
             weight: FontWeight(f32::from(style.font_weight)),
@@ -4138,6 +4145,31 @@ pub(crate) mod tests {
         assert!(second.width.0 > first.width.0);
     }
 
+    /// A point maps to the caret position nearest it: on the line at its
+    /// height (the first above the text, the last below it), at the
+    /// nearer edge of the character under it.
+    #[test]
+    fn index_at_finds_the_nearest_caret_position() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let t = text(&[("Hx\nsecond line", plain(20.0))]);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let lines = engine.lines(&layout);
+        let (first, second) = (&lines[0], &lines[1]);
+        let at = |x: f32, y: f32| engine.hit_test(&layout, point(Points(x), Points(y))).offset;
+        let middle = |l: &TextLine| (l.y + l.height / 2.0).0;
+        assert_eq!(at(0.0, middle(first)), 0);
+        assert_eq!(at(first.width.0 + 50.0, middle(first)), 2);
+        assert_eq!(at(0.0, middle(second)), 3);
+        assert_eq!(at(second.width.0 + 50.0, middle(second)), 14);
+        assert_eq!(at(-10.0, -10.0), 0);
+        assert_eq!(at(1.0e4, 1.0e4), 14);
+        // Inside "H" near its left edge, inside "x" near its right one.
+        assert_eq!(at(1.0, middle(first)), 0);
+        assert_eq!(at(first.width.0 - 1.0, middle(first)), 2);
+    }
+
     #[test]
     fn trailing_spaces_hang_in_the_line_width() {
         let Some(engine) = engine() else {
@@ -4601,8 +4633,8 @@ pub(crate) mod tests {
         assert_eq!(
             engine.font(&featured).features.tag_value_list(),
             &[
-                (FontFeatureTag::expect_valid(*b"ss01"), 3),
-                (FontFeatureTag::expect_valid(*b"tnum"), 0)
+                (String::from("ss01"), 3),
+                (String::from("tnum"), 0),
             ]
         );
         assert!(engine.font(&style).features.tag_value_list().is_empty());

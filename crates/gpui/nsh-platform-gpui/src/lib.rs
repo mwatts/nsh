@@ -53,7 +53,6 @@ mod selectable_view;
 mod shader;
 mod stats;
 mod surface;
-#[cfg(feature = "dev")]
 mod synth;
 mod system;
 mod text;
@@ -83,6 +82,8 @@ pub use nsh_engine::{
 #[cfg(feature = "js")]
 pub use nsh_engine::{LoadedPackage, accept_package, load_package, package, verify_package};
 
+#[cfg(feature = "test-support")]
+pub use crate::access::testing as accessibility;
 #[cfg(feature = "js")]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
@@ -95,4 +96,5 @@ pub use crate::{
     chrome::titlebar_options,
     image::AssetBase,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},
+    synth::screenshot,
 };

@@ -150,6 +150,68 @@ function App() {
 mount(App);
 "#;
 
+/// A field 40 points tall with 8 of padding under a 40-point strip; a
+/// press on the strip writes what the field's last selection event said
+/// into it: the range, then the caret's and the first line's left edge,
+/// vertical middle and width, rounded (`-` for none).
+const SELECTION_RECTS: &str = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+type Rect = { x: number; y: number; width: number; height: number };
+const shown = (r?: Rect) =>
+  r ? `${Math.round(r.x)} ${Math.round(r.y + r.height / 2)} ${Math.round(r.width)}` : "-";
+
+function App() {
+  const text = signal("abcd");
+  let last = "none";
+  return (
+    <View style={{ flex: 1 }}>
+      <View focusable={false} onPress={() => text.set(last)} style={{ height: 40 }} />
+      <Input
+        autoFocus
+        value={text()}
+        onChange={({ value }) => text.set(value)}
+        onSelectionChange={(e) => {
+          last = `${e.start} ${e.end} caret ${shown(e.caret)} first ${shown(e.firstRect)}`;
+        }}
+        style={{ height: 40, padding: 8 }}
+      />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// A field that logs its key presses (with Shift and Control) and caret
+/// moves, under keymap bindings that take Control+Up and Tab wherever the
+/// focus is; a press on the strip above writes the log into the field.
+const KEYS_AND_BINDINGS: &str = r#"
+import { keymap, mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+function App() {
+  const text = signal("abcd");
+  const log: string[] = [];
+  keymap.bind("ctrl+up", () => log.push("bound"), { when: "always" });
+  keymap.bind("tab", () => log.push("bound tab"), { when: "always" });
+  return (
+    <View style={{ flex: 1 }}>
+      <View focusable={false} onPress={() => text.set(log.join("|"))} style={{ height: 40 }} />
+      <Input
+        autoFocus
+        value={text()}
+        onChange={({ value }) => text.set(value)}
+        onKeyPress={(e) => log.push(e.key + (e.shiftKey ? "+shift" : "") + (e.ctrlKey ? "+ctrl" : ""))}
+        onSelectionChange={(e) => log.push(`sel ${e.start}`)}
+        style={{ height: 40 }}
+      />
+    </View>
+  );
+}
+mount(App);
+"#;
+
 /// A host view around a surface that holds the window's focus itself,
 /// as an embedding app's own widgets do.
 struct Host {
@@ -366,12 +428,22 @@ fn windows(cx: &mut TestAppContext) {
     the_app_s_shortcuts_reach_it_while_a_native_component_has_the_keyboard(cx);
     js_and_rust_view_shortcuts_fire_together_in_either_order(cx);
     each_view_s_functions_read_the_context_its_options_gave_its_engine(cx);
+    presses_carry_the_point_text_index_at_reads(cx);
+    selections_carry_the_caret_and_first_line_rectangles(cx);
+    keys_are_reported_before_the_field_acts_and_bindings_take_them_first(cx);
+    a_view_given_its_own_ui_sets_serves_those_and_not_the_process_s(cx);
+    #[cfg(feature = "test-support")]
+    accessibility(cx);
     quit_and_close_requests_go_to_the_handler_instead_of_acting(cx);
     the_quit_shortcut_asks_the_app_without_quitting(cx);
     an_auto_hidden_menu_bar_shows_on_alt_alone_and_while_a_menu_is_open(cx);
     asset_uris_resolve_in_the_first_directory_that_has_the_file(cx);
     the_host_s_theme_overrides_win_over_the_app_s_tokens_they_name(cx);
     releasing_shift_before_alt_keeps_the_auto_hidden_menu_bar_hidden(cx);
+    text_typed_as_a_field_mounts_reaches_it(cx);
+    text_typed_with_no_action_does_not_reach_a_later_field(cx);
+    text_typed_after_a_shortcut_reaches_a_field_mounted_later(cx);
+    text_typed_after_a_shortcut_is_dropped_once_the_second_passes(cx);
     the_app_s_state_follows_its_window_s_activation_and_visibility(cx);
     a_secondary_click_on_a_drag_area_reaches_its_on_context_menu(cx);
     props_and_commands_reach_a_native_component_whose_view_is_not_drawn(cx);
@@ -555,6 +627,65 @@ fn compositions_are_reported_and_hold_values_until_they_end(cx: &mut TestAppCont
     ime(&view, cx, |s| crate::text_input::char_input(s, "好"));
     assert_eq!(field_text(&view, cx).as_deref(), Some("held好"));
     wait_for(&view, cx, "compose ni|end|compose hao|change held好|end");
+}
+
+fn selections_carry_the_caret_and_first_line_rectangles(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", SELECTION_RECTS, &[]).unwrap();
+    let (view, cx) =
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "abcd");
+    let strip = gpui::point(gpui::px(20.0), gpui::px(20.0));
+    // Whichever end the caret started at, it moves and ends at the start:
+    // at the padding, in the middle of the 40-point field, one point wide.
+    cx.simulate_keystrokes("end");
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    cx.simulate_click(strip, gpui::Modifiers::default());
+    wait_for(&view, cx, "0 0 caret 8 20 1 first -");
+    // All of it selected: the first line starts at the padding, and the
+    // caret, at the end, where the line ends.
+    let all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    cx.simulate_keystrokes(all);
+    cx.run_until_parked();
+    cx.simulate_click(strip, gpui::Modifiers::default());
+    let report = wait_until(&view, cx, |t| t.starts_with("0 24 caret"));
+    let n: Vec<f32> = report.split(' ').filter_map(|w| w.parse().ok()).collect();
+    let [_, _, caret_x, caret_y, caret_w, first_x, first_y, first_w] = n[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!((caret_y, caret_w), (20.0, 1.0), "{report}");
+    assert_eq!((first_x, first_y), (8.0, 20.0), "{report}");
+    assert!(first_w > 60.0, "{report}");
+    assert!((first_x + first_w - caret_x).abs() <= 1.0, "{report}");
+}
+
+fn keys_are_reported_before_the_field_acts_and_bindings_take_them_first(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", KEYS_AND_BINDINGS, &[]).unwrap();
+    let (view, cx) =
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "abcd");
+    for keys in ["end", "left", "shift-left", "delete", "ctrl-up", "tab"] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+    cx.simulate_click(
+        gpui::point(gpui::px(20.0), gpui::px(20.0)),
+        gpui::Modifiers::default(),
+    );
+    // Each key before what the field did with it: the caret moved, the
+    // selection deleted (Backspace reports the deletion); the bound keys
+    // never reached the field.
+    let expected = "ArrowLeft|sel 3|ArrowLeft+shift|sel 2|Delete|Backspace|sel 2|bound|bound tab";
+    let log = wait_until(&view, cx, |t| t.contains("bound tab"));
+    assert!(log.ends_with(expected), "{log}");
 }
 
 fn an_embedded_surface_takes_the_keyboard_when_its_app_focuses_a_field(cx: &mut TestAppContext) {
@@ -805,6 +936,8 @@ fn tab_wraps_around_inside_an_open_dialog(cx: &mut TestAppContext) {
     wait_for(&view, cx, "second");
 }
 
+/// A native component that takes the keyboard and records each key down
+/// it sees, letting every key go on; it shares its focus handle once drawn.
 struct KeyLog {
     keys: Rc<std::cell::RefCell<Vec<String>>>,
     focus: Rc<std::cell::RefCell<Option<gpui::FocusHandle>>>,
@@ -949,6 +1082,217 @@ fn the_app_s_shortcuts_reach_it_while_a_native_component_has_the_keyboard(cx: &m
     );
     wait_for(&view, cx, "fired revert bound bound new");
 }
+
+/// Dispatches one key and does not park. The following input stays in the
+/// same turn as a shortcut that focuses a field on the next one.
+fn type_key(cx: &mut VisualTestContext, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.update(|window, cx| {
+        window.dispatch_keystroke(keystroke, cx);
+    });
+}
+
+/// No field yet. `n` mounts and focuses one on the next turn. `abc` is
+/// typed in that same turn, with no wait between the two.
+const FIELD_ON_THE_NEXT_TURN: &str = r#"
+import { keymap, View, mount, signal } from "nsh";
+import { Input } from "nsh/base";
+import { currentWindow } from "nsh/desktop";
+
+function App() {
+  const shown = signal(false);
+  currentWindow().set({ title: "ready" });
+  keymap.bind("n", () => {
+    setTimeout(() => shown.set(true), 0);
+  }, { when: "always" });
+  return (
+    <View style={{ flex: 1 }}>
+      <If when={shown()}>
+        <Input autoFocus style={{ height: 30 }} />
+      </If>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+fn text_typed_as_a_field_mounts_reaches_it(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", FIELD_ON_THE_NEXT_TURN, &[]).unwrap();
+    let (view, cx) = owned_view(cx, inline_options(), code, |_| {});
+    flush_engine(&view, cx);
+    cx.run_until_parked();
+    type_key(cx, "n");
+    cx.simulate_input("abc");
+    let start = Instant::now();
+    loop {
+        if field_text(&view, cx).as_deref() == Some("abc") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "text typed as the field mounts, saw {:?}",
+            field_text(&view, cx)
+        );
+        cx.run_until_parked();
+    }
+}
+
+/// A field is on screen and not focused. Nothing arms the queue.
+const UNFOCUSED_FIELD: &str = r#"
+import { View, mount } from "nsh";
+import { Input } from "nsh/base";
+
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Input style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+fn text_typed_with_no_action_does_not_reach_a_later_field(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", UNFOCUSED_FIELD, &[]).unwrap();
+    let (view, cx) = owned_view(cx, inline_options(), code, |_| {});
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        let laid_out = view.read_with(cx, |view, _| {
+            fn height(view: &crate::view::NshView) -> f32 {
+                if view.state().input.is_some() {
+                    return view.state().frame.size.height.0;
+                }
+                let mut found = 0.0_f32;
+                view.with_children(|children| {
+                    for child in children {
+                        found = found.max(height(child));
+                    }
+                });
+                found
+            }
+            height(&view.surface().root)
+        });
+        if laid_out > 0.0 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the field never mounted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    type_key(cx, "x");
+    let place = view.read_with(cx, |view, _| {
+        fn find(view: &crate::view::NshView) -> Option<(f32, f32, f32, f32)> {
+            if view.state().input.is_some() {
+                let frame = view.state().frame;
+                return Some((
+                    frame.origin.x.0,
+                    frame.origin.y.0,
+                    frame.size.width.0,
+                    frame.size.height.0,
+                ));
+            }
+            let mut found = None;
+            view.with_children(|children| {
+                for child in children {
+                    if found.is_none() {
+                        found = find(child);
+                    }
+                }
+            });
+            found
+        }
+        let origin = view.surface().origin.get();
+        (origin, find(&view.surface().root))
+    });
+    let bar = if cfg!(target_os = "macos") { 0.0 } else { 28.0 };
+    let (x, y) = match place.1 {
+        Some((fx, fy, _, fh)) => (place.0.0 + fx + 8.0, place.0.1 + fy + fh / 2.0),
+        None => (20.0, bar + 15.0),
+    };
+    cx.simulate_click(
+        gpui::point(gpui::px(x), gpui::px(y)),
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(
+        field_text(&view, cx).as_deref(),
+        Some(""),
+        "a letter with no action stays out of the field at {place:?} click {x} {y}"
+    );
+}
+
+/// `n` mounts the field over several frames. `abc` is typed before any of
+/// those frames, and the field still receives it.
+const FIELD_AFTER_SEVERAL_TURNS: &str = r#"
+import { keymap, View, mount, signal } from "nsh";
+import { Input } from "nsh/base";
+import { currentWindow } from "nsh/desktop";
+
+function App() {
+  const shown = signal(false);
+  currentWindow().set({ title: "later" });
+  keymap.bind("n", () => {
+    let left = 3;
+    const step = () => {
+      left -= 1;
+      if (left === 0) shown.set(true);
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }, { when: "always" });
+  return (
+    <View style={{ flex: 1 }}>
+      <If when={shown()}>
+        <Input autoFocus style={{ height: 30 }} />
+      </If>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+fn text_typed_after_a_shortcut_reaches_a_field_mounted_later(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", FIELD_AFTER_SEVERAL_TURNS, &[]).unwrap();
+    let (view, cx) = owned_view(cx, inline_options(), code, |_| {});
+    flush_engine(&view, cx);
+    cx.run_until_parked();
+    type_key(cx, "n");
+    type_key(cx, "a");
+    type_key(cx, "b");
+    type_key(cx, "c");
+    let start = Instant::now();
+    loop {
+        cx.run_until_parked();
+        if field_text(&view, cx).as_deref() == Some("abc") {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the field reads {:?}, not abc",
+            field_text(&view, cx)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The same shortcut and text, then the surface clock passes the wait
+/// before the field mounts. The field stays empty.
+fn text_typed_after_a_shortcut_is_dropped_once_the_second_passes(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", FIELD_ON_THE_NEXT_TURN, &[]).unwrap();
+    let (view, cx) = owned_view(cx, inline_options(), code, |_| {});
+    flush_engine(&view, cx);
+    cx.run_until_parked();
+    type_key(cx, "n");
+    type_key(cx, "a");
+    type_key(cx, "b");
+    type_key(cx, "c");
+    view.read_with(cx, |view, _| view.surface().advance_clock(3.0));
+    let text = wait_until(&view, cx, |_| true);
+    assert_eq!(text, "", "text older than a few seconds is not inserted");
+}
+
 /// A native component that records what it is handed.
 struct Recorder {
     log: Rc<std::cell::RefCell<Vec<String>>>,
@@ -1547,7 +1891,7 @@ mount(() => <View style={{ flex: 1 }}>
 fn presses_carry_where_the_pointer_was(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|window, cx| AppView::new(test_options(), window, cx));
     view.update(cx, |view, _| {
-        view.load(App::Rust(Root::of::<press_point::PressPoint>()))
+        view.load(App::Rust(crate::Root::of::<press_point::PressPoint>()))
     });
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     wait_for(&view, cx, "none");
@@ -1606,6 +1950,65 @@ fn wait_until(
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A field showing whether `test/context` exists for this engine.
+const REACHES: &str = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+import { nativeModule } from "nsh";
+
+function App() {
+  const text = signal("waiting");
+  setTimeout(() => {
+    try {
+      const { Whose } = nativeModule<{ Whose: { now(): string } }>("test/context");
+      text.set(`reaches ${Whose.now()}`);
+    } catch {
+      text.set("no set");
+    }
+  }, 0);
+  return (
+    <View style={{ flex: 1 }}>
+      <Input autoFocus value={text()} onChange={({ value }) => text.set(value)} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+fn a_view_given_its_own_ui_sets_serves_those_and_not_the_process_s(cx: &mut TestAppContext) {
+    let mut context = nsh_core::element::Registry::ui_set("test/context");
+    context.module::<Whose>();
+    crate::set_ui_sets(vec![nsh_base::registry(), context.clone()]);
+    let code = nsh_bundler::compile_module("App.tsx", REACHES, &[]).unwrap();
+    use gpui::AppContext as _;
+    let (pair, cx) = cx.add_window_view(|window, cx| {
+        let view = |sets: Option<Vec<nsh_core::element::Registry>>,
+                    window: &mut Window,
+                    cx: &mut gpui::Context<Pair>| {
+            let options = AppOptions {
+                context: nsh_engine::EngineContext::default().with(Desk("own")),
+                ui_sets: sets,
+                ..inline_options()
+            };
+            cx.new(|cx| AppView::new(options, window, cx))
+        };
+        Pair {
+            // The process's sets, `test/context` among them.
+            a: view(None, window, cx),
+            // Its own: `nsh/base` alone.
+            b: view(Some(vec![nsh_base::registry()]), window, cx),
+        }
+    });
+    let (a, b) = pair.read_with(cx, |pair, _| (pair.a.clone(), pair.b.clone()));
+    for view in [&a, &b] {
+        view.update(cx, |view, _| {
+            view.load(App::Js(Bundle::source(code.clone())))
+        });
+    }
+    wait_for(&a, cx, "reaches own");
+    wait_for(&b, cx, "no set");
 }
 
 /// A view the window's root holds, as an embedding app's frame does.
@@ -2147,7 +2550,6 @@ fn wait_until_blurred(view: &Entity<AppView>, cx: &mut VisualTestContext) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-
 /// A pressable strip over a focused field that shows what each press
 /// carried: the field reads the modifier keys and click count of the last
 /// press.
@@ -2273,6 +2675,94 @@ fn mouse_events_carry_the_position_button_and_modifiers(cx: &mut TestAppContext)
         &view,
         cx,
         "enter 20 15 in 30 25 null false | move 40 20 in 50 30 null false | leave 110 20 in 120 30 null false",
+    );
+}
+
+/// A Rust app: a line of ten "m"s inside 8 points of padding, over a
+/// focused field. The field first reads the width of one "m" and the
+/// line's height; a press on the line then writes where it was in the
+/// line and in the window, and the caret offset `text_index_at` finds
+/// there.
+mod press_text_index {
+    use nsh_core::{EventKind, EventPayload, PressEvent, element::input, prelude::*};
+
+    #[component]
+    pub(super) fn PressPoint() -> impl IntoElement {
+        let report = signal(String::from("none"));
+        let line = element_ref();
+        view()
+            .flex_1()
+            .p(px(8.0))
+            .child(
+                text("mmmmmmmmmm")
+                    .focusable(false)
+                    .element_ref(&line)
+                    .on_text_layout(move |geometry: &nsh_core::TextGeometry| {
+                        if let Some(first) = geometry.lines().first() {
+                            report.set(format!(
+                                "m {:.2} line {:.2}",
+                                first.width.0 / 10.0,
+                                first.height.0
+                            ));
+                        }
+                    })
+                    .on(EventKind::Press, move |p: &EventPayload| {
+                        let EventPayload::Press(PressEvent {
+                            position: l,
+                            page_position: g,
+                            ..
+                        }) = *p
+                        else {
+                            report.set("no position".into());
+                            return;
+                        };
+                        spawn(async move {
+                            let index = line.text_index_at(l).await;
+                            report.set(format!(
+                                "at {:.1} {:.1} in {:.1} {:.1} index {index:?}",
+                                l.x.0, l.y.0, g.x.0, g.y.0
+                            ));
+                        });
+                    }),
+            )
+            .child(
+                input()
+                    .auto_focus(true)
+                    .value(move || report.get())
+                    .h(px(30.0)),
+            )
+    }
+}
+
+fn presses_carry_the_point_text_index_at_reads(cx: &mut TestAppContext) {
+    let (view, cx) =
+        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+    view.update(cx, |view, _| {
+        view.load(App::Rust(crate::Root::of::<press_text_index::PressPoint>()))
+    });
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    let metrics = wait_until(&view, cx, |t| t.starts_with("m "));
+    let n: Vec<f32> = metrics.split(' ').filter_map(|w| w.parse().ok()).collect();
+    let [m, line] = n[..] else {
+        panic!("{metrics:?}")
+    };
+    assert!(m > 1.0 && line > 1.0, "{metrics}");
+    // A quarter into the third "m", half way down the line: the line's
+    // point is the window's less the padding, and the caret offset there
+    // is the third character's (2).
+    let (x, y) = (2.25 * m, line / 2.0);
+    cx.simulate_click(
+        gpui::point(gpui::px(8.0 + x), gpui::px(8.0 + y)),
+        gpui::Modifiers::default(),
+    );
+    wait_for(
+        &view,
+        cx,
+        &format!(
+            "at {x:.1} {y:.1} in {:.1} {:.1} index Some(2)",
+            8.0 + x,
+            8.0 + y
+        ),
     );
 }
 
@@ -2899,4 +3389,81 @@ fn a_background_app_s_hidden_main_window_is_not_focused(cx: &mut TestAppContext)
     request(WindowRequest::Show, cx);
     wait_for(&view, cx, "focused=true");
     cx.update(|_, cx| crate::window::set_in_background(false, cx));
+}
+
+/// A button that sets the focused field's text, and a disabled one.
+#[cfg(feature = "test-support")]
+const ACCESSIBLE_BUTTONS: &str = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+function App() {
+  const text = signal("none");
+  return (
+    <View style={{ flex: 1, padding: 8, gap: 8 }}>
+      <View accessibilityRole="button" accessibilityLabel="Save" onPress={() => text.set("saved")} style={{ width: 80, height: 30 }} />
+      <View accessibilityRole="button" accessibilityLabel="Delete" accessibilityState={{ disabled: true }} onPress={() => text.set("deleted")} style={{ width: 80, height: 30 }} />
+      <Input autoFocus value={text()} style={{ height: 30 }} />
+    </View>
+  );
+}
+mount(App);
+"#;
+
+/// The views' nodes are in the tree a host's test reads, with their roles,
+/// names and states, the focused field's under the focus proxy, and a
+/// `Click` request reaches the button it names as a press does.
+#[cfg(feature = "test-support")]
+fn accessibility(cx: &mut TestAppContext) {
+    use gpui::accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
+
+    cx.executor().allow_parking();
+    crate::set_ui_sets(vec![nsh_base::registry()]);
+    let (view, cx) =
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    cx.simulate_accessibility_activation();
+    let code = nsh_bundler::compile_module("App.tsx", ACCESSIBLE_BUTTONS, &[]).unwrap();
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "none");
+    cx.refresh().unwrap();
+    let click = |target_node| ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node,
+        data: None,
+    };
+    let named = |cx: &mut VisualTestContext, role: Role, name: &str| {
+        let tree = cx.update(|window, _| crate::accessibility::tree(window));
+        tree.nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(name))
+    };
+    wait_until_window(cx, "the Save button is in the tree", |cx| {
+        named(cx, Role::Button, "Save").is_some()
+    });
+    let (save, node) = named(cx, Role::Button, "Save").unwrap();
+    assert!(node.supports_action(Action::Click) && !node.is_disabled());
+    let (delete, node) = named(cx, Role::Button, "Delete").expect("the Delete button");
+    assert!(node.is_disabled() && !node.supports_action(Action::Click));
+    let tree = cx.update(|window, _| crate::accessibility::tree(window));
+    let field = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::TextInput)
+        .expect("the focused field, under the focus proxy");
+    assert_eq!(field.1.value(), Some("none"));
+    let root = tree.nodes.iter().find(|(id, _)| *id == NodeId(0)).unwrap();
+    assert!(root.1.children().contains(&field.0), "{:?}", root.1);
+
+    let disabled =
+        cx.update(|window, cx| crate::accessibility::perform_action(&click(delete), window, cx));
+    assert!(!disabled, "a disabled button takes no Click");
+    let pressed =
+        cx.update(|window, cx| crate::accessibility::perform_action(&click(save), window, cx));
+    assert!(pressed, "Save takes a Click");
+    wait_for(&view, cx, "saved");
+    let unknown =
+        cx.update(|window, cx| crate::accessibility::perform_action(&click(NodeId(1)), window, cx));
+    assert!(!unknown, "no view's node has that id");
 }
