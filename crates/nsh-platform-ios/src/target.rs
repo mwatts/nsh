@@ -13,8 +13,8 @@ use objc2::{
     rc::{Retained, Weak},
     runtime::{AnyObject, ProtocolObject},
 };
-use objc2_core_foundation::CGPoint;
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRange, NSString};
+use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSRange, NSString};
 use objc2_quartz_core::CADisplayLink;
 use objc2_ui_kit::{
     UIControl, UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
@@ -1005,7 +1005,11 @@ impl EventTarget {
     }
 
     pub(crate) fn key_press(&self, id: NodeId, key: String) {
+        let escape = key == "Escape";
         self.with_mounter(move |m| {
+            if escape {
+                m.disarm_text();
+            }
             m.input_event(
                 id,
                 EventKind::KeyPress,
@@ -1034,21 +1038,22 @@ impl EventTarget {
         });
     }
 
-    /// `onSelectionChange` of the input `view` belongs to.
+    /// `onSelectionChange` of the input `view` belongs to. The caret rect
+    /// is `UITextInput`'s, in the input's coordinates.
     fn selection_changed(&self, view: &UIView) {
         let id = view.tag() as NodeId;
         let Some((start, end)) = input::selection(view) else {
             return;
         };
+        let (caret, first_line) = selection_geometry(view);
         self.with_mounter(move |m| {
-            m.input_event(
-                id,
-                EventKind::SelectionChange,
-                EventPayload::Map(vec![
-                    ("start", nsh_core::PayloadValue::Number(start as f64)),
-                    ("end", nsh_core::PayloadValue::Number(end as f64)),
-                ]),
-            )
+            let payload = match caret {
+                Some(caret) => EventPayload::Selection(nsh_core::SelectionEvent::showing(
+                    start, end, caret, first_line,
+                )),
+                None => EventPayload::Selection(nsh_core::SelectionEvent::new(start, end)),
+            };
+            m.input_event(id, EventKind::SelectionChange, payload);
         });
         self.caret_moved(view);
     }
@@ -1220,6 +1225,32 @@ impl EventTarget {
             });
         }
     }
+}
+
+/// The caret, drawn or not, and the selection's first line, in the input's
+/// coordinates, as `onCaretMove` places the caret.
+fn selection_geometry(
+    view: &UIView,
+) -> (
+    Option<nsh_core::Bounds<nsh_core::Points>>,
+    Option<nsh_core::Bounds<nsh_core::Points>>,
+) {
+    let range: Option<Retained<AnyObject>> = unsafe { msg_send![view, selectedTextRange] };
+    let Some(range) = range else {
+        return (None, None);
+    };
+    let rects: Option<Retained<NSArray<AnyObject>>> =
+        unsafe { msg_send![view, selectionRectsForRange: &*range] };
+    let first_line = rects.and_then(|rects| {
+        let count: usize = unsafe { msg_send![&*rects, count] };
+        if count == 0 {
+            return None;
+        }
+        let item: Retained<AnyObject> = unsafe { msg_send![&*rects, objectAtIndex: 0_usize] };
+        let rect: CGRect = unsafe { msg_send![&*item, rect] };
+        Some(input::in_input(view, rect))
+    });
+    (input::caret(view), first_line)
 }
 
 /// The drop listener whose view has `interaction` (its tag is the node's

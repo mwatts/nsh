@@ -27,7 +27,8 @@ use nsh_core::{
     platform::{Network, NetworkKind},
 };
 use nsh_engine::{
-    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineControl,
+    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineContext,
+    EngineControl,
     Environment, HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy,
     Root, TimeZone,
 };
@@ -71,6 +72,8 @@ pub(crate) struct Host {
     /// to the UI thread's renderers (`encode::encode`, [`crate::gpu`]).
     gpu_views: Mutex<rustc_hash::FxHashSet<nsh_core::NodeId>>,
     epoch: Instant,
+    /// Characters typed from a hardware keyboard while focus is moving.
+    hold: Mutex<nsh_core::text_hold::TextHold>,
     /// What the embedding app grants loaded apps at most
     /// (`NshView.setGrantedCapabilities`).
     granted: Mutex<Option<nsh_engine::Capabilities>>,
@@ -81,6 +84,9 @@ pub(crate) struct Host {
     content_culling: AtomicBool,
     /// The embedding app's runtime for apps loaded from now on.
     runtime: Mutex<Option<tokio::runtime::Handle>>,
+    /// What the embedding app gives the engines of apps loaded from now on
+    /// ([`EngineConfig::context`]).
+    context: Mutex<EngineContext>,
     /// Where loaded apps keep their data, each in a directory named by its
     /// id ([`EngineConfig::support_dir`]): `nsh` in the files directory.
     pub(crate) support_dir: Option<std::path::PathBuf>,
@@ -281,7 +287,7 @@ impl Host {
                 nsh_engine::FileStorage::open(dir) as Arc<dyn nsh_engine::StorageBackend>
             }),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.context.lock().expect("context").clone(),
             pinned: Default::default(),
             clipboard: None,
             host: self.host.clone(),
@@ -759,10 +765,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         ui: Mutex::new(ui),
         gpu_views: Mutex::default(),
         epoch: Instant::now(),
+        hold: Mutex::new(nsh_core::text_hold::TextHold::default()),
         granted: Mutex::new(None),
         limits: Mutex::new(nsh_engine::Limits::default()),
         content_culling: AtomicBool::new(true),
         runtime: Mutex::new(None),
+        context: Mutex::new(EngineContext::default()),
         support_dir,
         storage: Mutex::new(None),
         access: Mutex::new(Arc::default()),
@@ -1475,6 +1483,44 @@ pub unsafe fn set_runtime(handle: jlong, runtime: Option<tokio::runtime::Handle>
     // SAFETY: the caller guarantees a live handle that cannot be destroyed.
     let host = unsafe { host(handle) };
     *host.runtime.lock().expect("runtime") = runtime;
+}
+
+/// Sets what the embedding app gives the engines of apps loaded next in
+/// one `NshView` ([`EngineConfig::context`]): its UI sets' Rust code reads
+/// it with `nsh_core::element::engine_context`, as on iOS
+/// (`SurfaceOptions::context`).
+///
+/// Call before loading an app. Later changes apply from the next load,
+/// including an app waiting for its first size; a running engine keeps its
+/// context.
+///
+/// # Safety
+///
+/// As [`set_runtime`]: `handle` must be the live native handle of a
+/// `NshView` from this linked library, and the call must run on the view's
+/// UI thread, before it is destroyed.
+pub unsafe fn set_context(handle: jlong, context: EngineContext) {
+    // SAFETY: the caller guarantees a live handle that cannot be destroyed.
+    let host = unsafe { host(handle) };
+    *host.context.lock().expect("context") = context;
+}
+
+/// Runs `app` (a bundle or a Rust root) in one `NshView`, replacing the
+/// running app: what an embedding app that holds its bundle in its own
+/// library calls instead of `NshView.loadBundleFile` or `loadAssetBundle`.
+///
+/// The view's granted capabilities apply to a bundle, as they do to one
+/// Java loads. The app starts once the view has a size.
+///
+/// # Safety
+///
+/// As [`set_runtime`]: `handle` must be the live native handle of a
+/// `NshView` from this linked library, and the call must run on the view's
+/// UI thread, before it is destroyed.
+pub unsafe fn load(handle: jlong, app: impl Into<App>) {
+    // SAFETY: the caller guarantees a live handle that cannot be destroyed.
+    let host = unsafe { host(handle) };
+    host.load(app);
 }
 
 /// Runs a Rust app's root in the `NshView` with native handle `handle`
@@ -2299,6 +2345,10 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "caretY" => "caretY",
         "caretWidth" => "caretWidth",
         "caretHeight" => "caretHeight",
+        "firstX" => "firstX",
+        "firstY" => "firstY",
+        "firstWidth" => "firstWidth",
+        "firstHeight" => "firstHeight",
         "kind" => "kind",
         "durationMs" => "durationMs",
         "positionMs" => "positionMs",
@@ -3370,6 +3420,81 @@ extern "system" fn Java_com_longbridge_nsh_Native_componentSize(
     }
 }
 
+fn text_hold(host: &Host) -> std::sync::MutexGuard<'_, nsh_core::text_hold::TextHold> {
+    host.hold.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A handled press just ran. Characters typed before the next field wait.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_armHold(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    text_hold(host).arm(Instant::now());
+}
+
+/// Drops characters that were waiting for a field.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_disarmHold(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    text_hold(host).disarm();
+}
+
+/// Queues a hardware character typed while no field has the keyboard.
+/// True when it was queued.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_offerHold(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    text: JString<'_>,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Ok(text) = env.get_string(&text) else {
+        return 0;
+    };
+    let queued = text_hold(host).offer(Instant::now(), &String::from(text), false, false);
+    jboolean::from(queued)
+}
+
+/// The characters waiting for the field that just focused.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_takeHold<'local>(
+    env: JNIEnv<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let text = text_hold(host).take(Instant::now());
+    env.new_string(text)
+        .unwrap_or_else(|_| JString::from(JObject::null()))
+}
+
+/// The `onKeyPress` name of an Android navigation key code, or null.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_navigationKey<'local>(
+    env: JNIEnv<'local>,
+    _: JClass<'local>,
+    code: jint,
+) -> JString<'local> {
+    match nsh_core::navigation_key::NavigationKey::from_android_keycode(code) {
+        Some(key) => env
+            .new_string(key.press_name())
+            .unwrap_or_else(|_| JString::from(JObject::null())),
+        None => JString::from(JObject::null()),
+    }
+}
+
 /// A Java string argument, `None` for null.
 fn optional_string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
     if s.is_null() {
@@ -3680,5 +3805,35 @@ mod app_json_tests {
         assert_eq!(intern_event_key("dragging"), Some("dragging"));
         assert_eq!(intern_event_key("anchorNode"), Some("anchorNode"));
         assert_eq!(intern_event_key("unknownKey"), None);
+    }
+
+    #[test]
+    fn androids_event_map_keys_are_payload_keys() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/java/com/longbridge/nsh");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(dir).expect("the Java runtime") {
+            let path = entry.expect("a Java file").path();
+            let java = std::fs::read_to_string(&path).expect("Java source");
+            for (at, _) in java.match_indices("eventMap(") {
+                let call = &java[at..];
+                let call = &call[..call.find(';').unwrap_or(call.len())];
+                let Some(keys) = call.split_once("new String[] {").map(|(_, rest)| rest) else {
+                    continue;
+                };
+                let keys = &keys[..keys.find('}').expect("the keys' end")];
+                for key in keys
+                    .split(',')
+                    .filter_map(|key| key.trim().strip_prefix('"')?.strip_suffix('"'))
+                {
+                    assert!(
+                        super::intern_event_key(key).is_some(),
+                        "{} sends {key:?}, which Android drops",
+                        path.display()
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 40, "found the eventMap calls ({checked} keys)");
     }
 }

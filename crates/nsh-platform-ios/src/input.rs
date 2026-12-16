@@ -406,9 +406,12 @@ define_class!(
 
         /// A hardware keyboard's keys go to the app's shortcuts first
         /// (`nsh/keymap`): a key a binding takes never reaches the input.
+        /// A navigation key no binding takes is reported before UIKit
+        /// moves the caret.
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
             if !crate::keymap::input_began(self.as_ref(), presses) {
+                report_navigation_keys(self.as_ref(), presses);
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
             }
@@ -1168,9 +1171,12 @@ define_class!(
 
         /// A hardware keyboard's keys go to the app's shortcuts first
         /// (`nsh/keymap`): a key a binding takes never reaches the input.
+        /// A navigation key no binding takes is reported before UIKit
+        /// moves the caret.
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
             if !crate::keymap::input_began(self.as_ref(), presses) {
+                report_navigation_keys(self.as_ref(), presses);
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
             }
@@ -1237,6 +1243,36 @@ define_class!(
         }
     }
 );
+
+/// Reports a hardware navigation key before UIKit acts on it.
+fn report_navigation_keys(view: &UIView, presses: &NSSet<UIPress>) {
+    let mtm = MainThreadMarker::from(view);
+    for key in presses.iter().filter_map(|press| press.key(mtm)) {
+        // The unmodified characters of a key are the function-key values
+        // UIKit uses for arrows, Home, End, and forward delete, or a tab.
+        let text = key.charactersIgnoringModifiers().to_string();
+        let mut characters = text.chars();
+        let Some(character) = characters.next() else {
+            continue;
+        };
+        if characters.next().is_some() {
+            continue;
+        }
+        let Some(navigation) =
+            nsh_core::navigation_key::NavigationKey::from_uikit_character(character)
+        else {
+            continue;
+        };
+        // SAFETY: both input classes have a `delegate`, set to the target.
+        let delegate: Option<Retained<AnyObject>> = unsafe { msg_send![view, delegate] };
+        if let Some(target) = delegate
+            .as_deref()
+            .and_then(|d| d.downcast_ref::<EventTarget>())
+        {
+            target.key_press(view.tag() as NodeId, navigation.press_name().to_owned());
+        }
+    }
+}
 
 /// A paste into input `view` from `board`: reports what it holds
 /// (`onPaste`) if the app listens; whether the input then inserts its text.
@@ -1810,14 +1846,21 @@ pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
         let end: Retained<AnyObject> = msg_send![&range?, end];
         msg_send![view, nshCaretRectForPosition: &*end]
     };
+    Some(in_input(view, rect))
+}
+
+/// `rect`, in input view `view`'s own coordinates (for a text area, its
+/// content, scrolled), in the input's: its container, which the editor
+/// fills.
+pub(crate) fn in_input(view: &UIView, rect: CGRect) -> Bounds<Points> {
     let rect = match view.superview() {
         Some(container) => view.convertRect_toView(rect, Some(&container)),
         None => rect,
     };
-    Some(Bounds {
+    Bounds {
         origin: nsh_core::geometry::point(px(rect.origin.x as f32), px(rect.origin.y as f32)),
         size: nsh_core::geometry::size(px(rect.size.width as f32), px(rect.size.height as f32)),
-    })
+    }
 }
 
 /// Records `caret` as the one reported for input view `view`; false when
@@ -2096,6 +2139,17 @@ impl Input {
 
     pub(crate) fn view(&self) -> &UIView {
         &self.container
+    }
+
+    /// Characters that waited while focus moved, at the caret.
+    pub(crate) fn insert_waiting_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let view = self.editor_view();
+        let string = NSString::from_str(text);
+        // SAFETY: both editors implement `UIKeyInput.insertText:`.
+        let _: () = unsafe { msg_send![view, insertText: &*string] };
     }
 
     /// Applies an app-accepted paste through UITextInput's selected range.

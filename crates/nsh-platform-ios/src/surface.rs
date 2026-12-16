@@ -368,6 +368,8 @@ define_class!(
         /// Hardware keys no responder inside handled: the app's shortcuts
         /// (`nsh/keymap`) take those they bind, then Tab with no focused
         /// view moves to the first stop ([`crate::keyboard::root_tab`]).
+        /// Else a plain character, with no text field focused, waits for
+        /// the next field. The software keyboard never comes here.
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
             let consumed = self.target().is_some_and(|target| {
@@ -375,7 +377,7 @@ define_class!(
                     || crate::keyboard::root_raw(self, &target, presses, true)
                     || crate::keyboard::root_tab(self, &target, presses)
             });
-            if !consumed {
+            if !consumed && !self.take_hardware_keys(presses) {
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
             }
@@ -948,6 +950,45 @@ impl RootView {
                 )
             });
         }
+        let weak = Weak::from_retained(this);
+        let resign = RcBlock::new(move |_: NonNull<NSNotification>| {
+            let Some(view) = weak.load() else { return };
+            view.with_mounter(|m| m.disarm_text());
+        });
+        // SAFETY: an immutable UIKit constant. The window going inactive
+        // drops characters that were waiting for a field.
+        observers.push(unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(UIApplicationWillResignActiveNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &resign,
+            )
+        });
+    }
+
+    fn with_mounter(&self, f: impl FnOnce(&mut Mounter)) {
+        if let Some(running) = self.ivars().running.borrow().as_ref()
+            && let Some(mounter) = running.mounter.get(self.mtm()).borrow_mut().as_mut()
+        {
+            f(mounter);
+        }
+    }
+
+    /// Queues hardware characters while no input is focused. True when one
+    /// was queued.
+    fn take_hardware_keys(&self, presses: &NSSet<UIPress>) -> bool {
+        let mtm = self.mtm();
+        let mut queued = false;
+        self.with_mounter(|m| {
+            if m.input_is_focused() {
+                return;
+            }
+            for key in presses.iter().filter_map(|press| press.key(mtm)) {
+                queued |= m.hardware_character(&key.charactersIgnoringModifiers().to_string());
+            }
+        });
+        queued
     }
 
     fn keyboard_changed(&self, note: &NSNotification) {
@@ -1159,7 +1200,7 @@ impl RootView {
                 nsh_engine::FileStorage::open(dir) as Arc<dyn nsh_engine::StorageBackend>
             }),
             clock: Default::default(),
-            context: Default::default(),
+            context: self.ivars().options.context.clone(),
             pinned: Default::default(),
             clipboard: None,
             host: self.ivars().options.host.clone(),
@@ -1312,6 +1353,10 @@ pub struct SurfaceOptions {
     pub cache: nsh_engine::CacheOptions,
     /// The native components the apps can use (`nsh/native`).
     pub components: crate::component::Components,
+    /// What the embedding app gives the engines of the views made with
+    /// these options ([`nsh_engine::EngineConfig::context`]): its UI sets'
+    /// functions read it with `nsh_core::element::engine_context`.
+    pub context: nsh_engine::EngineContext,
     /// The scroll views the embedding app watches by `nativeID`
     /// ([`crate::AppView::watch_scroll`]).
     pub scroll_watchers: crate::ScrollWatchers,
@@ -1347,6 +1392,7 @@ impl Default for SurfaceOptions {
             storage: None,
             cache: nsh_engine::CacheOptions::default(),
             components: crate::component::Components::default(),
+            context: nsh_engine::EngineContext::default(),
             scroll_watchers: crate::ScrollWatchers::default(),
             host: nsh_engine::HostChannel::default(),
             fps: false,

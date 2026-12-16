@@ -2035,6 +2035,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private void onPressIn() {
         if (pressedIn || !tracking) return;
         pressedIn = true;
+        android.view.View focus = getRootView() == null ? null : getRootView().findFocus();
+        if (!(focus instanceof android.widget.EditText)) Native.disarmHold(mounter.handle());
         if (wants(Native.PRESS_IN)) mounter.press(id, Native.PRESS_IN, this, at);
         mounter.pressFeedback(this, id, true, pressX, pressY);
     }
@@ -2298,7 +2300,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                     if (!pressedIn) onPressIn();
                     boolean press = !longPressed && wants(Native.PRESS);
                     pressOut();
-                    if (press) mounter.press(id, Native.PRESS, this, at);
+                    if (press) {
+                        mounter.press(id, Native.PRESS, this, at);
+                        Native.armHold(mounter.handle());
+                    }
                 }
                 pressOut();
                 panning = false;
@@ -2471,7 +2476,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     public boolean performClick() {
         super.performClick();
-        if (wants(Native.PRESS)) mounter.event(id, Native.PRESS);
+        if (wants(Native.PRESS)) {
+            mounter.event(id, Native.PRESS);
+            Native.armHold(mounter.handle());
+        }
         return true;
     }
 }

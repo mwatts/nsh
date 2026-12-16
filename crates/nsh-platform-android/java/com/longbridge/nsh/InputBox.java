@@ -179,7 +179,10 @@ final class InputBox extends FrameLayout implements Node {
             @Override
             public boolean onKeyDown(int code, android.view.KeyEvent event) {
                 // Hardware keys, and keys the keyboard sends as key events.
-                if (code == android.view.KeyEvent.KEYCODE_DEL) key("Backspace");
+                // Navigation keys are named before the field acts on them.
+                String navigation = Native.navigationKey(code);
+                if (navigation != null) key(navigation);
+                else if (code == android.view.KeyEvent.KEYCODE_DEL) key("Backspace");
                 else if (code == android.view.KeyEvent.KEYCODE_ENTER) key("Enter");
                 else if (event.getUnicodeChar() != 0) key(String.valueOf((char) event.getUnicodeChar()));
                 return super.onKeyDown(code, event);
@@ -209,8 +212,7 @@ final class InputBox extends FrameLayout implements Node {
             protected void onSelectionChanged(int start, int end) {
                 super.onSelectionChanged(start, end);
                 if (!applying && mounter != null && mounter.wants(InputBox.this.id, Native.SELECTION_CHANGE)) {
-                    mounter.eventMap(InputBox.this.id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
-                            new Object[] {(double) start, (double) end});
+                    reportSelection(this, start, end);
                 }
                 // Called while the EditText is made, before `edit` is set.
                 reportCaret(this);
@@ -456,6 +458,13 @@ final class InputBox extends FrameLayout implements Node {
     private void reportFocus(boolean focused) {
         mounter.inputFocused(this, focused);
         mounter.reportState(id, Mounter.STATE_FOCUSED, focused);
+        if (focused) {
+            String held = Native.takeHold(mounter.handle());
+            if (held != null && !held.isEmpty()) {
+                int at = Math.max(edit.getSelectionStart(), 0);
+                edit.getText().insert(at, held);
+            }
+        }
         if (mounter.wants(id, focused ? Native.FOCUS : Native.BLUR)) {
             mounter.event(id, focused ? Native.FOCUS : Native.BLUR);
         }
@@ -681,6 +690,47 @@ final class InputBox extends FrameLayout implements Node {
     private final float[] caret = new float[4];
 
     /**
+     * `onSelectionChange` of `view`'s selection `start..end`, with the caret's rectangle at the selection's end
+     * and, for a range, its first line's, as `SelectionEvent` places them: in the input's coordinates, in dp,
+     * where `onCaretMove` puts the caret. The two offsets alone while the view has no layout yet.
+     */
+    private void reportSelection(android.widget.TextView view, int start, int end) {
+        android.text.Layout layout = view.getLayout();
+        if (layout == null || start < 0 || end < 0) {
+            mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"start", "end"},
+                    new Object[] {(double) start, (double) end});
+            return;
+        }
+        float d = mounter.density;
+        float left = textLeft(view), top = textTop(view);
+        int n = view.length();
+        int a = Math.min(Math.min(start, end), n);
+        int b = Math.min(Math.max(start, end), n);
+        int line = layout.getLineForOffset(b);
+        double x = (left + layout.getPrimaryHorizontal(b)) / d;
+        double y = (top + layout.getLineTop(line)) / d;
+        double h = (layout.getLineBottom(line) - layout.getLineTop(line)) / d;
+        if (start == end) {
+            mounter.eventMap(id, Native.SELECTION_CHANGE,
+                    new String[] {"start", "end", "caretX", "caretY", "caretWidth", "caretHeight"},
+                    new Object[] {(double) start, (double) end, x, y, 2.0, h});
+            return;
+        }
+        int lineA = layout.getLineForOffset(a);
+        int lineB = layout.getLineForOffset(Math.max(b - 1, a));
+        float x0 = layout.getPrimaryHorizontal(a);
+        float x1 = lineA == lineB ? layout.getPrimaryHorizontal(b) : layout.getLineRight(lineA);
+        double firstX = (left + Math.min(x0, x1)) / d;
+        double firstY = (top + layout.getLineTop(lineA)) / d;
+        double firstH = (layout.getLineBottom(lineA) - layout.getLineTop(lineA)) / d;
+        mounter.eventMap(id, Native.SELECTION_CHANGE,
+                new String[] {"start", "end", "caretX", "caretY", "caretWidth", "caretHeight",
+                        "firstX", "firstY", "firstWidth", "firstHeight"},
+                new Object[] {(double) start, (double) end, x, y, 2.0, h,
+                        firstX, firstY, Math.abs(x1 - x0) / d, firstH});
+    }
+
+    /**
      * `onCaretMove` while the input edits, if its caret moved: the caret at the
      * selection's end, in the input's coordinates (dp; the EditText's padding,
      * gravity and scrolling applied).
@@ -692,9 +742,7 @@ final class InputBox extends FrameLayout implements Node {
         if (layout == null || end < 0) return;
         int line = layout.getLineForOffset(end);
         float d = mounter.density;
-        // The EditText sits in the container's padding (the content box).
-        float left = view.getLeft() + view.getTotalPaddingLeft() - view.getScrollX();
-        float top = view.getTop() + view.getTotalPaddingTop() - view.getScrollY();
+        float left = textLeft(view), top = textTop(view);
         float[] now = {
             (left + layout.getPrimaryHorizontal(end)) / d,
             (top + layout.getLineTop(line)) / d,
@@ -706,6 +754,16 @@ final class InputBox extends FrameLayout implements Node {
         System.arraycopy(now, 0, caret, 0, 4);
         mounter.eventMap(id, Native.CARET_MOVE, new String[] {"caretX", "caretY", "caretWidth", "caretHeight"},
                 new Object[] {(double) now[0], (double) now[1], (double) now[2], (double) now[3]});
+    }
+
+    // Where `view`'s text layout starts in the input (px). The EditText sits in the container's padding (the
+    // content box); its own padding and gravity apply, and the text's scrolling.
+    private static float textLeft(android.widget.TextView view) {
+        return view.getLeft() + view.getTotalPaddingLeft() - view.getScrollX();
+    }
+
+    private static float textTop(android.widget.TextView view) {
+        return view.getTop() + view.getTotalPaddingTop() - view.getScrollY();
     }
 
     /** `onKeyPress`. */
