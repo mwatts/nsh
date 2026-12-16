@@ -863,6 +863,11 @@ impl Session {
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
+        if let Some(height) = launch.keyboard_height
+            && height == Points::ZERO
+        {
+            app.set_software_keyboard(height);
+        }
         if let Some(stub) = &stub {
             app.watch_stub(stub);
         }

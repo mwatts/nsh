@@ -23,30 +23,10 @@ use nsh_core::{
 
 use crate::selector::{Matcher, Selector, TextMatch};
 
+mod spans;
+
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
-
-/// The UTF-16 offset of byte `at` of `text`.
-fn utf16_at(text: &str, at: usize) -> u32 {
-    text[..at].encode_utf16().count() as u32
-}
-
-/// Where `want` reads in `text`, as the UTF-16 offset of each match.
-fn char_starts(text: &str, want: &TextMatch) -> Vec<u32> {
-    let ranges: Vec<usize> = match want {
-        TextMatch::Exact(want) if want.is_empty() => Vec::new(),
-        TextMatch::Exact(want) => text
-            .match_indices(want.as_str())
-            .map(|(at, _)| at)
-            .collect(),
-        TextMatch::Regex(re) => re
-            .find_iter(text)
-            .filter(|m| !m.is_empty())
-            .map(|m| m.start())
-            .collect(),
-    };
-    ranges.into_iter().map(|at| utf16_at(text, at)).collect()
-}
 
 /// The ids the model gives a canvas's nodes ([`nsh_core::canvas::CanvasNode`]),
 /// counting down from the top of the id space, where the core and JS
@@ -325,6 +305,8 @@ struct View {
     test_id: Option<Arc<str>>,
     label: Option<Arc<str>>,
     text: Option<String>,
+    /// A text view's content: its spans' styles, links and test ids.
+    attributed: Option<Arc<nsh_core::AttributedText>>,
     frame: Bounds<Points>,
     input: Option<Input>,
     scroll: Option<Scroll>,
@@ -423,9 +405,6 @@ struct View {
     span: Option<Span>,
     /// The spans of a text view's text that take presses.
     spans: Vec<NodeId>,
-    /// The text a text view shows, styles included, so a step can read a
-    /// span's style.
-    attributed: Option<Arc<nsh_core::AttributedText>>,
     /// Where a text view's layout goes inside it (inside padding and
     /// border).
     text_content: Bounds<Points>,
@@ -656,6 +635,11 @@ pub enum Pick {
 #[derive(Debug, Default)]
 pub(crate) struct Input {
     pub(crate) text: String,
+    /// Where a selection started and where the caret is (UTF-16 units):
+    /// the selection runs between them. At the end of a value the app
+    /// sets, as on the platforms.
+    pub(crate) anchor: u32,
+    pub(crate) caret: u32,
     /// The edits reported so far ([`nsh_core::EventPayload::Text`]).
     pub(crate) count: u32,
     pub(crate) config: Box<InputConfig>,
@@ -673,55 +657,80 @@ pub(crate) struct Input {
     /// Whether it was configured: only its first configuration asks for
     /// the focus.
     configured: bool,
-    /// What is selected in its text, as a byte range (empty: a caret),
-    /// from Select All, `selectTextOnFocus` or the app's `setSelection`:
-    /// the next edit replaces it. `None`: the caret is at the end.
-    pub(crate) selection: Option<std::ops::Range<usize>>,
 }
 
 impl Input {
+    /// Its length in UTF-16 units.
+    pub(crate) fn len(&self) -> u32 {
+        self.text.encode_utf16().count() as u32
+    }
+
+    /// The selection, start to end (equal for a caret).
+    pub(crate) fn selection(&self) -> (u32, u32) {
+        (self.anchor.min(self.caret), self.anchor.max(self.caret))
+    }
+
     /// Selects its whole text.
     pub(crate) fn select_all(&mut self) {
-        self.selection = Some(0..self.text.len());
+        (self.anchor, self.caret) = (0, self.len());
     }
 
     /// Selects UTF-16 offsets `start..end` of its text, as the platforms'
     /// fields take `setSelection` (reversed ends are put in order, past the
     /// end clamps to it).
     pub(crate) fn select_utf16(&mut self, start: u32, end: u32) {
+        let len = self.len();
         let (start, end) = (start.min(end), start.max(end));
-        let byte = |at: u32| {
-            let mut units = 0u32;
-            for (i, c) in self.text.char_indices() {
-                if units >= at {
-                    return i;
-                }
-                units += c.len_utf16() as u32;
+        (self.anchor, self.caret) = (start.min(len), end.min(len));
+    }
+
+    /// The byte offset of UTF-16 offset `at` (past the end: the end).
+    pub(crate) fn byte(&self, at: u32) -> usize {
+        let mut units = 0;
+        for (i, c) in self.text.char_indices() {
+            if units >= at {
+                return i;
             }
-            self.text.len()
+            units += c.len_utf16() as u32;
+        }
+        self.text.len()
+    }
+
+    /// The UTF-16 offset one character before (`forward`: after) `at`.
+    pub(crate) fn step(&self, at: u32, forward: bool) -> u32 {
+        let b = self.byte(at);
+        let c = if forward {
+            self.text[b..].chars().next()
+        } else {
+            self.text[..b].chars().next_back()
         };
-        self.selection = Some(byte(start)..byte(end));
+        match c {
+            Some(c) if forward => at + c.len_utf16() as u32,
+            Some(c) => at - c.len_utf16() as u32,
+            None => at,
+        }
     }
 
-    /// The range the next edit replaces: the selection, or the caret at
-    /// the end.
+    /// The range the next edit replaces: the selection, or the caret.
     pub(crate) fn edit_range(&self) -> std::ops::Range<usize> {
-        self.selection
-            .clone()
-            .filter(|r| r.end <= self.text.len())
-            .unwrap_or(self.text.len()..self.text.len())
+        let (start, end) = self.selection();
+        self.byte(start)..self.byte(end)
     }
 
-    /// Replaces `range` of its text with `with`, leaving the caret after it.
-    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, with: &str) {
-        self.text.replace_range(range.clone(), with);
-        let caret = range.start + with.len();
-        self.selection = (caret < self.text.len()).then_some(caret..caret);
+    /// Replaces UTF-16 range `from..to` with `text`, the caret after it.
+    pub(crate) fn replace(&mut self, from: u32, to: u32, text: &str) {
+        let (a, b) = (self.byte(from), self.byte(to));
+        self.text.replace_range(a..b, text);
+        let caret = from + text.encode_utf16().count() as u32;
+        (self.anchor, self.caret) = (caret, caret);
     }
 
-    /// The caret (or the selection's end) in UTF-16 units.
-    pub(crate) fn caret_utf16(&self) -> usize {
-        self.text[..self.edit_range().end].encode_utf16().count()
+    /// Replaces byte `range` of its text with `with`, leaving the caret after it.
+    pub(crate) fn replace_bytes(&mut self, range: std::ops::Range<usize>, with: &str) {
+        let from = self.text[..range.start].encode_utf16().count() as u32;
+        self.text.replace_range(range, with);
+        let caret = from + with.encode_utf16().count() as u32;
+        (self.anchor, self.caret) = (caret, caret);
     }
 }
 
@@ -944,7 +953,6 @@ impl Screen {
                 view.screen_order = props.screen_order;
                 view.beyond_root = props.beyond_root;
             }
-            MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
                 self.nodes.entry(*id).or_default().tracked = *states;
             }
@@ -1001,12 +1009,12 @@ impl Screen {
                 // A value based on fewer edits than the user made is stale.
                 if let Some(input) = self.input_mut(*id)
                     && *count >= input.count
+                    && input.text != *text
                 {
                     // A new value puts the caret at its end.
-                    if input.text != *text {
-                        input.selection = None;
-                    }
                     input.text = text.clone();
+                    let end = input.len();
+                    (input.anchor, input.caret) = (end, end);
                     input.valued_while_composing |= input.composition.is_some();
                 }
             }
@@ -1041,6 +1049,9 @@ impl Screen {
                     }
                     self.moved(*id);
                 }
+            }
+            MountItem::Keymap(keymap) => {
+                self.keymap = (!keymap.is_empty()).then(|| keymap.clone());
             }
             MountItem::Command { id, command } => {
                 self.command(*id, command);
@@ -1134,6 +1145,12 @@ impl Screen {
                 self.file_answers.push((*id, (**request).clone()));
             }
             Command::Back => self.back_asked = true,
+            Command::SetSelection { start, end } => {
+                if let Some(input) = self.input_mut(id) {
+                    let len = input.len();
+                    (input.anchor, input.caret) = ((*start).min(len), (*end).min(len));
+                }
+            }
             Command::Desktop(desktop) => match &**desktop {
                 nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } => {
                     self.menu = Some(items.clone());
@@ -1254,95 +1271,6 @@ impl Screen {
     pub(crate) fn span(&self, id: NodeId) -> Option<(NodeId, u32, u32)> {
         let span = self.nodes.get(&id)?.span.as_ref()?;
         Some((span.view, span.start, span.end))
-    }
-
-    /// The style of the span `selector` names, from its first character,
-    /// inherited from the spans around it. `id:<testID>` names a nested
-    /// text's span. `text:<text>` names where the text reads it. The parts
-    /// before the last name the views to look in. An error when none or
-    /// several match, when the matched span is empty, or when the last part
-    /// is not a span name.
-    pub fn span_style(&self, selector: &str) -> Result<nsh_core::ResolvedTextStyle, String> {
-        let selector = Selector::parse(selector)?;
-        let scope = selector.scope().map(|s| self.resolve(&s));
-        let last = selector.parts.last().expect("a selector has a part");
-        let texts: Vec<(NodeId, &nsh_core::AttributedText)> = self
-            .by_layer()
-            .into_iter()
-            .filter(|&id| {
-                scope
-                    .as_ref()
-                    .is_none_or(|scope| scope.iter().any(|s| *s == id || self.is_inside(id, *s)))
-            })
-            .filter_map(|id| {
-                self.nodes
-                    .get(&id)
-                    .and_then(|v| v.attributed.as_deref())
-                    .map(|text| (id, text))
-            })
-            .collect();
-        let test_id_hits = |want: &str| -> Vec<(NodeId, Option<u32>)> {
-            texts
-                .iter()
-                .flat_map(|&(id, text)| {
-                    text.test_ids
-                        .iter()
-                        .filter(move |t| &*t.test_id == want)
-                        .map(move |t| (id, (t.start < t.end).then_some(t.start)))
-                })
-                .collect()
-        };
-        // Hidden characters (`visibility: "hidden"`) are not seen.
-        let text_hits = |want: &TextMatch| -> Vec<(NodeId, Option<u32>)> {
-            texts
-                .iter()
-                .flat_map(|&(id, text)| {
-                    char_starts(&text.text, want)
-                        .into_iter()
-                        .filter(move |&at| !text.hidden_at(at))
-                        .map(move |start| (id, Some(start)))
-                })
-                .collect()
-        };
-        let mut hits = match &last.matcher {
-            Matcher::TestId(want) => test_id_hits(want),
-            Matcher::Text(want) => text_hits(want),
-            // Match `testID` across every scoped text view before falling back to text,
-            // mirroring `Screen::resolve`.
-            Matcher::Any(want) => {
-                let ids = test_id_hits(want);
-                if ids.is_empty() {
-                    text_hits(&TextMatch::Exact(want.trim().to_owned()))
-                } else {
-                    ids
-                }
-            }
-            Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
-                return Err(format!(
-                    "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
-                ));
-            }
-        };
-        if let Some(n) = last.nth {
-            hits = hits.get(n).copied().into_iter().collect();
-        }
-        let (id, start) = match hits.as_slice() {
-            [(id, Some(start))] => (*id, *start),
-            [(_, None)] => return Err(format!("span `{selector}` has no characters")),
-            [] => return Err(crate::failure::not_found("span", selector)),
-            many => {
-                return Err(format!(
-                    "`{selector}` matches {} spans; add `nth=<n>` or name the text views to look in",
-                    many.len()
-                ));
-            }
-        };
-        self.nodes
-            .get(&id)
-            .and_then(|v| v.attributed.as_ref())
-            .and_then(|text| text.span_at(start))
-            .map(|span| span.style)
-            .ok_or_else(|| crate::failure::not_found("span", selector))
     }
 
     /// The style of the view `selector` names: its `backgroundColor` (when
@@ -2900,13 +2828,14 @@ impl Screen {
                     matching(&|_, v| v.label.as_deref().is_some_and(|l| want.matches(l)))
                 }
                 Matcher::Text(want) => matching(&|_, v| shows_text(v, want)),
-                Matcher::Role { role, name } => matching(&|id, v| {
-                    v.role != AccessibilityRole::None
-                        && v.role.js_name() == role
+                Matcher::Role { role, name } => matching(&|id, _| {
+                    self.role(id) == Some(role.as_str())
                         && !self.is_accessibility_hidden(id)
-                        && name
-                            .as_ref()
-                            .is_none_or(|name| name.matches(&self.name(id)))
+                        && {
+                            let named = self.name(id);
+                            !named.trim().is_empty()
+                                && name.as_ref().is_none_or(|name| name.matches(&named))
+                        }
                 }),
                 Matcher::View(id) => layers
                     .iter()
@@ -3301,10 +3230,89 @@ impl Screen {
         self.nodes.get(&id)?.long_press_delay
     }
 
-    /// A view's accessible name: its label, else the texts in it.
+    /// A view's role as the platforms expose it: its `role`, else a
+    /// text input's `textbox` and a view that hears presses' `button`
+    /// (`nsh-platform-gpui`'s and `nsh-platform-linux`'s `role_for`);
+    /// `None` for a view assistive technology meets as no control.
+    pub(crate) fn role(&self, id: NodeId) -> Option<&'static str> {
+        let v = self.nodes.get(&id)?;
+        if v.role != AccessibilityRole::None {
+            return Some(v.role.js_name());
+        }
+        if v.kind == Some(ViewKind::Input) {
+            return Some("textbox");
+        }
+        (v.events.contains(EventKind::Press) || v.events.contains(EventKind::LongPress))
+            .then_some("button")
+    }
+
+    /// Why no view matches the role selector `selector`, as Testing
+    /// Library's `getByRole` tells it: the names of the views on screen
+    /// with the role it asks for (and those that have none, which a role
+    /// selector never finds), else the roles on screen. `None` when the
+    /// selector's last part is not a role.
+    pub(crate) fn role_hint(&self, selector: &Selector) -> Option<String> {
+        let Matcher::Role { role, .. } = &selector.parts.last()?.matcher else {
+            return None;
+        };
+        const LIMIT: usize = 20;
+        let shown = self.by_layer();
+        let mut named = Vec::new();
+        let mut unnamed = Vec::new();
+        for id in shown.iter().copied() {
+            if self.role(id) != Some(role.as_str()) {
+                continue;
+            }
+            let name = self.name(id);
+            if name.trim().is_empty() {
+                unnamed.push(self.selector_of(id));
+            } else {
+                named.push(format!("{:?}", name.trim()));
+            }
+        }
+        if named.is_empty() && unnamed.is_empty() {
+            let mut roles: Vec<&str> = shown.iter().filter_map(|id| self.role(*id)).collect();
+            roles.sort_unstable();
+            roles.dedup();
+            return Some(format!(
+                "no view on screen has the role {role}; the roles on screen: {}",
+                roles.join(", ")
+            ));
+        }
+        let mut hint = String::new();
+        if !named.is_empty() {
+            let more = named.len().saturating_sub(LIMIT);
+            named.truncate(LIMIT);
+            hint = format!("the {role}s on screen are named {}", named.join(", "));
+            if more > 0 {
+                hint.push_str(&format!(" and {more} more"));
+            }
+        }
+        if !unnamed.is_empty() {
+            if !hint.is_empty() {
+                hint.push_str("; ");
+            }
+            unnamed.truncate(LIMIT);
+            hint.push_str(&format!(
+                "a {role} with no accessible name is found by no role selector: {} (give it a \
+                 `label` or a text)",
+                unnamed.join(", ")
+            ));
+        }
+        Some(hint)
+    }
+
+    /// A view's accessible name: its label, else the texts in it (none
+    /// for a text input, whose text is its value).
     fn name(&self, id: NodeId) -> String {
-        if let Some(label) = self.nodes.get(&id).and_then(|v| v.label.as_deref()) {
+        let Some(view) = self.nodes.get(&id) else {
+            return String::new();
+        };
+        if let Some(label) = view.label.as_deref() {
             return label.to_owned();
+        }
+        if view.kind == Some(ViewKind::Input) {
+            return String::new();
         }
         let mut texts = Vec::new();
         let mut stack = vec![id];
@@ -3860,11 +3868,19 @@ impl Screen {
         std::mem::take(&mut self.js_grants)
     }
 
-    /// Whether view `id` reports `event`.
+    /// Whether view `id`, or the pressable span `id`, reports `event`.
     pub(crate) fn hears(&self, id: NodeId, event: EventKind) -> bool {
-        self.nodes
-            .get(&id)
-            .is_some_and(|v| v.events.contains(event))
+        match self.nodes.get(&id) {
+            Some(v) => v.events.contains(event),
+            // A pressable span: no view of its own, its block lists it.
+            None => self.nodes.values().any(|v| {
+                v.attributed.as_ref().is_some_and(|t| {
+                    t.links
+                        .iter()
+                        .any(|l| l.node == id && l.events.contains(event))
+                })
+            }),
+        }
     }
 
     /// Whether the text input `id` lets the key of `stroke` go on to its

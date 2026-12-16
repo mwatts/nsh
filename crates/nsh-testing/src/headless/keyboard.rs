@@ -30,7 +30,7 @@ use nsh_core::{
     desktop::{MenuItem, Shortcut},
     element::{PropEnum, SharedString},
     geometry::Points,
-    keymap::{self, KeyFocus, KeyMatch, Keystroke},
+    keymap::{self, Key, KeyFocus, KeyMatch, Keystroke},
     platform::Os,
     tailwind::state::FOCUSED,
 };
@@ -87,11 +87,18 @@ impl Headless {
     /// keeps goes on to its defaults: Return and Space press
     /// the focused control, then the application menu's shortcuts, a
     /// window's Escape, the context-menu keys and Tab; elsewhere the focused
-    /// input takes a character, Backspace or the return key, and on the
-    /// desktops, the web and in a terminal Escape, which it reports
-    /// (`onKeyPress`) and which leaves it (`onBlur`); else Escape goes back
-    /// as the desktops' back key does when there is something to go back
-    /// from.
+    /// input reports the arrows, Delete, Escape and Tab (`onKeyPress`, with
+    /// the modifiers) and then acts: Left and Right move the caret a
+    /// character (Shift extends the selection), Home and End to the text's
+    /// edges, Backspace and Delete delete (reported as `Backspace`), Enter
+    /// is the return key, `mod+a` selects all, and a character key types
+    /// (Shift as on the US layout). A character typed after a handled key,
+    /// while no editable field has the keyboard, waits for the next one.
+    /// Arrows, Delete, Backspace, and Enter still reach a focused field
+    /// that is not editable. Escape drops that wait, and with nothing
+    /// focused goes
+    /// back as the desktops' back key does when there is something to go
+    /// back from.
     pub fn press_key(&mut self, keys: &str) -> Result<(), String> {
         self.step(format!("keyboard.press({keys})"));
         self.send_key(keys)?;
@@ -188,7 +195,9 @@ impl Headless {
     /// [`Self::send_key`] for one transition of a held key: `repeat` is an
     /// auto-repeat, `release` lets the key go after it.
     fn send_key_as(&mut self, keys: &str, repeat: bool, release: bool) -> Result<bool, String> {
-        let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
+        self.deliver_held();
+        let apple = keymap::apple_keys(self.environment.os, self.environment.apple_keyboard);
+        let stroke = Keystroke::parse_with(keys, apple).map_err(|e| e.to_string())?;
         // As the platforms do: a shortcut (held with Command, Control or
         // Alt) is no keyboard input for `focus-visible:`.
         if !stroke.modifiers.holds_shortcut() {
@@ -204,6 +213,11 @@ impl Headless {
             .focused()
             .filter(|&view| self.screen.in_focus_scope(view));
         let editing = input.is_some();
+        let focused = input.filter(|&id| self.screen.input(id).is_some());
+        let m = stroke.modifiers;
+        if stroke.key == Key::Escape && !(m.ctrl || m.alt || m.cmd || m.shift) {
+            self.disarm_text();
+        }
         // The control with the keyboard focus, which Return and Space press
         // (a stop that takes no presses, a `focusable` chart, hears its keys
         // through the keymap only). Only one in the newest modal over its
@@ -241,12 +255,52 @@ impl Headless {
             Some(keymap) => keymap.find_with(window, stroke, focus, repeat),
             None => KeyMatch::None,
         };
+        // A plain character waits for an editable field only when nothing
+        // else takes it. A focused input that cannot be edited holds the
+        // character (it is not typed there). A binding (typeahead) and
+        // Space or Enter on a focused pressable still run: the wait is for
+        // letters typed while focus moves to a field, not for those keys.
+        let plain_mods = !(m.ctrl || m.alt || m.cmd);
+        let activates_pressable = plain_mods
+            && !m.shift
+            && matches!(stroke.key, Key::Enter | Key::Char(' '))
+            && self.screen.focused().is_none()
+            && self
+                .screen
+                .key_focus()
+                .is_some_and(|view| self.screen.hears(view, EventKind::Press));
+        let input_focused = focused.is_some();
+        // A focused view that hears raw keys (`focusable`, on Linux) takes
+        // the character itself: it does not wait for a field.
+        let view_takes_keys = !editing
+            && self.delivers_raw_input()
+            && self
+                .screen
+                .key_focus()
+                .is_some_and(|view| self.screen.accepts_key_focus(view));
+        if let Key::Char(c) = stroke.key
+            && plain_mods
+            && !view_takes_keys
+            && self.editable_focus().is_none()
+            && (input_focused || (!activates_pressable && matches!(found, KeyMatch::None)))
+        {
+            let c = if m.shift { shifted(c) } else { c };
+            if self
+                .hold
+                .offer(self.clock.now(), &c.to_string(), false, false)
+            {
+                return Ok(false);
+            }
+        }
         if let Some(id) = found.fired() {
             self.engine.control().dispatch_event(
                 ROOT_ID,
                 EventKind::KeyCommand,
                 EventPayload::Value(PayloadValue::Number(f64::from(id))),
             );
+            if stroke.key != Key::Escape {
+                self.arm_text();
+            }
         }
         // A key no binding took types its character on the US layout
         // (Shift's too) for a binding of typed characters, as the platforms
@@ -314,7 +368,6 @@ impl Headless {
         } else {
             false
         };
-        let m = stroke.modifiers;
         let mut go_back = false;
         // What the platform does with an uncaptured key, in the order the
         // platforms run it; the release follows below.
@@ -404,32 +457,49 @@ impl Headless {
                     self.tab(m.shift);
                     break 'defaults;
                 }
-                if let Some(input) = input {
-                    // Select All (Cmd+A on Apple, Ctrl+A elsewhere) selects
-                    // the whole text, as the platforms' fields do.
-                    if Keystroke::parse("mod+a", self.environment.os).is_ok_and(|a| a == stroke) {
-                        self.select_all(input);
-                        break 'defaults;
-                    }
-                    let multiline = self.screen.input(input).is_some_and(|i| i.config.multiline);
-                    match stroke.key {
-                        keymap::Key::Enter
-                            if multiline && (m.shift || m.alt) && !(m.ctrl || m.cmd) =>
-                        {
-                            self.key(input, '\n');
-                        }
-                        keymap::Key::Enter if plain => self.return_key(input),
-                        keymap::Key::Backspace if plain => self.backspace(input),
-                        keymap::Key::Escape if plain && !m.shift => {
-                            go_back = self.escape_field(input);
-                        }
-                        keymap::Key::Char(c) if plain => {
-                            let c = if m.shift { shifted(c) } else { c };
-                            self.key(input, c);
-                        }
-                        _ => {}
+                // Shift or Option with Return types a line break in a
+                // multiline input, as the platforms' text views do.
+                if let Some(input) = focused
+                    && stroke.key == Key::Enter
+                    && (m.shift || m.alt)
+                    && !(m.ctrl || m.cmd)
+                    && self
+                        .screen
+                        .input(input)
+                        .is_some_and(|i| i.config.multiline && i.config.editable)
+                {
+                    self.key(input, '\n');
+                    break 'defaults;
+                }
+                // A plain character waits for an editable field. Every other
+                // key still reaches the focused field, including one that is
+                // read-only.
+                let plain_char = matches!(stroke.key, Key::Char(_)) && plain;
+                if let Some(input) = focused.filter(|&id| {
+                    !plain_char
+                        || self
+                            .screen
+                            .input(id)
+                            .is_some_and(|input| input.config.editable)
+                }) {
+                    if stroke.key == keymap::Key::Escape && plain && !m.shift {
+                        go_back = self.escape_field(input);
+                    } else {
+                        self.input_key(input, stroke, apple);
                     }
                     break 'defaults;
+                }
+                if let Key::Char(c) = stroke.key
+                    && plain
+                    && !view_takes_keys
+                {
+                    let c = if m.shift { shifted(c) } else { c };
+                    if self
+                        .hold
+                        .offer(self.clock.now(), &c.to_string(), false, false)
+                    {
+                        break 'defaults;
+                    }
                 }
                 if stroke.key == keymap::Key::Escape
                     && plain
@@ -785,6 +855,13 @@ impl Headless {
         }
     }
 
+    /// A handled key just moved where typing goes. Characters that follow,
+    /// before an editable field has the keyboard, wait three seconds. A test
+    /// that dispatches the command itself calls this too.
+    pub fn arm_text(&mut self) {
+        self.hold.arm(self.clock.now());
+    }
+
     /// Escape in input `id`: whether it goes back. On the desktops, the web
     /// and in a terminal it is reported (`onKeyPress`) and leaves the field
     /// (`onBlur`), as their fields do: it never goes back from what is being
@@ -877,28 +954,57 @@ impl Headless {
         Ok(!binding.pass_through)
     }
 
-    /// Backspace in input `id`: its last character goes.
+    /// Backspace in input `id`: deletes the selection, or the character before the caret.
     fn backspace(&mut self, id: nsh_core::NodeId) {
         self.key_press(id, "Backspace");
-        let Some(input) = self.screen.input_mut(id) else {
+        let Some(input) = self.screen.input(id) else {
             return;
         };
-        // A selection is deleted, else the character before the caret.
-        let mut range = input.edit_range();
-        if range.is_empty() {
-            // Nothing before the caret: the caret stays where it is.
-            let Some(c) = input.text[..range.end].chars().next_back() else {
-                return;
-            };
-            range.start -= c.len_utf8();
-        }
-        input.replace(range, "");
-        input.count += 1;
-        let payload = EventPayload::Text {
-            text: input.text.clone(),
-            count: input.count,
+        let (start, end) = input.selection();
+        let (from, to) = if start != end {
+            (start, end)
+        } else {
+            (input.step(start, false), start)
         };
-        self.report_edit(id, payload);
+        if from < to {
+            self.edit(id, from, to, "");
+        }
+    }
+
+    /// The window went inactive. Characters that were waiting are dropped.
+    pub fn deactivate(&mut self) {
+        self.hold.disarm();
+    }
+
+    /// Drops text that was waiting for a field.
+    fn disarm_text(&mut self) {
+        self.hold.disarm();
+    }
+
+    /// The editable field that has the keyboard, if one does.
+    fn editable_focus(&self) -> Option<nsh_core::NodeId> {
+        let id = self.screen.focused()?;
+        self.screen
+            .input(id)
+            .is_some_and(|input| input.config.editable)
+            .then_some(id)
+    }
+
+    /// An editable field took the keyboard: the characters that waited go
+    /// in at its caret.
+    pub(super) fn deliver_held(&mut self) {
+        if self.editable_focus().is_none() {
+            return;
+        }
+        let text = self.hold.take(self.clock.now());
+        if text.is_empty() {
+            return;
+        }
+        let Some(id) = self.editable_focus() else {
+            return;
+        };
+        let caret = self.screen.input(id).map_or(0, |input| input.caret);
+        self.edit(id, caret, caret, &text);
     }
 }
 
@@ -972,7 +1078,7 @@ fn view_key_event(stroke: &Keystroke) -> KeyEvent {
 }
 
 /// The character the key typing `c` types with Shift on the US layout.
-fn shifted(c: char) -> char {
+pub(super) fn shifted(c: char) -> char {
     const SHIFTED: &[(char, char)] = &[
         ('`', '~'),
         ('1', '!'),

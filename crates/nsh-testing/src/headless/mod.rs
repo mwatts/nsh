@@ -6,7 +6,7 @@
 //! native views ([`Screen`]) and takes steps on what they show, named by
 //! selectors (`id:save`, `label:Close`, `text:+1`, `view:12`, or a bare
 //! string): [`Headless::press`], [`Headless::type_text`],
-//! [`Headless::submit`], [`Headless::scroll`], [`Headless::wait`],
+//! [`Headless::submit`], [`Headless::scroll`], [`Headless::drag`], [`Headless::wait`],
 //! [`Headless::wait_for`]. Each step delivers the events a platform
 //! would, in its order, and fails with what is on screen when it cannot
 //! be taken or when the app throws. An observer ([`Headless::observe`])
@@ -39,6 +39,7 @@ mod animation;
 mod audio;
 mod browser;
 mod engine_panic;
+mod inset;
 mod keyboard;
 #[cfg(feature = "live")]
 mod live;
@@ -68,6 +69,7 @@ use nsh_core::{
     MountBatch, MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size,
     SubmitBehavior, TextEngine,
     geometry::{point, px},
+    keymap::Modifiers,
     platform::{InputModality, Os},
     text_edit::{char_len, clip_chars},
 };
@@ -504,6 +506,13 @@ pub struct Headless {
     epoch: nsh_core::time::Instant,
     /// On a manual clock: the engine asked for a frame.
     wanted: Option<Arc<AtomicBool>>,
+    /// Characters typed after a handled key, while no editable field has
+    /// the keyboard. The next field takes them. Three seconds on
+    /// [`Self::clock`] drop them.
+    hold: nsh_core::text_hold::TextHold,
+    /// The software keyboard shown while an editable field is focused on
+    /// iOS or Android.
+    software_keyboard: inset::SoftwareKeyboard,
     /// On the system's clock: frames the engine asked for, not yet given.
     frames: Arc<AtomicUsize>,
     /// The app's `nsh/host` calls handed to the test so far: their answer
@@ -700,12 +709,12 @@ impl Headless {
             config.environment.window_state = Some(windows.main());
         }
         let displays = windows.as_ref().map(|w| w.displays()).unwrap_or_default();
-        // The window is the viewport the app opens in, as the engine starts
-        // it and as a platform reports it: a later `set_environment` sends
-        // this environment whole, so it must not carry an empty window.
-        config.environment.window = config.viewport;
-        let environment = config.environment;
         let viewport = config.viewport;
+        // The engine reports this same window (`environment.window = viewport`
+        // at launch). A later `set_environment` has to keep it: the config's
+        // window is still the default, and a zero window collapses a sheet.
+        let mut environment = config.environment;
+        environment.window = viewport;
         let clock = config.clock.clone();
         let host = config.host.clone();
         let system_bar = system_bar(&config);
@@ -769,6 +778,8 @@ impl Headless {
             observer: None,
             clock,
             wanted,
+            hold: nsh_core::text_hold::TextHold::default(),
+            software_keyboard: inset::SoftwareKeyboard::initial(environment.keyboard_height),
             frames,
             host_calls_sent: 0,
             host,
@@ -781,6 +792,42 @@ impl Headless {
             history: None,
             _fakes_turn: fakes_turn,
         })
+    }
+
+    /// The height the software keyboard takes while an editable field is
+    /// focused on iOS or Android (`open`'s `keyboard_height`).
+    #[cfg(any(test, feature = "js"))]
+    pub(crate) fn set_software_keyboard(&mut self, height: Points) {
+        self.software_keyboard.set(height);
+        // Published anew: the new height replaces the one shown.
+        self.software_keyboard.published = None;
+        self.sync_keyboard();
+    }
+
+    /// Publishes the software keyboard for the field that has focus.
+    fn sync_keyboard(&mut self) {
+        if self.software_keyboard.is_manual() {
+            return;
+        }
+        let editable = self.screen.focused().is_some_and(|id| {
+            self.screen
+                .input(id)
+                .is_some_and(|input| input.config.editable)
+        });
+        let phone = matches!(
+            self.environment.os,
+            nsh_core::platform::Os::Ios | nsh_core::platform::Os::Android
+        );
+        let next = self.software_keyboard.height(phone, editable);
+        if self.software_keyboard.published == Some(next) {
+            return;
+        }
+        self.software_keyboard.published = Some(next);
+        if self.environment.keyboard_height == next {
+            return;
+        }
+        self.environment.keyboard_height = next;
+        self.engine.control().set_environment(self.environment);
     }
 
     /// The app's clock (`EngineConfig::clock`).
@@ -1310,6 +1357,14 @@ impl Headless {
         self.done()
     }
 
+    /// The step `setKeyboardHeight`: fixes the environment's software keyboard
+    /// height and disables automatic focus-driven keyboard changes.
+    pub(crate) fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        self.software_keyboard.set_manual();
+        let what = format!("setKeyboardHeight({})", height.0);
+        self.set_environment(&what, |e| e.keyboard_height = height)
+    }
+
     /// The step `setEnvironment`: the surface's environment changes as
     /// `change` says (dark mode, the locale), as a platform reports it.
     pub fn set_environment(
@@ -1669,6 +1724,7 @@ impl Headless {
         if let Some(observer) = &mut self.observer {
             observer(&self.step, batch);
         }
+        self.sync_keyboard();
         self.react();
     }
 
@@ -1893,6 +1949,7 @@ impl Headless {
         }
         self.animator.tick(&mut self.screen);
         self.report_finished();
+        self.deliver_held();
         applied
     }
 
@@ -1953,6 +2010,7 @@ impl Headless {
                 recv(self.batches) -> batch => match batch {
                     Ok(batch) => {
                         self.apply(&batch);
+                        self.deliver_held();
                         return Pumped::Batch;
                     }
                     Err(_) => return Pumped::Timeout,
@@ -2751,7 +2809,10 @@ impl Headless {
             Pick::None => Err(format!(
                 "{}; {}",
                 failure::not_found(what, selector),
-                self.on_screen()
+                Selector::parse(selector)
+                    .ok()
+                    .and_then(|s| self.screen.role_hint(&s))
+                    .unwrap_or_else(|| self.on_screen())
             )),
             Pick::Many(n) => Err(format!(
                 "`{selector}` matches {n} {what}s: say which (`{selector} >> nth=0`), or look inside \
@@ -2775,34 +2836,51 @@ impl Headless {
     /// whose test id, label or text it is), sending the view's
     /// `onPressDown`, `onPressUp` and `onPress`, inside a finger going down
     /// and lifting on it as platforms report it to the views around it
-    /// that listen to touches (an overlay's `onPressOutside` hears it). A
-    /// text field that listens to presses takes the focus first, as a tap
-    /// in it does.
+    /// that listen to touches (an overlay's `onPressOutside` hears it).
+    /// They carry a click count of 1 and the pressed view's center
+    /// ([`EventPayload::Press`]).
     pub fn press(&mut self, selector: &str) -> Result<(), String> {
-        self.press_with(selector, None)
+        let step = format!("press({selector})");
+        self.press_step(selector, step, Modifiers::default(), None)
     }
 
-    /// [`Headless::press`] with the pointer at `at` in the view `selector`
-    /// names (its top left corner), else where a tap lands (`None`).
-    pub(crate) fn press_with(
+    /// The step `press(<selector>)` with `modifiers` held, as a single
+    /// click with those keys down: each event carries them, a click count
+    /// of 1 and the pressed view's center ([`EventPayload::Press`]).
+    pub fn press_with(&mut self, selector: &str, modifiers: Modifiers) -> Result<(), String> {
+        let step = format!("press({selector}, {modifiers:?})");
+        self.press_step(selector, step, modifiers, None)
+    }
+
+    /// The step `pressAt(<selector>, <x>, <y>)`: [`Headless::press`] with
+    /// the pointer at `at` in the view `selector` names (its top left
+    /// corner, as [`PressEvent::position`]): the events tell
+    /// the view that hears them where that is in it and in the surface.
+    pub fn press_at(&mut self, selector: &str, at: Point<Points>) -> Result<(), String> {
+        let step = format!("pressAt({selector}, {}, {})", at.x.0, at.y.0);
+        self.press_step(selector, step, Modifiers::default(), Some(at))
+    }
+
+    /// A press on what `selector` names with `modifiers` held, the pointer
+    /// at `at` in the view it names (else the pressed view's center).
+    fn press_step(
         &mut self,
         selector: &str,
-        offset: Option<Point<Points>>,
+        step: String,
+        modifiers: Modifiers,
+        at: Option<Point<Points>>,
     ) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
-        self.step(match offset {
-            Some(at) => format!("press({selector}, {}, {})", at.x.0, at.y.0),
-            None => format!("press({selector})"),
-        });
+        self.step(step);
         self.input_with(InputModality::Pointer);
         let pick = self.screen.pressable(&parsed);
         let mut id = self.picked(pick, selector, "pressable view")?;
         let mut routed = None;
-        // Where on the page the finger lands, when the test gives a point.
+        // Where on the page the finger lands, when the test gives a point or a canvas node.
         let mut page = None;
         // Where it lands otherwise: the part of the view that is visible.
         let mut landed = None;
-        if let Some(offset) = offset {
+        if let Some(offset) = at {
             let named = match self.screen.resolve(&parsed)[..] {
                 [named] => named,
                 _ => id,
@@ -2827,6 +2905,35 @@ impl Headless {
                     failure::covered(selector, &self.screen.selector_of(cover)),
                     self.on_screen()
                 ));
+            }
+        } else if let Some((canvas, center)) = self.screen.canvas_node(&parsed) {
+            page = self.screen.point_in_root(canvas, center).or_else(|| {
+                self.screen
+                    .bounds_in_root(canvas)
+                    .map(|b| b.origin + center)
+            });
+            if let Some(point) = page
+                && let Some(target) = self.screen.bounds_in_root(id)
+            {
+                let visible = self.screen.visible_bounds_in_root(id);
+                let point = match visible {
+                    Some(visible) if visible.contains(&point) => point,
+                    Some(visible) => visible.center(),
+                    None => point,
+                };
+                if let Some((to, inside)) = self.screen.routed_press(id, point) {
+                    (id, routed) = (to, Some(inside));
+                } else if (visible.is_some() || target.is_empty())
+                    && let Some(cover) = self.screen.covering(id, point)
+                {
+                    return Err(format!(
+                        "{}; {}",
+                        failure::covered(selector, &self.screen.selector_of(cover)),
+                        self.on_screen()
+                    ));
+                } else {
+                    page = Some(point);
+                }
             }
         } else if let Some(target) = self.screen.bounds_in_root(id) {
             // A real finger lands where the view is drawn: a view drawn over
@@ -2858,6 +2965,9 @@ impl Headless {
             landed = Some(point);
             if let Some((to, inside)) = self.screen.routed_press(id, point) {
                 (id, routed) = (to, Some(inside));
+                page = self.screen.point_in_root(to, inside).or_else(|| {
+                    self.screen.bounds_in_root(to).map(|b| b.origin + inside)
+                });
             } else if (visible.is_some() || target.is_empty())
                 && let Some(cover) = self.screen.covering(id, point)
             {
@@ -2866,95 +2976,75 @@ impl Headless {
                     failure::covered(selector, &self.screen.selector_of(cover)),
                     self.on_screen()
                 ));
+            } else {
+                page = Some(point);
             }
         }
-        let at = page
-            .or_else(|| {
-                self.screen
-                    .canvas_node(&parsed)
-                    .and_then(|(canvas, center)| self.screen.point_in_root(canvas, center))
-            })
-            .or(landed);
+        let touch_at = page.or(landed);
         self.activate_window_of(id);
         // The finger, as platforms report it to the views around it that
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), touch_at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
         // focus as a tap's does, then hears the press.
-        if self.screen.input(id).is_some_and(|i| i.config.editable)
+        if self
+            .screen
+            .input(id)
+            .is_some_and(|input| input.config.editable)
             && self.screen.focused() != Some(id)
         {
             self.move_focus(Some(id));
         }
-        let inside = routed.or_else(|| match page {
-            Some(page) => self.screen.local_point(id, page),
-            None => self.screen.press_point(&parsed, id),
+        let press_page = match routed {
+            Some(inside) => self
+                .screen
+                .point_in_root(id, inside)
+                .or_else(|| self.screen.bounds_in_root(id).map(|b| b.origin + inside)),
+            None => page,
+        };
+        let payload = self.press_payload(id, press_page, modifiers);
+        for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
+            self.send(id, kind, payload.clone());
+        }
+        if !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::End, path, touch_at, down);
+        }
+        // The press handler has run, so a field it focused is focused.
+        self.settle();
+        // A press that focuses nothing drops characters that were waiting.
+        // A press the view heard arms the wait, as a handled key does.
+        let editable = self.screen.focused().is_some_and(|focused| {
+            self.screen
+                .input(focused)
+                .is_some_and(|input| input.config.editable)
         });
-        let payload = self.press_payload(id, inside);
-        for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
-            self.send(id, kind, payload.clone());
+        if !editable {
+            self.hold.disarm();
         }
-        if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, at, down);
-        }
-        self.done()
-    }
-
-    /// The step `pressAt(<selector>, <x>, <y>)`: [`Headless::press`] with
-    /// the pointer at `at` in the view `selector` names (its top left
-    /// corner). The events tell the view where that is in it and in the
-    /// root.
-    pub fn press_at(&mut self, selector: &str, at: Point<Points>) -> Result<(), String> {
-        let parsed = Selector::parse(selector)?;
-        self.step(format!("pressAt({selector}, {}, {})", at.x.0, at.y.0));
-        self.input_with(InputModality::Pointer);
-        let pick = self.screen.pressable(&parsed);
-        let id = self.picked(pick, selector, "pressable view")?;
-        // `at` is in the view the selector names, which may be inside the
-        // pressable the press goes to (a paragraph's text in an editor):
-        // it is moved into that view's coordinates. The touch reports it
-        // in the root, as `press` reports a canvas node's center.
-        let named = match self.screen.resolve(&parsed)[..] {
-            [named] => named,
-            _ => id,
-        };
-        let page = self
-            .screen
-            .bounds_in_root(named)
-            .map(|bounds| bounds.origin + at);
-        let at = match (page, self.screen.bounds_in_root(id)) {
-            (Some(page), Some(target)) => page - target.origin,
-            _ => at,
-        };
-        self.activate_window_of(id);
-        let path = self.screen.touch_path(id);
-        let down = self.clock.now();
-        if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
-        }
-        let payload = self.press_payload(id, Some(at));
-        for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
-            self.send(id, kind, payload.clone());
-        }
-        if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
+        if self.screen.hears(id, EventKind::Press) {
+            self.arm_text();
         }
         self.done()
     }
 
-    /// A press at `at` in `view` (else the view's center), in that view
-    /// and in the root, with the modifier keys held (`keyboard.down`). Presses on one view within
-    /// [`CLICK_INTERVAL`] and [`CLICK_DISTANCE`] of each other count up (`clicks` 2 is a double
-    /// press), as the platforms count them: a press elsewhere on the same view (another cell of a
-    /// canvas) is a first click. `None` when the view has no
-    /// bounds.
-    fn press_payload(&mut self, view: NodeId, at: Option<Point<Points>>) -> EventPayload {
-        // In a terminal a press gives the stop it is on (or in) the
-        // focus, as terminal apps do, and Tab goes on from there.
+    /// A press at `page` (in the root) in `view`, else at the view's
+    /// center, in that view and in the root, with `modifiers` held.
+    /// Presses on one view within [`CLICK_INTERVAL`] and [`CLICK_DISTANCE`]
+    /// of each other count up (`clicks` 2 is a double press), as the
+    /// platforms count them: a press elsewhere on the same view (another
+    /// cell of a canvas) is a first click.
+    /// In a terminal a press gives the stop it is on the focus. `None`
+    /// when the view has no bounds.
+    fn press_payload(
+        &mut self,
+        view: NodeId,
+        page: Option<Point<Points>>,
+        modifiers: Modifiers,
+    ) -> EventPayload {
         let stop = (self.environment.idiom == nsh_core::platform::Idiom::Terminal)
             .then(|| self.screen.stop_around(view))
             .flatten();
@@ -2974,37 +3064,72 @@ impl Headless {
         let Some(bounds) = self.screen.bounds_in_root(view) else {
             return EventPayload::None;
         };
-        let position = at.unwrap_or_else(|| {
-            point(
-                Points(bounds.size.width.0 / 2.0),
-                Points(bounds.size.height.0 / 2.0),
-            )
-        });
-        // On the page where the view draws that point, its transforms and
-        // those around it applied.
-        let page_position = self
-            .screen
-            .point_in_root(view, position)
-            .unwrap_or(bounds.origin + position);
         let now = self.clock.now();
+        let page = page.unwrap_or_else(|| bounds.center());
         let clicks = match self.last_press {
             Some((last, at, from, clicks))
                 if last == view
                     && now.duration_since(at) < CLICK_INTERVAL
-                    && (page_position.x - from.x).abs().0 <= CLICK_DISTANCE
-                    && (page_position.y - from.y).abs().0 <= CLICK_DISTANCE =>
+                    && (page.x - from.x).abs().0 <= CLICK_DISTANCE
+                    && (page.y - from.y).abs().0 <= CLICK_DISTANCE =>
             {
                 clicks + 1
             }
             _ => 1,
         };
-        self.last_press = Some((view, now, page_position, clicks));
+        self.last_press = Some((view, now, page, clicks));
+        // The keys a step holds down (`keyboard.down`) join the press's own.
+        let held = self.held;
+        let modifiers = Modifiers {
+            ctrl: modifiers.ctrl || held.ctrl,
+            alt: modifiers.alt || held.alt,
+            shift: modifiers.shift || held.shift,
+            cmd: modifiers.cmd || held.cmd,
+            alt_graph: modifiers.alt_graph || held.alt_graph,
+        };
+        let position = self
+            .screen
+            .local_point(view, page)
+            .unwrap_or(page - bounds.origin);
+        let page_position = self
+            .screen
+            .point_in_root(view, position)
+            .unwrap_or(page);
         EventPayload::Press(PressEvent {
             position,
             page_position,
-            modifiers: self.held,
+            modifiers,
             clicks,
         })
+    }
+
+    /// The step `pressSpan(<selector>)`: presses the characters of a text
+    /// view `selector` names ([`Screen::span_style`]'s selectors: `id:` a
+    /// nested `<Text>`'s test id, `text:` the characters), as a tap on its
+    /// first character does: the innermost pressable span there hears
+    /// `onPressDown`, `onPressUp` and `onPress` (the platforms' link hit
+    /// testing), else the text view or its nearest pressable ancestor.
+    /// The events carry the text view's center, in the view that hears
+    /// them (the text view for a span), as the pointer's position.
+    pub fn press_span(&mut self, selector: &str) -> Result<(), String> {
+        let parsed = Selector::parse(selector)?;
+        self.step(format!("pressSpan({selector})"));
+        let span = self
+            .screen
+            .span_hit(&parsed)
+            .map_err(|e| format!("{e}; {}", self.on_screen()))?;
+        let pick = self.screen.span_press_target(span);
+        let id = self.picked(pick, selector, "pressable span")?;
+        let page = self.screen.bounds_in_root(span.view).map(|b| b.center());
+        let holder = match self.screen.bounds_in_root(id) {
+            Some(_) => id,
+            None => span.view,
+        };
+        let payload = self.press_payload(holder, page, Modifiers::default());
+        for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
+            self.send(id, kind, payload.clone());
+        }
+        self.done()
     }
 
     /// The step `longPressAt(<selector>, <x>, <y>)`: [`Headless::long_press`]
@@ -3028,17 +3153,13 @@ impl Headless {
             .screen
             .bounds_in_root(named)
             .map(|bounds| bounds.origin + at);
-        let at = match (page, self.screen.bounds_in_root(id)) {
-            (Some(page), Some(target)) => page - target.origin,
-            _ => at,
-        };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
-        let payload = self.press_payload(id, Some(at));
+        let payload = self.press_payload(id, page, Modifiers::default());
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -3053,6 +3174,7 @@ impl Headless {
     /// names (or the nearest view around it that hears long presses or
     /// presses) for its `delayLongPress` (500 ms), as a long press does:
     /// `onPressDown`, `onLongPress`, then `onPressUp`; no `onPress` follows.
+    /// They carry the view's center as the pointer's position.
     pub fn long_press(&mut self, selector: &str) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
         self.step(format!("longPress({selector})"));
@@ -3069,8 +3191,11 @@ impl Headless {
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
-        let inside = self.screen.press_point(&parsed, id);
-        let payload = self.press_payload(id, inside);
+        let page = self
+            .screen
+            .press_point(&parsed, id)
+            .and_then(|local| self.screen.bounds_in_root(id).map(|b| b.origin + local));
+        let payload = self.press_payload(id, page, Modifiers::default());
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -3115,15 +3240,15 @@ impl Headless {
     }
 
     /// The step `type(<selector>, <text>)`: types `text` at the caret of
-    /// the input `selector` names (here always the end of its text, or over
-    /// it all while `selectTextOnFocus` selected it; a view
-    /// that keeps its own selection, such as `Editor`, types over it, as
-    /// the native drivers do) (the matching view, or the first input in
-    /// it; `text:` also matches what an input holds or its placeholder),
-    /// as a keyboard does: the input takes the focus, then each character
-    /// is a key (`onKeyPress`) and an edit (`onChange`); a line break
-    /// in a single-line input is the return key ([`Headless::submit`]). A
-    /// character past `maxLength` is dropped.
+    /// the input `selector` names (the matching view, or the first input
+    /// in it; `text:` also matches what an input holds or its
+    /// placeholder), over its selection: the end of its text unless the
+    /// app ([`nsh_core::element::Input::selected_range`], `setSelection`) or a
+    /// [`Headless::select`] step moved it. As a keyboard does: the input
+    /// takes the focus, then each character is a key (`onKeyPress`), an
+    /// edit (`onChange`) and the caret after it (`onSelectionChange`); a
+    /// line break in a single-line input is the return key
+    /// ([`Headless::submit`]). A character past `maxLength` is dropped.
     pub fn type_text(&mut self, selector: &str, text: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("type({selector}, {text:?})"))?;
         if !self.software_keyboard_visible() {
@@ -3182,25 +3307,19 @@ impl Headless {
             return;
         }
         let mut text = nsh_core::text_edit::pasted(text, input.config.multiline);
-        // The selection is replaced.
-        let range = input.edit_range();
-        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
+        let (from, to) = input.selection();
         if let Some(max) = input.config.max_length {
+            let kept =
+                char_len(&input.text[..input.byte(from)]) + char_len(&input.text[input.byte(to)..]);
             let room = (max as usize).saturating_sub(kept);
             text.truncate(clip_chars(&text, room).len());
         }
         // Inserting nothing over a selection deletes it, as the platforms
         // do (a terminal empties its hidden input this way).
-        if text.is_empty() && range.is_empty() {
+        if text.is_empty() && from == to {
             return;
         }
-        input.replace(range, &text);
-        input.count += 1;
-        let payload = EventPayload::Text {
-            text: input.text.clone(),
-            count: input.count,
-        };
-        self.report_edit(id, payload);
+        self.edit(id, from, to, &text);
     }
 
     /// `commitComposition`: what input `id` composes goes into its text as
@@ -3217,7 +3336,7 @@ impl Headless {
         };
         if !input.valued_while_composing {
             let range = input.edit_range();
-            input.replace(range, &composed);
+            input.replace_bytes(range, &composed);
             input.count += 1;
             let payload = EventPayload::Text {
                 text: input.text.clone(),
@@ -3301,6 +3420,7 @@ impl Headless {
             self.set_focused_state(id, true);
             self.send(id, EventKind::Focus, EventPayload::None);
             self.select_on_focus(id);
+            self.sync_keyboard();
         }
         Ok(id)
     }
@@ -3371,31 +3491,29 @@ impl Headless {
         );
     }
 
-    /// The key `c` in input `id`: its text grows by it, within
-    /// `maxLength`.
-    fn key(&mut self, id: NodeId, c: char) {
-        self.key_press(
+    /// `onKeyPress` of `key` with `m` held.
+    fn key_press_with(&self, id: NodeId, key: &str, m: nsh_core::keymap::Modifiers) {
+        self.send(
             id,
-            &if c == '\n' {
-                "Enter".into()
-            } else {
-                c.to_string()
-            },
+            EventKind::KeyPress,
+            EventPayload::Map(vec![
+                ("key", PayloadValue::Str(key.to_owned())),
+                ("altKey", PayloadValue::Bool(m.alt)),
+                ("ctrlKey", PayloadValue::Bool(m.ctrl)),
+                ("metaKey", PayloadValue::Bool(m.cmd)),
+                ("shiftKey", PayloadValue::Bool(m.shift)),
+            ]),
         );
+    }
+
+    /// The user's edit of input `id`: `from..to` (UTF-16) becomes `text`,
+    /// the caret after it; reported as the text (`onChange`) and the
+    /// caret.
+    fn edit(&mut self, id: NodeId, from: u32, to: u32, text: &str) {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // The selection is replaced.
-        let range = input.edit_range();
-        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
-        if input
-            .config
-            .max_length
-            .is_some_and(|max| kept + 1 > max as usize)
-        {
-            return;
-        }
-        input.replace(range, c.encode_utf8(&mut [0; 4]));
+        input.replace(from, to, text);
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3423,7 +3541,7 @@ impl Headless {
             return;
         };
         input.select_all();
-        self.report_selected(id);
+        self.report_selection(id);
     }
 
     /// `setSelection(start, end)` on input `id`: UTF-16 offsets of its text
@@ -3434,25 +3552,7 @@ impl Headless {
             return;
         };
         input.select_utf16(start, end);
-        self.report_selected(id);
-    }
-
-    /// `onSelectionChange` of input `id` with what is selected in it.
-    fn report_selected(&self, id: NodeId) {
-        let Some(input) = self.screen.input(id) else {
-            return;
-        };
-        let range = input.edit_range();
-        let start = input.text[..range.start].encode_utf16().count() as f64;
-        let end = input.text[..range.end].encode_utf16().count() as f64;
-        self.send(
-            id,
-            EventKind::SelectionChange,
-            EventPayload::Map(vec![
-                ("start", PayloadValue::Number(start)),
-                ("end", PayloadValue::Number(end)),
-            ]),
-        );
+        self.report_selection(id);
     }
 
     /// The user's edit of input `id`: `onChangeText` with `payload` and
@@ -3477,18 +3577,146 @@ impl Headless {
         }
     }
 
-    /// `onSelectionChange` and `onCaretMove` of input `id` after an edit,
-    /// as the platforms report them: the caret at the end of its text
-    /// ([`Screen::input_caret`]).
-    pub(crate) fn report_selection(&self, id: NodeId) {
+    /// The key `c` in input `id`: it replaces the selection (at the caret),
+    /// within `maxLength`.
+    fn key(&mut self, id: NodeId, c: char) {
+        self.key_press(
+            id,
+            &if c == '\n' {
+                "Enter".into()
+            } else {
+                c.to_string()
+            },
+        );
         let Some(input) = self.screen.input(id) else {
             return;
         };
-        let end = PayloadValue::Number(input.caret_utf16() as f64);
+        let (start, end) = input.selection();
+        let kept = char_len(&input.text[..input.byte(start)])
+            + char_len(&input.text[input.byte(end)..]);
+        if input
+            .config
+            .max_length
+            .is_some_and(|max| kept + 1 > max as usize)
+        {
+            return;
+        }
+        self.edit(id, start, end, c.encode_utf8(&mut [0; 4]));
+    }
+
+    /// The step `select(<selector>, <start>, <end>)`: the user selects
+    /// `start..end` (UTF-16 units, a caret when equal; clamped to the
+    /// text) of the input `selector` names, which takes the focus:
+    /// `onSelectionChange` reports it, and typing replaces it.
+    pub fn select(&mut self, selector: &str, start: u32, end: u32) -> Result<(), String> {
+        let id = self.input_step(selector, format!("select({selector}, {start}, {end})"))?;
+        if let Some(input) = self.screen.input_mut(id) {
+            let len = input.len();
+            (input.anchor, input.caret) = (start.min(len), end.min(len));
+        }
+        self.report_selection(id);
+        self.done()
+    }
+
+    /// What the focused input `id` does with `stroke` ([`Self::press_key`]).
+    pub(super) fn input_key(
+        &mut self,
+        id: NodeId,
+        stroke: nsh_core::keymap::Keystroke,
+        apple: bool,
+    ) {
+        use nsh_core::keymap::Key;
+        let m = stroke.modifiers;
+        let command = if apple { m.cmd } else { m.ctrl };
+        let named = match stroke.key {
+            Key::Left => Some("ArrowLeft"),
+            Key::Right => Some("ArrowRight"),
+            Key::Up => Some("ArrowUp"),
+            Key::Down => Some("ArrowDown"),
+            Key::Delete => Some("Delete"),
+            Key::Escape => Some("Escape"),
+            Key::Tab => Some("Tab"),
+            Key::Home => Some("Home"),
+            Key::End => Some("End"),
+            _ => None,
+        };
+        if let Some(name) = named {
+            self.key_press_with(id, name, m);
+        }
+        let Some(input) = self.screen.input(id) else {
+            return;
+        };
+        let editable = input.config.editable;
+        let (start, end) = input.selection();
+        let len = input.len();
+        match stroke.key {
+            Key::Left | Key::Right | Key::Home | Key::End => {
+                let forward = matches!(stroke.key, Key::Right | Key::End);
+                let caret = match stroke.key {
+                    Key::Home => 0,
+                    Key::End => len,
+                    _ if start != end && !m.shift => {
+                        if forward {
+                            end
+                        } else {
+                            start
+                        }
+                    }
+                    _ => input.step(input.caret, forward),
+                };
+                let anchor = if m.shift { input.anchor } else { caret };
+                if let Some(input) = self.screen.input_mut(id) {
+                    (input.anchor, input.caret) = (anchor, caret);
+                }
+                self.report_selection(id);
+            }
+            Key::Backspace | Key::Delete if editable => {
+                let forward = stroke.key == Key::Delete;
+                let (from, to) = if start != end {
+                    (start, end)
+                } else if forward {
+                    (start, input.step(start, true))
+                } else {
+                    (input.step(start, false), start)
+                };
+                if from < to || len == 0 {
+                    self.key_press_with(id, "Backspace", m);
+                }
+                if from < to {
+                    self.edit(id, from, to, "");
+                }
+            }
+            Key::Enter if input.config.multiline && (m.shift || m.alt) && !(m.ctrl || m.cmd) => {
+                self.key(id, '\n');
+            }
+            Key::Enter => self.return_key(id),
+            Key::Char('a') if command => {
+                if let Some(input) = self.screen.input_mut(id) {
+                    (input.anchor, input.caret) = (0, len);
+                }
+                self.report_selection(id);
+            }
+            Key::Char(c) if !command && !m.alt && editable => {
+                let c = if m.shift { keyboard::shifted(c) } else { c };
+                self.key(id, c);
+            }
+            _ => {}
+        }
+    }
+
+    /// Reports input `id`'s selection, if it listens, then its caret
+    /// (`onCaretMove`, [`Screen::input_caret`]).
+    fn report_selection(&self, id: NodeId) {
+        let Some((start, end)) = self.screen.input(id).map(crate::screen::Input::selection) else {
+            return;
+        };
         self.send(
             id,
             EventKind::SelectionChange,
-            EventPayload::Map(vec![("start", end.clone()), ("end", end)]),
+            EventPayload::Map(vec![
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(end))),
+            ]),
         );
         let caret = self.screen.input_caret(id).unwrap_or_default();
         self.send(id, EventKind::CaretMove, EventPayload::caret(caret));
@@ -3520,6 +3748,7 @@ impl Headless {
             self.screen.set_focused(None);
             self.set_focused_state(id, false);
             self.send(id, EventKind::Blur, EventPayload::None);
+            self.sync_keyboard();
         }
     }
 
@@ -5080,6 +5309,203 @@ mod tests {
         assert!(steps.iter().any(|s| s == "press(text:Add)"), "{steps:?}");
     }
 
+    /// A button that shows whether Control was held for its last press.
+    #[component]
+    fn CtrlProbe() -> impl IntoElement {
+        let ctrl = signal(None::<bool>);
+        view()
+            .child(text(move || format!("ctrl: {:?}", ctrl.get())))
+            .child(
+                view()
+                    .on(EventKind::Press, move |p: &EventPayload| {
+                        let held = match p {
+                            EventPayload::Press(e) => Some(e.modifiers.ctrl),
+                            _ => None,
+                        };
+                        ctrl.set(held);
+                    })
+                    .child(text("Probe")),
+            )
+    }
+
+    #[test]
+    fn a_press_with_modifiers_carries_them() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<CtrlProbe>())).unwrap();
+        app.first_render().unwrap();
+        let ctrl = nsh_core::keymap::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        app.press_with("Probe", ctrl).unwrap();
+        app.wait_for("text:ctrl: Some(true)").unwrap();
+        app.press("Probe").unwrap();
+        app.wait_for("text:ctrl: Some(false)").unwrap();
+    }
+
+    /// A paragraph 40 points square under a 10-point strip that shows,
+    /// for its last press, where it was in the paragraph and in the
+    /// surface, and the caret offset there.
+    #[component]
+    fn PressTextIndex() -> impl IntoElement {
+        let seen = signal(String::from("none"));
+        let paragraph = element_ref();
+        view()
+            .child(view().h(px(10.0)))
+            .child(
+                text("abcdefghij")
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .test_id("paragraph")
+                    .element_ref(&paragraph)
+                    .on(EventKind::Press, move |p: &EventPayload| {
+                        let EventPayload::Press(PressEvent {
+                            position: l,
+                            page_position: g,
+                            ..
+                        }) = *p
+                        else {
+                            seen.set("no position".into());
+                            return;
+                        };
+                        spawn(async move {
+                            let index = paragraph.text_index_at(l).await;
+                            seen.set(format!(
+                                "{} {} in {} {} at {index:?}",
+                                l.x.0, l.y.0, g.x.0, g.y.0
+                            ));
+                        });
+                    }),
+            )
+            .child(text(move || format!("seen: {}", seen.get())))
+    }
+
+    /// The approximate engine's 7.7-point characters and 16.8-point
+    /// lines: the paragraph is two lines of five.
+    #[test]
+    fn presses_carry_the_point_and_text_index_at_reads_it() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<PressTextIndex>())).unwrap();
+        app.first_render().unwrap();
+        app.press_at("id:paragraph", point(px(16.0), px(5.0)))
+            .unwrap();
+        app.wait_for("text:seen: 16 5 in 16 15 at Some(2)").unwrap();
+        app.press("id:paragraph").unwrap();
+        app.wait_for("text:seen: 20 20 in 20 30 at Some(8)")
+            .unwrap();
+    }
+
+    /// A paragraph narrower than its text, which shows the lines it was
+    /// laid out in and, once "Find" is pressed, the caret offsets at four
+    /// points of it.
+    #[component]
+    fn Paragraph() -> impl IntoElement {
+        let lines = signal(String::from("none"));
+        let found = signal(String::from("none"));
+        let paragraph = element_ref();
+        let points = [(16.0, 5.0), (16.0, 20.0), (1000.0, 1000.0), (-5.0, -5.0)];
+        view()
+            .child(
+                text("abcdefghij")
+                    .w(px(40.0))
+                    .element_ref(&paragraph)
+                    .on_text_layout(move |geometry: &nsh_core::TextGeometry| {
+                        let shown: Vec<String> = geometry
+                            .lines()
+                            .iter()
+                            .map(|l| format!("{}..{} {} y {:.1}", l.start, l.end, l.text, l.y.0))
+                            .collect();
+                        lines.set(shown.join(", "));
+                    }),
+            )
+            .child(text(move || format!("lines: {}", lines.get())))
+            .child(text(move || format!("at: {}", found.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            let mut at = Vec::new();
+                            for (x, y) in points {
+                                at.push(paragraph.text_index_at(point(px(x), px(y))).await);
+                            }
+                            found.set(format!("{at:?}"));
+                        });
+                    })
+                    .child(text("Find")),
+            )
+    }
+
+    /// The approximate engine sets 7.7 points a character and 16.8 a
+    /// line at the default 14-point font: ten characters in 40 points
+    /// are two lines of five.
+    #[test]
+    fn a_paragraph_reports_its_lines_and_the_offsets_at_points() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<Paragraph>())).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:lines: 0..5 abcde y 0.0, 5..10 fghij y 16.8")
+            .unwrap();
+        app.press("Find").unwrap();
+        app.wait_for("text:at: [Some(2), Some(7), Some(10), Some(0)]")
+            .unwrap();
+    }
+
+    /// A field that logs its keys and selections, with an undo binding
+    /// that fires in text fields too and a Left binding that does not.
+    #[component]
+    fn KeyLog() -> impl IntoElement {
+        let value = signal(String::from("abcd"));
+        let log = signal(Vec::<String>::new());
+        let note = move |entry: String| log.update(|l| l.push(entry));
+        let always = KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..KeyOptions::default()
+        };
+        on_key_with("mod+z", always, move |_| note("undo".into()));
+        on_key("left", move |_| note("bound left".into()));
+        view()
+            .child(
+                input()
+                    .value(move || value.get())
+                    .on_change(move |t: &str| value.set(t.to_owned()))
+                    .on_key_press_with_modifiers(move |k: &KeyPress| {
+                        let shift = if k.modifiers.shift { "+shift" } else { "" };
+                        note(format!("{}{shift}", k.key));
+                    })
+                    .on_selection_change(move |s: &Selection| {
+                        note(format!("sel {}-{}", s.start, s.end))
+                    })
+                    .test_id("field"),
+            )
+            .child(text(move || format!("value: {}", value.get())))
+            .child(text(move || format!("log: {}", log.get().join("|"))))
+    }
+
+    #[test]
+    fn keys_go_to_bindings_first_then_the_field_at_its_caret() {
+        // Shortcuts fire on desktops only.
+        let mut config = EngineConfig::new(crate::windowed_root::<KeyLog>());
+        config.environment.os = nsh_core::platform::Os::Linux;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:value: abcd").unwrap();
+        // Typing goes in at the selection, which replaces it.
+        app.select("id:field", 1, 3).unwrap();
+        app.type_text("id:field", "X").unwrap();
+        app.wait_for("text:value: aXd").unwrap();
+        // A Left binding that does not fire in text fields leaves the key
+        // to the field: reported, then the caret moves; Shift extends.
+        app.press_key("left").unwrap();
+        app.press_key("shift+left").unwrap();
+        app.press_key("delete").unwrap();
+        app.wait_for("text:value: Xd").unwrap();
+        // The undo binding fires in the field, which never sees the key.
+        app.press_key("mod+z").unwrap();
+        app.press_key("shift+y").unwrap();
+        app.wait_for("text:value: YXd").unwrap();
+        app.wait_for(
+            "text:log: sel 1-3|X|sel 2-2|ArrowLeft|sel 1-1|ArrowLeft+shift|sel 0-1|Delete|Backspace|sel 0-0|undo|Y|sel 1-1",
+        )
+        .unwrap();
+    }
+
     /// A pad under a canvas that takes no touches and draws two cells it
     /// names as nodes. A press on a cell reaches the pad.
     #[component]
@@ -5258,6 +5684,91 @@ mod tests {
         app.press("role:button[Bold]").unwrap();
         app.wait(Duration::from_millis(50)).unwrap();
         assert_eq!(pressed(&app), Ok(Some(nsh_core::Checked::True)));
+    }
+
+    /// A view that presses (a button by its press, named by its text),
+    /// two buttons of one name, a labelled input and an icon with no name.
+    #[component]
+    fn Roles() -> impl IntoElement {
+        let said = signal(String::from("none"));
+        view()
+            .child(
+                view()
+                    .on_press(move || said.set("opened".into()))
+                    .child(text("Open")),
+            )
+            .child(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .on_press(|| {})
+                    .child(text("Delete")),
+            )
+            .child(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .on_press(|| {})
+                    .child(text("Delete")),
+            )
+            .child(
+                input()
+                    .label("Title")
+                    .placeholder("Untitled")
+                    .value(move || said.get())
+                    .on_change(move |text: &str| said.set(text.to_owned())),
+            )
+            .child(
+                view()
+                    .role(AccessibilityRole::Toolbar)
+                    .label("Tools")
+                    .child(
+                        view()
+                            .test_id("icon")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_press(|| {}),
+                    ),
+            )
+            .child(text(move || format!("said: {}", said.get())))
+    }
+
+    #[test]
+    fn a_role_and_name_find_one_control() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<Roles>())).unwrap();
+        app.first_render().unwrap();
+        app.press(&crate::by_role("button", "Open")).unwrap();
+        app.wait_for("text:said: opened").unwrap();
+        app.type_text(&crate::by_role("textbox", "Title"), " now")
+            .unwrap();
+        assert_eq!(
+            app.screen().input_text("role:textbox[Title]"),
+            Ok(Some("opened now"))
+        );
+        assert_eq!(
+            app.press("role:button[Delete]").unwrap_err(),
+            "`role:button[Delete]` matches 2 pressable views: say which (`role:button[Delete] >> \
+             nth=0`), or look inside a view around it (`id:list >> role:button[Delete]`)"
+        );
+        assert_eq!(
+            app.press("role:button[Save]").unwrap_err(),
+            "no pressable view matches `role:button[Save]`; the buttons on screen are named \
+             \"Open\", \"Delete\", \"Delete\"; a button with no accessible name is found by no \
+             role selector: `id:icon` (give it a `label` or a text)"
+        );
+        assert_eq!(
+            app.press("role:toolbar[Tools] >> role:button").unwrap_err(),
+            "no pressable view matches `role:toolbar[Tools] >> role:button`; the buttons on \
+             screen are named \"Open\", \"Delete\", \"Delete\"; a button with no accessible \
+             name is found by no role selector: `id:icon` (give it a `label` or a text)"
+        );
+        assert_eq!(
+            app.press("role:switch[Wi-Fi]").unwrap_err(),
+            "no pressable view matches `role:switch[Wi-Fi]`; no view on screen has the role \
+             switch; the roles on screen: button, textbox, toolbar"
+        );
+        assert_eq!(
+            app.press("role:button[]").unwrap_err(),
+            "`role:button[]`: an empty name; a role selector finds only named views"
+        );
     }
 
     /// The metrics of a line of text in a canvas font.
@@ -7236,6 +7747,209 @@ mod tests {
             FileRequest::SaveDialog(save) if save.file_name.as_deref() == Some("Untitled.md")
         ));
         assert_eq!(requests[2], FileRequest::RevealPath(docs.into()));
+    }
+
+    /// A read-only field that logs its keys, and an editable field beside it.
+    #[component]
+    fn ReadOnlyKeys() -> impl IntoElement {
+        let log = signal(Vec::<String>::new());
+        let note = move |entry: String| log.update(|l| l.push(entry));
+        let name = signal(String::new());
+        let keyboard = element_ref();
+        let taken = std::rc::Rc::new(std::cell::Cell::new(false));
+        view()
+            .child(
+                input()
+                    .test_id("keys")
+                    .readonly(true)
+                    .element_ref(&keyboard)
+                    .on_layout(move |_: &Bounds<Points>| {
+                        if !taken.replace(true) {
+                            keyboard.focus();
+                        }
+                    })
+                    .on_key_press(move |key: &str| note(key.to_owned())),
+            )
+            .child(text(move || format!("log: {}", log.get().join("|"))))
+            .child(
+                input()
+                    .test_id("name")
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_owned())),
+            )
+            .child(text(move || format!("name: {}", name.get())))
+    }
+
+    /// Arrows, Delete, Home, End, and Enter are keys of the focused field
+    /// even when it cannot be edited, including while text is waiting for
+    /// an editable field. A plain character typed then waits, and the next
+    /// editable field takes it.
+    #[test]
+    fn a_readonly_field_hears_navigation_keys_while_text_waits() {
+        let mut config = EngineConfig::new(crate::windowed_root::<ReadOnlyKeys>());
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.arm_text();
+        app.press_key("down").unwrap();
+        app.press_key("delete").unwrap();
+        app.press_key("home").unwrap();
+        app.press_key("end").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("a").unwrap();
+        app.wait_for("text:log: ArrowDown|Delete|Home|End|Enter")
+            .unwrap();
+        assert_eq!(app.screen().input_text("id:keys"), Ok(Some("")));
+        assert_eq!(app.screen().input_text("id:name"), Ok(Some("")));
+        app.type_text("id:name", "").unwrap();
+        app.wait_for("text:name: a").unwrap();
+    }
+
+    /// Shows the software keyboard's height, an editable field, a read-only
+    /// field, and buttons that blur or focus the read-only field.
+    #[component]
+    fn PhoneKeyboard() -> impl IntoElement {
+        let locked = element_ref();
+        view()
+            .child(text(move || format!("kb: {}", keyboard_height().0 as i32)))
+            .child(input().test_id("note"))
+            .child(
+                input()
+                    .test_id("locked")
+                    .readonly(true)
+                    .element_ref(&locked),
+            )
+            .child(view().on_press(dismiss_keyboard).child(text("Done")))
+            .child(view().on_press(move || locked.focus()).child(text("Lock")))
+    }
+
+    /// On iOS the software keyboard is up while an editable field is
+    /// focused, and down when that field blurs or a read-only field takes
+    /// the focus.
+    #[test]
+    fn an_editable_field_on_ios_lifts_the_software_keyboard() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<PhoneKeyboard>())).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:kb: 0").unwrap();
+        app.type_text("id:note", "a").unwrap();
+        app.wait_for("text:kb: 336").unwrap();
+        app.press("Lock").unwrap();
+        app.wait_for("text:kb: 0").unwrap();
+        app.type_text("id:note", "b").unwrap();
+        app.wait_for("text:kb: 336").unwrap();
+        app.press("Done").unwrap();
+        app.wait_for("text:kb: 0").unwrap();
+    }
+
+    #[test]
+    fn an_editable_field_on_android_lifts_the_software_keyboard() {
+        let mut config = EngineConfig::new(Root::of::<PhoneKeyboard>());
+        config.environment.os = nsh_core::platform::Os::Android;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:kb: 0").unwrap();
+        app.type_text("id:note", "a").unwrap();
+        app.wait_for("text:kb: 336").unwrap();
+    }
+
+    #[test]
+    fn a_desktop_field_leaves_the_software_keyboard_down() {
+        let mut config = EngineConfig::new(crate::windowed_root::<PhoneKeyboard>());
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.type_text("id:note", "a").unwrap();
+        app.wait_for("text:kb: 0").unwrap();
+    }
+
+    #[test]
+    fn open_sets_the_software_keyboard_height() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<PhoneKeyboard>())).unwrap();
+        app.set_software_keyboard(px(280.0));
+        app.first_render().unwrap();
+        app.type_text("id:note", "a").unwrap();
+        app.wait_for("text:kb: 280").unwrap();
+        app.press("Done").unwrap();
+        app.wait_for("text:kb: 0").unwrap();
+    }
+
+    /// An editable field and a press that focuses nothing.
+    #[component]
+    fn HeldKeys() -> impl IntoElement {
+        let name = signal(String::new());
+        view()
+            .child(
+                input()
+                    .test_id("name")
+                    .value(move || name.get())
+                    .on_change(move |text: &str| name.set(text.to_owned())),
+            )
+            .child(text(move || format!("name: {}", name.get())))
+            .child(view().on_press(|| {}).child(text("Drop")))
+    }
+
+    fn open_held() -> Headless {
+        let mut config = EngineConfig::new(Root::of::<HeldKeys>());
+        config.environment.os = nsh_core::platform::Os::Ios;
+        Headless::start(config).unwrap()
+    }
+
+    /// A character typed while nothing is editable waits, and the next
+    /// field takes it. Escape, a press that focuses nothing, the window
+    /// going inactive, or three seconds drop it.
+    #[test]
+    fn held_characters_reach_the_next_field_until_they_are_dropped() {
+        let mut app = open_held();
+        app.first_render().unwrap();
+        app.arm_text();
+        app.press_key("a").unwrap();
+        app.type_text("id:name", "").unwrap();
+        app.wait_for("text:name: a").unwrap();
+        assert_eq!(app.screen().input_text("id:name"), Ok(Some("a")));
+
+        let mut dropped = open_held();
+        dropped.first_render().unwrap();
+        dropped.arm_text();
+        dropped.press_key("a").unwrap();
+        dropped.press_key("escape").unwrap();
+        dropped.type_text("id:name", "z").unwrap();
+        dropped.wait_for("text:name: z").unwrap();
+        assert_eq!(dropped.screen().input_text("id:name"), Ok(Some("z")));
+
+        let mut pressed = open_held();
+        pressed.first_render().unwrap();
+        pressed.arm_text();
+        pressed.press_key("a").unwrap();
+        pressed.press("Drop").unwrap();
+        pressed.type_text("id:name", "z").unwrap();
+        pressed.wait_for("text:name: z").unwrap();
+        assert_eq!(pressed.screen().input_text("id:name"), Ok(Some("z")));
+
+        let mut inactive = open_held();
+        inactive.first_render().unwrap();
+        inactive.arm_text();
+        inactive.press_key("a").unwrap();
+        inactive.deactivate();
+        inactive.type_text("id:name", "z").unwrap();
+        inactive.wait_for("text:name: z").unwrap();
+        assert_eq!(inactive.screen().input_text("id:name"), Ok(Some("z")));
+    }
+
+    #[test]
+    fn held_characters_drop_after_three_seconds() {
+        let mut config = EngineConfig::new(Root::of::<HeldKeys>());
+        config.environment.os = nsh_core::platform::Os::Ios;
+        config.clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.arm_text();
+        app.press_key("a").unwrap();
+        app.fast_forward(std::time::Duration::from_secs(3)).unwrap();
+        app.type_text("id:name", "z").unwrap();
+        app.wait_for("text:name: z").unwrap();
+        assert_eq!(app.screen().input_text("id:name"), Ok(Some("z")));
     }
 
     /// A clipping box with padding that holds a label, a box wider than it,

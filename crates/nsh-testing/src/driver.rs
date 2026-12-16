@@ -27,6 +27,7 @@ pub(crate) trait Driver: Send {
     /// Presses `selector` at `at` in the view it names (its top left
     /// corner), else where a tap lands.
     fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String>;
+    fn press_span(&mut self, selector: &str) -> Result<(), String>;
     /// Presses `selector` as `press` places it, with the mouse's `button`
     /// (middle, back or forward) instead of the primary one.
     fn press_button(
@@ -312,7 +313,13 @@ impl Driver for Headless {
         Headless::step(self, name);
     }
     fn press(&mut self, selector: &str, at: Option<Point<Points>>) -> Result<(), String> {
-        self.press_with(selector, at)
+        match at {
+            Some(at) => self.press_at(selector, at),
+            None => Headless::press(self, selector),
+        }
+    }
+    fn press_span(&mut self, selector: &str) -> Result<(), String> {
+        Headless::press_span(self, selector)
     }
     fn long_press(&mut self, selector: &str) -> Result<(), String> {
         Headless::long_press(self, selector)
@@ -438,8 +445,7 @@ impl Driver for Headless {
         })
     }
     fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
-        let what = format!("setKeyboardHeight({})", height.0);
-        self.set_environment(&what, |e| e.keyboard_height = height)
+        Headless::set_keyboard_height(self, height)
     }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)
@@ -905,6 +911,9 @@ impl Driver for Remote {
             x: by.x.0,
             y: by.y.0,
         })
+    }
+    fn press_span(&mut self, _: &str) -> Result<(), String> {
+        Err(headless_only("Pressing a span (`app.pressSpan`)"))
     }
     fn press_key(&mut self, keys: &str) -> Result<(), String> {
         self.action(TestStep::PressKey { keys: keys.into() })

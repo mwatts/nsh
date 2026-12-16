@@ -80,6 +80,7 @@ pub use self::headless::{
     StubHandler, StubNetwork, StubReply, StubResponse, StubRoute, WAIT, default_answer,
     print_batch, start,
 };
+pub use self::selector::by_role;
 pub use self::{
     drag::DragOptions,
     failure::{SCREEN_TEXT_LIMIT, screen_texts},

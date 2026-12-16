@@ -1487,14 +1487,16 @@ pub struct MenuEntry {
     pub checked: Option<bool>,
 }
 
-/// The style of a span as the app resolved it (`app.spanStyle`). Colors
-/// are `#rrggbbaa`.
+/// The style of a span as the app resolved it (`app.spanStyle`): what it
+/// inherits from the text around it and sets itself. Colors are
+/// `#rrggbbaa`.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct SpanStyle {
     /// Its text color.
     pub color: String,
-    /// The background a nested text's `backgroundColor` gives it.
+    /// The background a nested `<Text>`'s `backgroundColor` gives it, if
+    /// any.
     #[prop(skip_none)]
     pub background_color: Option<String>,
     /// Its font size, in points.
@@ -2705,6 +2707,17 @@ impl App {
         }
     }
 
+    /// Presses the characters of a text that `selector` names, as a tap on
+    /// the first of them does: the innermost nested `<Text>` with
+    /// `onPress` there hears it, else the text or the nearest view around
+    /// it that hears presses. The selector's last part names the
+    /// characters: `id:<testID>` a nested `<Text>`'s, `text:<text>` (or
+    /// `/<regex>/`) where the text reads it; the parts before it name the
+    /// views to look in (`id:note >> text:here`).
+    pub async fn press_span(this: Instance<Self>, selector: String) -> Result<(), JsError> {
+        step(&this, move |app| app.press_span(&selector)).await
+    }
+
     /// Types `text` at the end of the input `selector` names (or the first
     /// input in it; `text:` matches an input's text or placeholder too),
     /// key by key; a line break in a single line is the return key.
@@ -3026,11 +3039,12 @@ impl App {
         self.with(|app| app.value(&selector))
     }
 
-    /// The style of the characters `selector` names, from the first
-    /// character. `id:<testID>` names a nested text. `text:<text>` names
-    /// where the text reads it. The parts before the last name the views
-    /// to look in (`id:note >> text:here`). Headless tests read this style;
-    /// an empty span reports an error because it has no first character.
+    /// The style of the characters `selector` names (`pressSpan`'s
+    /// selectors), from the first character. `id:<testID>` names a nested
+    /// text. `text:<text>` names where the text reads it. The parts before
+    /// the last name the views to look in (`id:note >> text:here`).
+    /// Headless tests read this style; an empty span reports an error
+    /// because it has no first character.
     pub fn span_style(&self, selector: String) -> Result<SpanStyle, JsError> {
         self.with(|app| app.span_style(&selector).map(SpanStyle::from))
     }
