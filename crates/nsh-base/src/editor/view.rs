@@ -242,6 +242,7 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
             .w(move || Length::from(strip_width() + number_width() + fold_width()))
             .h(move || Length::from(height()))
             .focusable(false)
+            .accessible(false)
             .on(EventKind::Press, move |p: &EventPayload| {
                 let EventPayload::Press(e) = p else { return };
                 let x = e.position.x - strip_width();
@@ -532,6 +533,7 @@ fn fold_hit(
                 // The gutter's buttons are the pointer's: the keyboard folds
                 // with the editor's own keys, and Tab goes into the text.
                 .focusable(false)
+                .accessible(false)
         },
     )
 }
@@ -602,7 +604,8 @@ fn gutter_row(
                             let ed = ed.clone();
                             move || ed.line_number_press(row())
                         })
-                        .focusable(false);
+                        .focusable(false)
+                        .accessible(false);
                     if active {
                         parts(
                             el,
@@ -658,6 +661,7 @@ fn gutter_row(
                                         ed.fold(line, None);
                                     })
                                     .focusable(false)
+                                    .accessible(false)
                                     .child(chevron(size, folded)),
                             )
                         });
@@ -898,6 +902,7 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
     // editor's text input, so the rows are no Tab stop of their own.
     let mut el = el
         .focusable(false)
+        .accessible(false)
         .on(EventKind::PressDown, {
             let room = room.clone();
             move |p: &EventPayload| {
