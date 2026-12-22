@@ -79,7 +79,7 @@ pub use nsh_core::{
     platform::{Appearance, Locale},
 };
 pub use nsh_engine::{
-    App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
+    App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, EngineContext, Limits, Root,
 };
 
 #[cfg(feature = "js")]

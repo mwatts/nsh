@@ -148,7 +148,7 @@ impl AppSource {
 }
 
 /// Options of an [`AppView`] and [`run_app`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppOptions {
     /// Log per-commit timings.
     pub trace: bool,
@@ -276,6 +276,46 @@ pub struct AppOptions {
     /// False by default; [`run_app`] sets it when the bundle declares that
     /// type (`nsh.json` `"handoff": true`).
     pub handoff: bool,
+    /// Typed host values passed into the view's engine (`EngineConfig::context`).
+    pub context: nsh_engine::EngineContext,
+    /// Per-view UI sets overriding [`set_ui_sets`]. `None` serves the process's sets.
+    pub ui_sets: Option<Vec<nsh_core::element::Registry>>,
+    /// Mounts a plain JS root in the view instead of opening an implicit desktop window.
+    pub inline_root: bool,
+}
+
+impl std::fmt::Debug for AppOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppOptions")
+            .field("trace", &self.trace)
+            .field("asset_base", &self.asset_base)
+            .field("chunks", &self.chunks)
+            .field("app_id", &self.app_id)
+            .field("title", &self.title)
+            .field("icon", &self.icon)
+            .field("size", &self.size)
+            .field("display", &self.display)
+            .field("keep_size", &self.keep_size)
+            .field("background", &self.background)
+            .field("activation_policy", &self.activation_policy)
+            .field("keep_alive_on_close", &self.keep_alive_on_close)
+            .field("components", &self.components)
+            .field("appearance", &self.appearance)
+            .field("fps", &self.fps)
+            .field("limits", &self.limits)
+            .field("data_dir", &self.data_dir)
+            .field("cache", &self.cache)
+            .field("storage", &self.storage.is_some())
+            .field("notifications", &self.notifications)
+            .field("login_item", &self.login_item)
+            .field("host", &self.host)
+            .field("transparent", &self.transparent)
+            .field("handoff", &self.handoff)
+            .field("context", &self.context)
+            .field("ui_sets", &self.ui_sets.as_ref().map(Vec::len))
+            .field("inline_root", &self.inline_root)
+            .finish()
+    }
 }
 
 impl Default for AppOptions {
@@ -305,6 +345,9 @@ impl Default for AppOptions {
             host: nsh_engine::HostChannel::default(),
             transparent: false,
             handoff: false,
+            context: Default::default(),
+            ui_sets: None,
+            inline_root: false,
         }
     }
 }
@@ -485,6 +528,14 @@ impl AppView {
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
         let options = self.options.borrow();
+        let context = nsh_engine::desktop_context(self.surface.standalone.get())
+            .merge(options.context.clone());
+        #[cfg(feature = "js")]
+        let context = if options.inline_root {
+            nsh_engine::with_inline_root(context)
+        } else {
+            context
+        };
         let config = EngineConfig {
             app,
             viewport: nsh_core::Size::new(px(0.0), px(0.0)),
@@ -499,14 +550,14 @@ impl AppView {
             // NSH draws no header: a page's `header` sits at its top.
             header_heights: nsh_core::NO_NATIVE_HEADER,
             limits: options.limits,
-            ui_sets: ui_sets(),
+            ui_sets: options.ui_sets.clone().unwrap_or_else(ui_sets),
             runtime: None,
             support_dir: nsh_engine::support_dir(),
             data_dir: options.data_dir.clone(),
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: nsh_engine::desktop_context(self.surface.standalone.get()),
+            context,
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -687,6 +738,19 @@ impl AppView {
         *self.surface.host_tokens.borrow_mut() = tokens.clone();
         self.surface.control(|c| c.set_tokens(tokens));
         Ok(())
+    }
+
+    /// Reports fatal app errors to `f`.
+    pub fn on_app_error(&self, f: impl Fn(&str) + 'static) {
+        self.surface.set_error_handler(Box::new(f));
+    }
+
+    /// Moves keyboard focus into this surface's root view in its window.
+    pub fn focus(&self) {
+        let root = self.surface.root.ns();
+        if let Some(window) = root.window() {
+            window.makeFirstResponder(Some(root));
+        }
     }
 
     /// Stops the app.

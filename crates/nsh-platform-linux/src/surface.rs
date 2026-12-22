@@ -831,8 +831,7 @@ impl Surface {
         self.event(ROOT_ID, EventKind::UrlScheme, url_payload(url.to_owned()));
     }
 
-    /// Shows fatal app errors with `f` (development hosts).
-    #[cfg(feature = "dev")]
+    /// Shows fatal app errors with `f`.
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }

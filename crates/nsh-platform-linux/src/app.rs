@@ -135,7 +135,7 @@ impl AppSource {
 }
 
 /// Options of an [`AppView`] and [`run_app`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppOptions {
     /// Log per-commit timings.
     pub trace: bool,
@@ -221,6 +221,41 @@ pub struct AppOptions {
     /// rather than through the X server. On an X server with no keyboard
     /// but its own virtual ones (Xvfb) it runs as in the foreground.
     pub background: bool,
+    /// Typed host values passed into the view's engine (`EngineConfig::context`).
+    pub context: nsh_engine::EngineContext,
+    /// Per-view UI sets overriding [`set_ui_sets`]. `None` serves the process's sets.
+    pub ui_sets: Option<Vec<nsh_core::element::Registry>>,
+    /// Mounts a plain JS root in the view instead of opening an implicit desktop window.
+    pub inline_root: bool,
+}
+
+impl std::fmt::Debug for AppOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppOptions")
+            .field("trace", &self.trace)
+            .field("fps", &self.fps)
+            .field("asset_base", &self.asset_base)
+            .field("app_id", &self.app_id)
+            .field("title", &self.title)
+            .field("size", &self.size)
+            .field("components", &self.components)
+            .field("appearance", &self.appearance)
+            .field("limits", &self.limits)
+            .field("data_dir", &self.data_dir)
+            .field("cache", &self.cache)
+            .field("storage", &self.storage.is_some())
+            .field("notifications", &self.notifications)
+            .field("login_item", &self.login_item)
+            .field("host", &self.host)
+            .field("schemes", &self.schemes)
+            .field("single_instance", &self.single_instance)
+            .field("file_types", &self.file_types)
+            .field("background", &self.background)
+            .field("context", &self.context)
+            .field("ui_sets", &self.ui_sets.as_ref().map(Vec::len))
+            .field("inline_root", &self.inline_root)
+            .finish()
+    }
 }
 
 impl Default for AppOptions {
@@ -245,6 +280,9 @@ impl Default for AppOptions {
             single_instance: false,
             file_types: Vec::new(),
             background: false,
+            context: Default::default(),
+            ui_sets: None,
+            inline_root: false,
         }
     }
 }
@@ -386,6 +424,14 @@ impl AppView {
         };
         self.surface.native.set_access(Arc::new(access));
         let options = self.options.borrow();
+        let context = nsh_engine::desktop_context(self.surface.standalone.get())
+            .merge(options.context.clone());
+        #[cfg(feature = "js")]
+        let context = if options.inline_root {
+            nsh_engine::with_inline_root(context)
+        } else {
+            context
+        };
         let config = EngineConfig {
             app,
             viewport: nsh_core::Size::new(px(0.0), px(0.0)),
@@ -404,14 +450,14 @@ impl AppView {
             // NSH draws no header: a page's `header` sits at its top.
             header_heights: nsh_core::NO_NATIVE_HEADER,
             limits: options.limits,
-            ui_sets: ui_sets(),
+            ui_sets: options.ui_sets.clone().unwrap_or_else(ui_sets),
             runtime: None,
             support_dir: nsh_engine::support_dir(),
             data_dir: options.data_dir.clone(),
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: nsh_engine::desktop_context(self.surface.standalone.get()),
+            context,
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -538,6 +584,16 @@ impl AppView {
         *self.surface.host_tokens.borrow_mut() = tokens.clone();
         self.surface.control(|c| c.set_tokens(tokens));
         Ok(())
+    }
+
+    /// Reports fatal app errors to `f`.
+    pub fn on_app_error(&self, f: impl Fn(&str) + 'static) {
+        self.surface.set_error_handler(Box::new(f));
+    }
+
+    /// Moves keyboard focus into this surface's root widget.
+    pub fn focus(&self) {
+        self.surface.root.grab_focus();
     }
 
     /// Stops the app.

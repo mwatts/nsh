@@ -37,6 +37,15 @@ impl EngineContext {
         self
     }
 
+    /// This context with every value from `other` inserted (replacing matching types).
+    pub fn merge(mut self, other: EngineContext) -> Self {
+        if !other.values.is_empty() {
+            Arc::make_mut(&mut self.values)
+                .extend(other.values.iter().map(|(k, v)| (*k, Arc::clone(v))));
+        }
+        self
+    }
+
     /// Its `T`, if it has one.
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.values
