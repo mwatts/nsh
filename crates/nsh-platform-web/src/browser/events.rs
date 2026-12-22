@@ -426,5 +426,23 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                 ("points", Value::array(points)?),
             ])?
         }
+        EventPayload::Selection(sel) => {
+            let rect = |r: Bounds<Points>| -> Result<Value, PropError> {
+                object([
+                    ("x", number(r.origin.x.0)),
+                    ("y", number(r.origin.y.0)),
+                    ("width", number(r.size.width.0)),
+                    ("height", number(r.size.height.0)),
+                ])
+            };
+            let out = object([("start", number(sel.start)), ("end", number(sel.end))])?;
+            if let Some(r) = sel.caret {
+                out.set("caret", &rect(r)?)?;
+            }
+            if let Some(r) = sel.first_rect {
+                out.set("firstRect", &rect(r)?)?;
+            }
+            out
+        }
     })
 }

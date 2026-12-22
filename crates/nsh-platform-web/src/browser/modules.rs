@@ -320,11 +320,8 @@ impl Modules {
             .get(method)
             .ok_or_else(|| Thrown::Type("unknown component method".into()))?;
         self.bindings.with_call(this, args, |host| {
-            let run = (method.call)(host)?;
-            host.ops.borrow_mut().push(Op::Rust(RustOp {
-                call,
-                run: RustCall::Method(node, run),
-            }));
+            let run = method.call.start(host, node)?;
+            host.ops.borrow_mut().push(Op::Rust(RustOp { call, run }));
             Ok(Value(0))
         })
     }
