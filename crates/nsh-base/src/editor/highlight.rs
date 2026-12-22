@@ -137,6 +137,7 @@ impl Syntax {
     /// needs its syntaxes loaded first ([`Highlighter::load_async`]).
     pub(crate) fn ready(&self) -> bool {
         match self {
+            Syntax::Builtin("tessera") => true,
             Syntax::Builtin(_) => Highlighter::ready(),
             _ => true,
         }
@@ -157,6 +158,7 @@ impl Syntax {
     fn make(&self) -> Option<Box<dyn EditorHighlighter>> {
         match self {
             Syntax::Plain => None,
+            Syntax::Builtin("tessera") => Some(Box::new(tessera_lines::Tessera::new())),
             #[cfg(feature = "highlight")]
             Syntax::Builtin(hint) => {
                 syntect_lines::Syntect::new(hint).map(|h| Box::new(h) as Box<dyn EditorHighlighter>)
@@ -1227,9 +1229,316 @@ mod syntect_lines {
     }
 }
 
+/// Built-in line-by-line syntax highlighter for Tessera (`.tessera` and `.tesseraq`).
+mod tessera_lines {
+    use std::time::{Duration, Instant};
+
+    use super::{EditorHighlighter, EditorText, EditorTextEdit, EditorTokens};
+    use crate::editor::EditorToken;
+
+    pub(crate) struct Tessera {
+        frontier: usize,
+    }
+
+    impl Tessera {
+        pub(crate) fn new() -> Self {
+            Self { frontier: 0 }
+        }
+    }
+
+    fn is_keyword(word: &str) -> bool {
+        matches!(
+            word,
+            "namespace"
+                | "fragment"
+                | "entity"
+                | "relation"
+                | "action"
+                | "event"
+                | "enum"
+                | "struct"
+                | "with"
+                | "import"
+                | "parameters"
+                | "backend"
+                | "category"
+                | "target"
+                | "query"
+                | "mutation"
+                | "from"
+                | "join"
+                | "match"
+                | "optional"
+                | "shortestPath"
+                | "allShortestPaths"
+                | "weight"
+                | "where"
+                | "group"
+                | "having"
+                | "and"
+                | "or"
+                | "not"
+                | "in"
+                | "select"
+                | "order"
+                | "by"
+                | "page"
+                | "left"
+                | "on"
+                | "asc"
+                | "desc"
+                | "first"
+                | "after"
+                | "limit"
+                | "is"
+                | "missing"
+                | "present"
+                | "null"
+                | "distinct"
+                | "count"
+                | "sum"
+                | "avg"
+                | "min"
+                | "max"
+                | "collect"
+                | "over"
+                | "partition"
+                | "contains"
+                | "starts_with"
+                | "ends_with"
+                | "ilike"
+                | "matches"
+                | "search"
+                | "score"
+                | "nearest"
+                | "rrf"
+                | "exists"
+                | "via"
+                | "as"
+                | "union"
+                | "all"
+                | "case"
+                | "when"
+                | "then"
+                | "else"
+                | "end"
+                | "create"
+                | "update"
+                | "upsert"
+                | "delete"
+                | "detach"
+                | "relate"
+                | "unrelate"
+                | "foreach"
+                | "rhai"
+                | "wasm"
+                | "llm"
+                | "system"
+                | "domain"
+                | "notification"
+        )
+    }
+
+    fn is_primitive_type(word: &str) -> bool {
+        matches!(
+            word,
+            "string"
+                | "text"
+                | "int"
+                | "float"
+                | "decimal"
+                | "bool"
+                | "date"
+                | "datetime"
+                | "timestamp"
+                | "duration"
+                | "uri"
+                | "mime"
+                | "blob"
+                | "document"
+                | "ref"
+                | "list"
+                | "map"
+                | "vector"
+        )
+    }
+
+    fn tokenize_line(line: &str) -> Vec<(std::ops::Range<usize>, EditorToken)> {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut out = Vec::new();
+        let mut i = 0;
+
+        while i < len {
+            let b = bytes[i];
+            if b == b' ' || b == b'\t' {
+                i += 1;
+                continue;
+            }
+            if b == b'#' {
+                out.push((i..len, EditorToken::Comment));
+                break;
+            }
+            if b == b'@' {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push((start..i, EditorToken::Attr));
+                continue;
+            }
+            if b == b'"' {
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push((start..i, EditorToken::String));
+                continue;
+            }
+            if b.is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                out.push((start..i, EditorToken::Number));
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                let token = if is_keyword(word) {
+                    Some(EditorToken::Keyword)
+                } else if is_primitive_type(word) || word.as_bytes()[0].is_ascii_uppercase() {
+                    Some(EditorToken::Built)
+                } else if matches!(word, "id" | "uuid" | "object_id") {
+                    Some(EditorToken::Deletion)
+                } else if word.contains('.') {
+                    Some(EditorToken::Title)
+                } else {
+                    None
+                };
+                if let Some(tok) = token {
+                    out.push((start..i, tok));
+                }
+                continue;
+            }
+            // Advance one full UTF-8 character.
+            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+
+        out
+    }
+
+    impl EditorHighlighter for Tessera {
+        fn edited(&mut self, edit: &EditorTextEdit) {
+            self.frontier = self.frontier.min(edit.first_line);
+        }
+
+        fn highlight(
+            &mut self,
+            text: &EditorText,
+            last_line: usize,
+            budget: Duration,
+            tokens: &mut EditorTokens,
+        ) -> bool {
+            let total = text.rope().len_lines();
+            let stop = last_line.min(total.saturating_sub(1));
+            if self.frontier >= total {
+                return true;
+            }
+            let started = Instant::now();
+            let mut offset = text.rope().line_to_byte(self.frontier);
+            let mut buf = String::new();
+            while self.frontier <= stop && self.frontier < total {
+                let _ = text.read_line(offset, &mut buf);
+                offset += buf.len();
+                let line_tokens = tokenize_line(&buf);
+                tokens.line(self.frontier, line_tokens);
+                self.frontier += 1;
+                if started.elapsed() >= budget {
+                    break;
+                }
+            }
+            self.frontier > stop || self.frontier >= total
+        }
+
+        fn frontier(&self) -> usize {
+            self.frontier
+        }
+
+        fn guess(
+            &mut self,
+            text: &EditorText,
+            first_line: usize,
+            mut offset: usize,
+            last_line: usize,
+            tokens: &mut EditorTokens,
+        ) -> bool {
+            let total = text.rope().len_lines();
+            let stop = last_line.min(total.saturating_sub(1));
+            let mut buf = String::new();
+            for line in first_line..=stop {
+                if line >= total {
+                    break;
+                }
+                let _ = text.read_line(offset, &mut buf);
+                offset += buf.len();
+                tokens.line(line, tokenize_line(&buf));
+            }
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tessera_builtin_highlighter_preserves_indent_offsets_and_tokens() {
+        let src = "namespace work {\n  # Work item\n  @doc(\"Item\")\n  entity WorkItem {\n    title: string\n  }\n}";
+        let mut h = Syntax::builtin("tessera")
+            .make()
+            .expect("tessera highlighter");
+        let text = EditorText::new(Rope::from_str(src));
+        let mut tokens = EditorTokens::default();
+        assert!(h.highlight(&text, 10, Duration::from_secs(1), &mut tokens));
+        // Line 0: `namespace` (0..9) Keyword
+        assert_eq!(tokens.lines[0].1, vec![(0..9, Token::Keyword)]);
+        // Line 1: `  # Work item` -> comment starts at byte 2 (after 2 leading spaces)
+        assert_eq!(tokens.lines[1].1, vec![(2..13, Token::Comment)]);
+        // Line 2: `  @doc("Item")` -> `@doc` (2..6) Attr, `"Item"` (7..13) String
+        assert_eq!(
+            tokens.lines[2].1,
+            vec![(2..6, Token::Attr), (7..13, Token::String)]
+        );
+        // Line 3: `  entity WorkItem {` -> `entity` (2..8) Keyword, `WorkItem` (9..17) Built
+        assert_eq!(
+            tokens.lines[3].1,
+            vec![(2..8, Token::Keyword), (9..17, Token::Built)]
+        );
+        // Line 4: `    title: string` -> `string` (11..17) Built
+        assert_eq!(tokens.lines[4].1, vec![(11..17, Token::Built)]);
+    }
 
     const K: Token = Token::Keyword;
     const S: Token = Token::String;

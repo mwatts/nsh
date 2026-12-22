@@ -855,6 +855,19 @@ static CMAKE: LanguageConfig = LanguageConfig {
     ..HASH
 };
 
+static TESSERA: LanguageConfig = LanguageConfig {
+    name: "Tessera",
+    syntax_hint: "tessera",
+    aliases: &["tessera", "tesseraq"],
+    extensions: &["tessera", "tesseraq"],
+    line_comment: Some("#"),
+    block_comment: None,
+    auto_close: PAIRS_DOUBLE,
+    tab_size: 2,
+    string_quotes: "\"",
+    ..HASH
+};
+
 /// Every language, in lookup order (the first one wins a shared extension: `h` is C's).
 static LANGUAGES: &[&LanguageConfig] = &[
     &PLAIN_TEXT,
@@ -913,6 +926,7 @@ static LANGUAGES: &[&LanguageConfig] = &[
     &TERRAFORM,
     &INI,
     &CMAKE,
+    &TESSERA,
 ];
 
 /// The language a name, alias or file extension names, case-insensitive ("rust", "rs", "main.rs", "tsx",
