@@ -1,4 +1,5 @@
-//! Entropy for portable cryptography comes from the browser's Web Crypto.
+//! Entropy for WebAssembly dependencies (`getrandom` 0.3/0.4) comes from the
+//! browser's Web Crypto via `nsh.js`'s `env.__nsh_random_fill` import.
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {

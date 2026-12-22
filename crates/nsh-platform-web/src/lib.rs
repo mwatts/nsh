@@ -41,6 +41,7 @@ mod ffi;
 mod filesystem;
 mod gpu;
 mod net;
+mod random;
 mod shader;
 mod storage;
 mod text;

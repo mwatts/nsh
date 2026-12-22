@@ -83,6 +83,7 @@ url = { workspace = true, optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
 nsh-dev = { workspace = true, optional = true }
 log.workspace = true
+getrandom-stdlib.workspace = true
 rustc-hash.workspace = true
 skrifa.workspace = true
 unicode-bidi.workspace = true
